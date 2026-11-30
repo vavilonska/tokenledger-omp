@@ -126,6 +126,11 @@ pub trait UsageProvider: Send + Sync {
         })
     }
 
+    /// Whether successful snapshots can be reused after startup or a failed refresh.
+    fn uses_snapshot_cache(&self) -> bool {
+        true
+    }
+
     fn cache_identity(&self) -> CacheIdentity<'_> {
         CacheIdentity::Unscoped
     }

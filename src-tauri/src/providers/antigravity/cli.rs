@@ -1,0 +1,755 @@
+use std::path::Path;
+
+use crate::models::QuotaWindow;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CliError {
+    #[cfg_attr(windows, error("a supported Windows agy executable was not found"))]
+    #[cfg_attr(
+        not(windows),
+        error("automatic agy /usage is only supported on Windows")
+    )]
+    Unavailable,
+    #[cfg(windows)]
+    #[error("managed Antigravity policy is present or could not be ruled out")]
+    Managed,
+    #[cfg(windows)]
+    #[error(
+        "agy version could not be verified; install stable Google Antigravity CLI 1.1.11 or later"
+    )]
+    Version,
+    #[cfg(windows)]
+    #[error("could not prepare or verify the isolated agy profile and workspace")]
+    Isolation,
+    #[cfg(windows)]
+    #[error("agy /usage did not return valid quotas in the isolated profile")]
+    Usage,
+    #[cfg(windows)]
+    #[error("all agy /usage quota windows have passed their reset time")]
+    ExpiredWindows,
+}
+
+pub(super) fn is_available(tool_dir: &Path) -> bool {
+    #[cfg(windows)]
+    return windows::unmanaged_program_data().is_some() && windows::executable(tool_dir).is_some();
+
+    #[cfg(not(windows))]
+    {
+        let _ = tool_dir;
+        false
+    }
+}
+
+pub(super) fn quotas(tool_dir: &Path) -> Result<Vec<QuotaWindow>, CliError> {
+    #[cfg(windows)]
+    return windows::quotas(tool_dir);
+
+    #[cfg(not(windows))]
+    {
+        let _ = tool_dir;
+        Err(CliError::Unavailable)
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        env,
+        ffi::{OsStr, OsString},
+        fs::{self, File, Metadata, OpenOptions},
+        io::{self, Read, Seek},
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+        path::{Component, Path, PathBuf, Prefix},
+        process::{Child, Command, ExitStatus, Stdio},
+        ptr, thread,
+        time::{Duration, Instant},
+    };
+
+    use chrono::Utc;
+    use serde::Deserialize;
+    use tempfile::TempDir;
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, SetLastError, ERROR_ENVVAR_NOT_FOUND},
+        Storage::FileSystem::{
+            GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ,
+        },
+        System::Environment::GetEnvironmentVariableW,
+        UI::Shell::{SHGetFolderPathW, CSIDL_COMMON_APPDATA, CSIDL_WINDOWS, SHGFP_TYPE_CURRENT},
+    };
+
+    use super::{
+        super::mapper::{self, QuotaParseError},
+        CliError, QuotaWindow,
+    };
+    use crate::child_process::background_command;
+
+    const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+    const USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const TERMINATION_GRACE: Duration = Duration::from_millis(250);
+    const VERSION_LIMIT: u64 = 1024;
+    const USAGE_LIMIT: u64 = 256 * 1024;
+    const SETTINGS_LIMIT: u64 = 4096;
+    const USAGE_ARGS: &[&str] = &[
+        "--disable-slash-commands=false",
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "8s",
+    ];
+    // Google Cloud documents these variables as enterprise gateway configuration.
+    const GATEWAY_ENV: &[&str] = &[
+        "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_API_KEY",
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        "AGY_LLM_GATEWAY_CA_CERT",
+        "AGY_LLM_GATEWAY_MODELS",
+        "AGY_LLM_GATEWAY_HEADERS",
+    ];
+    const PROFILE_ENV: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+    ];
+    const WORKSPACE_MARKERS: &[&str] = &[".git", ".agents", ".agent", "AGENTS.md", "GEMINI.md"];
+
+    pub(super) fn quotas(tool_dir: &Path) -> Result<Vec<QuotaWindow>, CliError> {
+        let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
+        let executable = executable(tool_dir).ok_or(CliError::Unavailable)?;
+        let profile = Profile::new(&env::temp_dir()).ok_or(CliError::Isolation)?;
+        let windows_dir = windows_folder(CSIDL_WINDOWS)
+            .filter(|path| local_directory(path))
+            .ok_or(CliError::Isolation)?;
+
+        let mut version = profile.command(&executable.path, &windows_dir, &program_data);
+        version.arg("--version");
+        let version = capture(
+            version,
+            profile.scratch.path(),
+            VERSION_TIMEOUT,
+            VERSION_LIMIT,
+        )
+        .map_err(|_| CliError::Version)?;
+        if !supports_usage(&version) {
+            return Err(CliError::Version);
+        }
+        if !profile.is_isolated() {
+            return Err(CliError::Isolation);
+        }
+        let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
+
+        // Google documents /usage as an internal command from stable 1.1.11.
+        // There is no model, text, login, or real-profile fallback here.
+        let mut usage = profile.command(&executable.path, &windows_dir, &program_data);
+        usage.args(USAGE_ARGS);
+        let output = capture(usage, profile.scratch.path(), USAGE_TIMEOUT, USAGE_LIMIT)
+            .map_err(|_| CliError::Usage)?;
+        mapper::parse_cli_quota_summary(&output, Utc::now()).map_err(map_quota_error)
+    }
+
+    fn map_quota_error(error: QuotaParseError) -> CliError {
+        match error {
+            QuotaParseError::Invalid => CliError::Usage,
+            QuotaParseError::Expired => CliError::ExpiredWindows,
+        }
+    }
+
+    pub(super) struct Executable {
+        path: PathBuf,
+        // Keep the same local image pinned across version and quota invocations.
+        _image: File,
+    }
+
+    pub(super) fn executable(tool_dir: &Path) -> Option<Executable> {
+        let configured = env::var_os("ANTIGRAVITY_CLI_PATH");
+        let local_app_data = env::var_os("LOCALAPPDATA");
+        select_executable(
+            configured.as_deref().map(Path::new),
+            local_app_data.as_deref().map(Path::new),
+            tool_dir,
+        )
+    }
+
+    fn select_executable(
+        configured: Option<&Path>,
+        local_app_data: Option<&Path>,
+        tool_dir: &Path,
+    ) -> Option<Executable> {
+        // The approved locations and explicit override are a provenance contract,
+        // not a signature check. Only install the official Google binary there.
+        if let Some(path) = configured {
+            return local_executable(path);
+        }
+        local_app_data
+            .and_then(|root| local_executable(&root.join("agy/bin/agy.exe")))
+            .or_else(|| local_executable(&tool_dir.join("agy.exe")))
+    }
+
+    fn local_executable(path: &Path) -> Option<Executable> {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("agy.exe"))
+            || !local_absolute(path)
+            || !local_directory(path.parent()?)
+        {
+            return None;
+        }
+        let image = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        if !plain_file(&image.metadata().ok()?) {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        if !local_absolute(&path) || !local_directory(path.parent()?) {
+            return None;
+        }
+        path.to_str()?; // The shared background command API accepts UTF-8 paths.
+        Some(Executable {
+            path,
+            _image: image,
+        })
+    }
+
+    fn local_absolute(path: &Path) -> bool {
+        let mut parts = path.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return false;
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            return false;
+        };
+        if parts.next() != Some(Component::RootDir)
+            || !parts.all(|part| match part {
+                Component::Normal(name) => valid_component(name),
+                _ => false,
+            })
+        {
+            return false;
+        }
+        let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        const DRIVE_FIXED: u32 = 3;
+        // SAFETY: root is a NUL-terminated drive root.
+        unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+    }
+
+    fn valid_component(name: &OsStr) -> bool {
+        let mut last = 0;
+        for unit in name.encode_wide() {
+            if unit < 32
+                || b":\"<>|?*/\\"
+                    .iter()
+                    .any(|&reserved| u16::from(reserved) == unit)
+            {
+                return false;
+            }
+            last = unit;
+        }
+        last != 0 && last != u16::from(b'.') && last != u16::from(b' ')
+    }
+
+    fn local_directory(path: &Path) -> bool {
+        if !local_absolute(path) {
+            return false;
+        }
+        // Inspect parents before their children. A rejected reparse directory
+        // must not already have redirected the metadata lookup for a child.
+        let ancestors: Vec<_> = path.ancestors().collect();
+        ancestors.into_iter().rev().all(|entry| {
+            fs::symlink_metadata(entry).is_ok_and(|metadata| {
+                metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+        })
+    }
+
+    fn plain_file(metadata: &Metadata) -> bool {
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+
+    fn absent(path: &Path) -> bool {
+        matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn environment_is_absent(name: &str) -> bool {
+        let mut wide = [0; 32];
+        if name.len() >= wide.len() {
+            return false;
+        }
+        for (out, unit) in wide.iter_mut().zip(name.encode_utf16()) {
+            *out = unit;
+        }
+        // SAFETY: name is NUL-terminated. With no output buffer the API returns
+        // only a length/error; we never retrieve a gateway credential value.
+        unsafe {
+            SetLastError(0);
+            GetEnvironmentVariableW(wide.as_ptr(), ptr::null_mut(), 0) == 0
+                && GetLastError() == ERROR_ENVVAR_NOT_FOUND
+        }
+    }
+
+    fn windows_folder(id: u32) -> Option<PathBuf> {
+        // SHGetFolderPathW is a wrapper around the known-folder API. This form
+        // writes to a caller-owned MAX_PATH buffer and never creates directories.
+        let mut buffer = [0; 260];
+        // SAFETY: buffer is writable and at least MAX_PATH UTF-16 units long.
+        let result = unsafe {
+            SHGetFolderPathW(
+                ptr::null_mut(),
+                id as i32,
+                ptr::null_mut(),
+                SHGFP_TYPE_CURRENT as u32,
+                buffer.as_mut_ptr(),
+            )
+        };
+        let end = buffer.iter().position(|&unit| unit == 0)?;
+        (result == 0 && end != 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..end])))
+    }
+
+    pub(super) fn unmanaged_program_data() -> Option<PathBuf> {
+        if !GATEWAY_ENV.iter().all(|name| environment_is_absent(name)) {
+            return None;
+        }
+        let known = windows_folder(CSIDL_COMMON_APPDATA)?;
+        // Check the Windows known folder as well as any ambient override; only
+        // pass the verified known folder to agy. Never open the admin file.
+        if !unmanaged_at(&known)
+            || !env::var_os("ProgramData")
+                .as_deref()
+                .is_none_or(|root| unmanaged_at(Path::new(root)))
+        {
+            return None;
+        }
+        Some(known)
+    }
+
+    fn unmanaged_at(program_data: &Path) -> bool {
+        if !local_directory(program_data) {
+            return false;
+        }
+        let base = program_data.join("Antigravity");
+        absent(&base) || (local_directory(&base) && absent(&base.join("admin_settings.json")))
+    }
+
+    fn supports_usage(stdout: &[u8]) -> bool {
+        let Ok(version) = std::str::from_utf8(stdout) else {
+            return false;
+        };
+        let version = version.trim_matches(|c: char| c.is_ascii_whitespace());
+        let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+        let mut component = || {
+            let part = parts.next()?;
+            if part.is_empty()
+                || (part.len() > 1 && part.starts_with('0'))
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            part.parse::<u32>().ok()
+        };
+        match (component(), component(), component()) {
+            (Some(major), Some(minor), Some(patch)) => {
+                parts.next().is_none() && (major, minor, patch) >= (1, 1, 11)
+            }
+            _ => false,
+        }
+    }
+
+    struct Profile {
+        scratch: TempDir,
+        home: PathBuf,
+        cwd: PathBuf,
+        settings: PathBuf,
+    }
+
+    impl Profile {
+        fn new(temp_root: &Path) -> Option<Self> {
+            if !local_directory(temp_root) {
+                return None;
+            }
+            let scratch = tempfile::Builder::new()
+                .prefix("tokenledger-agy-")
+                .tempdir_in(temp_root)
+                .ok()?;
+            let home = scratch.path().join("profile");
+            let cwd = scratch.path().join("workspace");
+            fs::create_dir(&cwd).ok()?;
+            let config = home.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&config).ok()?;
+            let settings = config.join("settings.json");
+            // agy may normalize settings at startup. All writes here target the
+            // fresh profile, never a user's settings or credentials.
+            fs::write(
+                &settings,
+                br#"{"disableSlashCommands":false,"useG1Credits":false}"#,
+            )
+            .ok()?;
+            let profile = Self {
+                scratch,
+                home,
+                cwd,
+                settings,
+            };
+            profile.is_isolated().then_some(profile)
+        }
+
+        fn is_isolated(&self) -> bool {
+            self.settings.parent().is_some_and(local_directory)
+                && [".gemini/AGENTS.md", ".gemini/GEMINI.md", ".antigravity"]
+                    .iter()
+                    .all(|entry| absent(&self.home.join(entry)))
+                && absent_or_empty_directory(&self.home.join(".gemini/config"))
+                && absent(&self.home.join("no-browser.exe"))
+                && settings_allow_usage(&self.settings)
+                && isolated_workspace(&self.cwd)
+        }
+
+        fn command(&self, executable: &Path, windows_dir: &Path, program_data: &Path) -> Command {
+            let mut command =
+                background_command(executable.to_str().expect("validated executable path"));
+            command.env_clear().current_dir(&self.cwd);
+            for name in PROFILE_ENV {
+                command.env(name, &self.home);
+            }
+            command
+                .env("SystemRoot", windows_dir)
+                .env("WINDIR", windows_dir)
+                .env("ProgramData", program_data)
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .env("BROWSER", self.home.join("no-browser.exe"));
+            command
+        }
+    }
+
+    fn isolated_workspace(cwd: &Path) -> bool {
+        local_directory(cwd)
+            && cwd.ancestors().all(|path| {
+                WORKSPACE_MARKERS
+                    .iter()
+                    .all(|name| absent(&path.join(name)))
+            })
+            && empty_directory(cwd)
+    }
+
+    fn empty_directory(path: &Path) -> bool {
+        fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+    }
+
+    fn absent_or_empty_directory(path: &Path) -> bool {
+        absent(path) || (local_directory(path) && empty_directory(path))
+    }
+
+    fn settings_allow_usage(path: &Path) -> bool {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Settings {
+            #[serde(default)]
+            disable_slash_commands: bool,
+            #[serde(default)]
+            use_g1_credits: bool,
+        }
+        // Only read the settings in the disposable profile; no link targets.
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|metadata| plain_file(&metadata)) {
+            return false;
+        }
+        let Ok(bytes) = read_bounded(file, SETTINGS_LIMIT) else {
+            return false;
+        };
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return false;
+        }
+        serde_json::from_slice::<Settings>(&bytes)
+            .is_ok_and(|settings| !settings.disable_slash_commands && !settings.use_g1_credits)
+    }
+
+    fn capture(
+        mut command: Command,
+        scratch: &Path,
+        timeout: Duration,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
+        // The shared piped-output helper joins readers after the deadline and
+        // does not cap output. A private file lets us poll without waiting for
+        // pipe EOF from inherited handles. Never collect or log raw diagnostics.
+        let mut stdout = tempfile::tempfile_in(scratch)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(Stdio::null());
+        let deadline = Instant::now() + timeout;
+        let mut child = command.spawn()?;
+        drop(command);
+        let status = match wait_for_exit(&mut child, deadline, Some((&stdout, limit))) {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = child.kill();
+                // TerminateProcess is asynchronous. Do not block indefinitely
+                // waiting for process termination (e.g. pending kernel I/O).
+                let _ = wait_for_exit(&mut child, Instant::now() + TERMINATION_GRACE, None);
+                return Err(error);
+            }
+        };
+        if !status.success() {
+            return Err(io::Error::other("agy exited unsuccessfully"));
+        }
+        stdout.rewind()?;
+        read_bounded(stdout, limit)
+    }
+
+    fn wait_for_exit(
+        child: &mut Child,
+        deadline: Instant,
+        output: Option<(&File, u64)>,
+    ) -> io::Result<ExitStatus> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "agy timed out"));
+            }
+            if let Some((file, limit)) = output {
+                if file.metadata()?.len() > limit {
+                    return Err(output_too_large());
+                }
+            }
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
+
+    fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        reader.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(output_too_large());
+        }
+        Ok(bytes)
+    }
+
+    fn output_too_large() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "agy output exceeded its limit")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stable_versions_with_headless_usage_only() {
+            for version in ["1.1.11\r\n", "1.5.18", "v2.0.0"] {
+                assert!(supports_usage(version.as_bytes()), "{version}");
+            }
+            for version in [
+                "1.1.10",
+                "0.9.99",
+                "1.1.11-dev",
+                "1.1.11+test",
+                "1.1",
+                "1.1.011",
+                "1.1.11.0",
+                "version 1.5.18",
+                "1.5.18\nwarning",
+                "1..11",
+                "4294967296.1.11",
+            ] {
+                assert!(!supports_usage(version.as_bytes()), "{version}");
+            }
+            assert!(!supports_usage(b"1.1.11\xff"));
+        }
+
+        #[test]
+        fn selects_only_known_locations_or_exclusive_exe_override() {
+            let root = tempfile::tempdir().unwrap();
+            let local = root.path().join("local");
+            let tools = root.path().join("tools");
+            let installer = local.join("agy/bin/agy.exe");
+            let fallback = tools.join("agy.exe");
+            let override_path = root.path().join("custom/agy.EXE");
+            fs::create_dir_all(installer.parent().unwrap()).unwrap();
+            fs::create_dir(&tools).unwrap();
+            fs::create_dir(override_path.parent().unwrap()).unwrap();
+            for path in [&installer, &fallback, &override_path] {
+                fs::write(path, []).unwrap();
+            }
+            let choose = |configured| {
+                select_executable(configured, Some(&local), &tools)
+                    .map(|executable| executable.path)
+            };
+            assert_eq!(choose(None), installer.canonicalize().ok());
+            assert_eq!(
+                choose(Some(&override_path)),
+                override_path.canonicalize().ok()
+            );
+            let missing = root.path().join("missing/agy.exe");
+            assert!(choose(Some(&missing)).is_none());
+            let unexpected_name = root.path().join("renamed.exe");
+            fs::write(&unexpected_name, []).unwrap();
+            assert!(choose(Some(&unexpected_name)).is_none());
+            for path in [
+                "",
+                "agy.exe",
+                "C:agy.exe",
+                r"\agy.exe",
+                r"\\server\share\agy.exe",
+                r"\\?\UNC\server\share\agy.exe",
+                r"\\.\C:\agy.exe",
+                r"C:\agy.cmd",
+                r"C:\agy.exe:ads.exe",
+                r"C:\a\..\agy.exe",
+                r"C:\agy.exe.",
+                r"C:\agy.exe ",
+            ] {
+                assert!(choose(Some(Path::new(path))).is_none(), "{path}");
+            }
+            fs::remove_file(&installer).unwrap();
+            assert_eq!(choose(None), fallback.canonicalize().ok());
+        }
+
+        #[test]
+        fn managed_or_unverifiable_paths_fail_closed() {
+            let root = tempfile::tempdir().unwrap();
+            assert!(unmanaged_at(root.path()));
+            assert!(!unmanaged_at(&root.path().join("missing")));
+            let admin = root.path().join("Antigravity");
+            fs::create_dir(&admin).unwrap();
+            assert!(unmanaged_at(root.path()));
+            let policy = admin.join("admin_settings.json");
+            fs::write(&policy, []).unwrap();
+            assert!(!unmanaged_at(root.path()));
+            fs::remove_file(&policy).unwrap();
+            fs::create_dir(&policy).unwrap();
+            assert!(!unmanaged_at(root.path()));
+            fs::remove_dir(&policy).unwrap();
+            fs::remove_dir(&admin).unwrap();
+            fs::write(&admin, []).unwrap();
+            assert!(!unmanaged_at(root.path()));
+        }
+
+        #[test]
+        fn command_has_only_fixed_args_and_isolated_environment() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = Profile::new(root.path()).unwrap();
+            let executable = root.path().join("agy.exe");
+            let mut command = profile.command(&executable, root.path(), root.path());
+            command.args(USAGE_ARGS);
+            assert_eq!(command.get_program(), executable.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(profile.cwd.as_path()));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "--disable-slash-commands=false",
+                    "-p",
+                    "/usage",
+                    "--output-format",
+                    "json",
+                    "--print-timeout",
+                    "8s",
+                ]
+                .map(OsStr::new)
+            );
+            assert_eq!(command.get_envs().count(), PROFILE_ENV.len() + 5);
+            for (key, value) in command.get_envs() {
+                let value = value.unwrap();
+                match key.to_str().unwrap() {
+                    name if PROFILE_ENV.contains(&name) => {
+                        assert_eq!(value, profile.home.as_os_str());
+                    }
+                    "SystemRoot" | "WINDIR" | "ProgramData" => {
+                        assert_eq!(value, root.path().as_os_str());
+                    }
+                    "BROWSER" => assert_eq!(Path::new(value), profile.home.join("no-browser.exe")),
+                    "AGY_CLI_DISABLE_AUTO_UPDATE" => assert_eq!(value, OsStr::new("true")),
+                    name => panic!("unexpected child environment variable {name}"),
+                }
+            }
+        }
+
+        #[test]
+        fn workspace_and_profile_are_rechecked_after_version() {
+            let root = tempfile::tempdir().unwrap();
+            let profile = Profile::new(root.path()).unwrap();
+            for marker in WORKSPACE_MARKERS {
+                let path = root.path().join(marker);
+                fs::write(&path, []).unwrap();
+                assert!(!profile.is_isolated(), "{marker}");
+                fs::remove_file(path).unwrap();
+            }
+            let unexpected = profile.cwd.join("unexpected");
+            fs::create_dir(&unexpected).unwrap();
+            assert!(!profile.is_isolated());
+            fs::remove_dir(unexpected).unwrap();
+            let global_config = profile.home.join(".gemini/config");
+            fs::create_dir(&global_config).unwrap();
+            assert!(profile.is_isolated());
+            fs::write(global_config.join("hooks.json"), []).unwrap();
+            assert!(!profile.is_isolated());
+            fs::remove_dir_all(global_config).unwrap();
+            for settings in [
+                "{",
+                "[]",
+                "[false,false]",
+                r#"{"disableSlashCommands":true}"#,
+                r#"{"disableSlashCommands":null}"#,
+                r#"{"disableSlashCommands":"false"}"#,
+                r#"{"disableSlashCommands":true,"disableSlashCommands":false}"#,
+                r#"{"useG1Credits":true}"#,
+                r#"{"unexpected":false}"#,
+            ] {
+                fs::write(&profile.settings, settings).unwrap();
+                assert!(!profile.is_isolated(), "{settings}");
+            }
+            fs::write(&profile.settings, "{}").unwrap();
+            assert!(profile.is_isolated());
+            fs::remove_file(&profile.settings).unwrap();
+            assert!(!profile.is_isolated());
+        }
+
+        #[test]
+        fn bounds_output_and_keeps_expiry_distinct_from_invalid() {
+            assert_eq!(read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
+            assert_eq!(
+                read_bounded(&b"12345"[..], 4).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(matches!(
+                map_quota_error(QuotaParseError::Invalid),
+                CliError::Usage
+            ));
+            assert!(matches!(
+                map_quota_error(QuotaParseError::Expired),
+                CliError::ExpiredWindows
+            ));
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_cli_is_unavailable_outside_windows() {
+        let tool_dir = Path::new("unused");
+        assert!(!is_available(tool_dir));
+        assert!(matches!(quotas(tool_dir), Err(CliError::Unavailable)));
+    }
+}

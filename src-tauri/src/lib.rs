@@ -456,8 +456,9 @@ pub fn run() {
                     as Arc<dyn UsageProvider>,
                 Arc::new(CursorProvider::new(pricing.clone())?) as Arc<dyn UsageProvider>,
                 Arc::new(AntigravityProvider::new(
-                    app_data_dir.join("antigravity").join("auth.json"),
-                )?) as Arc<dyn UsageProvider>,
+                    app_data_dir.join("antigravity/statusline.json"),
+                    app_data_dir.join("tools/antigravity"),
+                )) as Arc<dyn UsageProvider>,
                 Arc::new(CopilotProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(DevinProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(GrokProvider::new(storage.clone(), pricing.clone())?)

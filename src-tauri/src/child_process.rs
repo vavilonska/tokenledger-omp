@@ -1,6 +1,9 @@
+use std::process::Command;
+
+#[cfg(unix)]
 use std::{
     io::{self, Read},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +21,7 @@ pub fn background_command(program: &str) -> Command {
 }
 
 /// Captures a background command while enforcing a real child-process deadline.
+#[cfg(unix)]
 pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
@@ -75,12 +79,14 @@ pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Resu
     })
 }
 
+#[cfg(unix)]
 fn read_all(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+#[cfg(unix)]
 fn join_reader(reader: thread::JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
     reader
         .join()
@@ -100,13 +106,9 @@ fn hide_console_window(_command: &mut Command) {}
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use std::{
-        path::PathBuf,
-        process::Command,
-        time::{Duration, Instant},
-    };
+    use std::{path::PathBuf, process::Command};
 
-    use super::{background_command, output_with_timeout};
+    use super::background_command;
 
     fn powershell_command() -> Command {
         // Developer shells may omit Windows PowerShell from PATH.
@@ -135,24 +137,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
-    }
-
-    #[test]
-    fn background_command_deadline_terminates_a_slow_process() {
-        let started = Instant::now();
-        let error = output_with_timeout(
-            powershell_command().args([
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                "Start-Sleep -Seconds 5",
-            ]),
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
 

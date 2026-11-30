@@ -82,20 +82,26 @@ impl ProviderService {
         let mut refresh_flights = HashMap::new();
         for definition in &registry.catalog().providers {
             let id = definition.id.clone();
-            let state = match storage.load_snapshot_for_identity(&id, registry.cache_identity(&id))
+            let state = if let Some(provider) = registry
+                .runtime(&id)
+                .filter(|provider| provider.uses_snapshot_cache())
             {
-                Ok(Some(snapshot)) => {
-                    crate::app_debug!("cache", "loaded cached snapshot for {id}");
-                    ProviderViewState::from_cache(snapshot)
+                match storage.load_snapshot_for_identity(&id, provider.cache_identity()) {
+                    Ok(Some(snapshot)) => {
+                        crate::app_debug!("cache", "loaded cached snapshot for {id}");
+                        ProviderViewState::from_cache(snapshot)
+                    }
+                    Ok(None) => ProviderViewState::default(),
+                    Err(error) => {
+                        crate::app_warn!(
+                            "cache",
+                            "cached snapshot for {id} could not be loaded: {error}"
+                        );
+                        ProviderViewState::default()
+                    }
                 }
-                Ok(None) => ProviderViewState::default(),
-                Err(error) => {
-                    crate::app_warn!(
-                        "cache",
-                        "cached snapshot for {id} could not be loaded: {error}"
-                    );
-                    ProviderViewState::default()
-                }
+            } else {
+                ProviderViewState::default()
             };
             states.insert(id.clone(), state);
             refresh_flights.insert(id, Arc::new(RefreshFlight::new()));
@@ -304,7 +310,11 @@ impl ProviderService {
                     error.kind()
                 ),
             }
-            let state = self.apply_refresh_result(&provider_id, refresh_result);
+            let state = self.apply_refresh_result(
+                &provider_id,
+                provider.uses_snapshot_cache(),
+                refresh_result,
+            );
             if state.error.is_none() {
                 if let Ok(mut last) = self.last_live_refresh.lock() {
                     last.insert(provider_id.clone(), Instant::now());
@@ -457,6 +467,7 @@ impl ProviderService {
     fn apply_refresh_result(
         &self,
         provider_id: &str,
+        uses_snapshot_cache: bool,
         result: Result<ProviderRefresh, ProviderError>,
     ) -> ProviderViewState {
         let account_error = result
@@ -470,7 +481,8 @@ impl ProviderService {
                         .is_err()
                 })
             });
-        let cache_error = !account_error
+        let cache_error = uses_snapshot_cache
+            && !account_error
             && result.as_ref().ok().is_some_and(|refresh| {
                 self.storage
                     .save_snapshot_for_identity(
@@ -486,7 +498,7 @@ impl ProviderService {
             );
         } else if cache_error {
             crate::app_warn!("cache", "snapshot for {provider_id} could not be persisted");
-        } else if result.is_ok() {
+        } else if uses_snapshot_cache && result.is_ok() {
             crate::app_debug!("cache", "snapshot for {provider_id} persisted");
         }
         let result = if account_error {
@@ -498,7 +510,7 @@ impl ProviderService {
             result.map(|refresh| refresh.snapshot)
         };
         self.update_state(provider_id, |state| {
-            merge_refresh_result(state, result);
+            merge_refresh_result(state, uses_snapshot_cache, result);
             if cache_error {
                 state.error = Some(
                     "Usage refreshed, but the last successful snapshot could not be cached.".into(),
@@ -759,6 +771,7 @@ fn snapshot_contract_error() -> ProviderError {
 
 fn merge_refresh_result(
     state: &mut ProviderViewState,
+    uses_snapshot_cache: bool,
     result: Result<ProviderSnapshot, ProviderError>,
 ) {
     match result {
@@ -770,6 +783,11 @@ fn merge_refresh_result(
             state.stale = false;
         }
         Err(error) => {
+            if !uses_snapshot_cache {
+                state.snapshot = None;
+                state.source = SnapshotSource::None;
+                state.stale = false;
+            }
             state.error_kind = Some(error.kind());
             state.error = Some(error.to_string());
         }
@@ -808,7 +826,8 @@ mod tests {
         },
         policy::{FAILURE_RETRY_BACKOFF, STALE_AFTER},
         providers::{
-            AccountRefresh, ProviderError, ProviderRefresh, ProviderRegistry, UsageProvider,
+            antigravity::AntigravityProvider, AccountRefresh, ProviderError, ProviderRefresh,
+            ProviderRegistry, UsageProvider,
         },
         settings::SettingsService,
         storage::Storage,
@@ -1060,12 +1079,86 @@ mod tests {
         };
         merge_refresh_result(
             &mut state,
+            true,
             Err(ProviderError::new(ProviderErrorKind::Network, "offline")),
         );
         assert_eq!(state.snapshot, Some(snapshot));
         assert!(!state.stale);
         assert_eq!(state.error.as_deref(), Some("offline"));
         assert_eq!(state.error_kind, Some(ProviderErrorKind::Network));
+    }
+
+    #[test]
+    fn antigravity_never_reuses_startup_or_failed_refresh_snapshots() {
+        let directory = tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
+        let provider = Arc::new(AntigravityProvider::new(
+            directory.path().join("statusline.json"),
+            directory.path().join("tools"),
+        ));
+        let uses_snapshot_cache = provider.uses_snapshot_cache();
+        let fallback = Arc::new(SequenceProvider {
+            id: "fallback",
+            calls: Default::default(),
+            failures_before_success: 0,
+        });
+        let registry = Arc::new(ProviderRegistry::new(vec![provider, fallback]).unwrap());
+
+        let mut old = test_snapshot("antigravity");
+        old.quotas.push(QuotaWindow {
+            id: "geminiPro".into(),
+            label: "Session".into(),
+            used_percent: 10.0,
+            resets_at: None,
+            period_seconds: 18_000,
+            format: QuotaFormat::Percent,
+            used_value: None,
+            limit_value: None,
+            unit: None,
+            estimated: false,
+            source_note: None,
+        });
+        storage.save_snapshot(&old).unwrap();
+        let service = ProviderService::new(registry, storage.clone());
+        let startup = service.state().providers.remove("antigravity").unwrap();
+        assert!(startup.snapshot.is_none());
+        assert_eq!(startup.source, SnapshotSource::None);
+
+        let mut current = old.clone();
+        current.quotas[0].used_percent = 20.0;
+        let live = service.apply_refresh_result(
+            "antigravity",
+            uses_snapshot_cache,
+            Ok(ProviderRefresh {
+                snapshot: current.clone(),
+                cache_identity: None,
+                account: None,
+            }),
+        );
+        assert_eq!(live.snapshot, Some(current));
+        assert_eq!(live.source, SnapshotSource::Live);
+        assert_eq!(
+            storage.load_snapshot("antigravity").unwrap(),
+            Some(old.clone())
+        );
+
+        let failed = service.apply_refresh_result(
+            "antigravity",
+            uses_snapshot_cache,
+            Err(ProviderError::new(
+                ProviderErrorKind::LocalData,
+                "both quota sources unavailable",
+            )),
+        );
+        assert!(failed.snapshot.is_none());
+        assert_eq!(failed.source, SnapshotSource::None);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("both quota sources unavailable")
+        );
+        assert_eq!(failed.error_kind, Some(ProviderErrorKind::LocalData));
+        assert_eq!(storage.load_snapshot("antigravity").unwrap(), Some(old));
     }
 
     #[test]

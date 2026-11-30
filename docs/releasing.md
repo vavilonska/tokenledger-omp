@@ -1,5 +1,26 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.19 Antigravity 配额来源 / Antigravity quota sources
+
+- 先读取新鲜、仅含当前配额的本机 statusline 快照；没有可用桶时，才在 Windows
+  尝试未受企业管理的 Google 官方 `agy.exe` 稳定版 1.1.11 或更新版本。
+- CLI 后备在临时工作区和配置中仅执行 `/usage`，不会发起模型轮次或改写用户设置。
+  TokenLedger OMP 不直接读取 Antigravity 的登录凭据。
+- 每次刷新只采用一个来源；两个来源都不可用时显示原因，不再展示上一次的配额。
+  此提供者仍只显示配额，不引入历史、计费或任何其他应用的数据。
+- A fresh local statusline snapshot supplies current quotas first. If it has no usable
+  bucket, the Windows fallback uses the official unmanaged Google `agy.exe` stable
+  version 1.1.11 or later.
+- The fallback runs only `/usage` in a disposable workspace and profile. It does not
+  start a model turn or change user settings. TokenLedger OMP does not read Antigravity
+  sign-in credentials directly.
+- Each refresh uses one source. If both sources fail, the app reports why and does not
+  show the previous quotas. Antigravity remains quota-only, with no history, costs,
+  or data shared with another app.
+
+安装路径、快照格式和可选配置示例见 [Antigravity 配额](providers/antigravity.md)。
+See [Antigravity quotas](providers/antigravity.md) for paths, snapshot details, and an optional setup example.
+
 ## 0.5.18 OMP 会话发现 / OMP session discovery
 
 - Codex 刷新时，先用 OMP 主目录（`OMP_HOME`）现有的活跃 OAuth 账号与 Codex 账号匹配。
@@ -92,12 +113,12 @@ installer at 10,445,707 bytes with SHA-256
 ### 本次源码验收
 
 - GNU x64 `cargo test --manifest-path src-tauri/Cargo.toml --target
-  x86_64-pc-windows-gnu --locked --lib providers::omp_usage -- --test-threads=2`
+x86_64-pc-windows-gnu --locked --lib providers::omp_usage -- --test-threads=2`
   退出 0，52 项通过，包括新增三项 Luna 回归。
 - `corepack pnpm verify:versions` 退出 0；另核对 Cargo.lock 的应用条目，
   四处版本均为 0.5.14。
 - 仅对四个受影响 Rust 文件执行 `rustfmt --edition 2021 --check --config
-  skip_children=true`，最终退出 0；初次仅新测试换行不符合格式，已定向修正。
+skip_children=true`，最终退出 0；初次仅新测试换行不符合格式，已定向修正。
 - 永久隔离 SQLite 回归
   `luna_schema_nine_reparse_preserves_identity_and_prices_titles_after_source_deletion`
   沿生产解析／扫描／留存路径覆盖 schema-9 有源重解析、请求键及账号隔离、
@@ -244,12 +265,12 @@ Codex／OMP 正式源发现及 OMP 同账号校验，使用完全隔离的合成
 没有扫描真实用户历史。4 个场景各执行冷扫与删除源文件后的独立新进程重启，共 8 次真实运行
 全部退出 0；每组完整 API／credits history DTO 完全相等，不只比较公式或单个金额：
 
-| 输入场景 | tokens | API USD | credits 美元等值 | 完整性／未知语义 |
-| --- | ---: | ---: | ---: | --- |
-| Codex Terra Fast 272001 prompt 与 Standard 272000 prompt，无写缓存 | 564001 | 1.3130002 | 0.8178001 | complete |
-| 同两条各增加 60000 个 30m 与 60000 个 12h 写缓存，prompt 总数不变 | 564001 | 1.8380002 | 0.8178001 | complete；与上行差 $0.525 是 API 写缓存溢价 |
-| 首行再加一条 Terra Ultrafast 110 tokens | 564111 | 1.3130002 | 0.8178001 | partial；保留已知金额，Terra 不列为未知模型 |
-| OMP 显式 priority、缺速度、真正未知模型各 110 tokens | 330 | 0.0003 | 0.0003 | partial；只计显式 Fast，缺速度不猜，unknownModels 仅含 `missing-terra-model` |
+| 输入场景                                                           | tokens |   API USD | credits 美元等值 | 完整性／未知语义                                                             |
+| ------------------------------------------------------------------ | -----: | --------: | ---------------: | ---------------------------------------------------------------------------- |
+| Codex Terra Fast 272001 prompt 与 Standard 272000 prompt，无写缓存 | 564001 | 1.3130002 |        0.8178001 | complete                                                                     |
+| 同两条各增加 60000 个 30m 与 60000 个 12h 写缓存，prompt 总数不变  | 564001 | 1.8380002 |        0.8178001 | complete；与上行差 $0.525 是 API 写缓存溢价                                  |
+| 首行再加一条 Terra Ultrafast 110 tokens                            | 564111 | 1.3130002 |        0.8178001 | partial；保留已知金额，Terra 不列为未知模型                                  |
+| OMP 显式 priority、缺速度、真正未知模型各 110 tokens               |    330 |    0.0003 |           0.0003 | partial；只计显式 Fast，缺速度不猜，unknownModels 仅含 `missing-terra-model` |
 
 OMP 模型明细保留 `Oh My Pi` 来源。上述无写／写缓存两组也与私有版相同输入的实际扫描结果一致。
 临时 example 初始直接启动缺动态库，补其 GNU debug 根目录的 `WebView2Loader.dll`
@@ -273,7 +294,6 @@ OMP 模型明细保留 `Oh My Pi` 来源。上述无写／写缓存两组也与�
 - 只构建和静态核身份，没有执行公开安装程序／应用、安装、提交／推送或创建 GitHub Release。
   临时执行器、合成 SQLite／账号元数据及 example 编译工件已清理；精简收据仅在本地留存，
   旧版本安装包保持不变。
-
 
 ## 0.5.11 OMP fork 计费证据修复（源码验收）
 
@@ -749,12 +769,9 @@ Claude OAuth 自定义远端端点及凭据请求的重定向必须使用 HTTPS�
 Claude OAuth custom remote endpoints and credential-request redirects now require HTTPS. Loopback
 HTTP remains available for local development; access/refresh tokens are not sent to remote plaintext endpoints.
 
-Antigravity 本机语言服务不再跟随重定向，防止本机自签证书兼容设置及 CSRF token 扩散到其他端点；
-远端客户端继续使用正常证书验证。
+Antigravity 在 0.5.19 已改用[新的配额来源](providers/antigravity.md)。
 
-Antigravity local language-server requests no longer follow redirects, keeping local self-signed
-certificate compatibility and CSRF tokens confined to the discovered loopback service. Remote
-requests retain normal certificate validation.
+As of 0.5.19, Antigravity uses the [new quota sources](providers/antigravity.md).
 
 Rustls 更新至 0.23.45，修复 [GHSA-2mjx-qc3c-rqvc](https://github.com/advisories/GHSA-2mjx-qc3c-rqvc)；
 同时满足该版本所需的 aws-lc-rs／aws-lc-sys 和 rustls-webpki 依赖约束。

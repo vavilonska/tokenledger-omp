@@ -1,348 +1,434 @@
-use chrono::DateTime;
-use serde_json::Value;
+use std::marker::PhantomData;
+
+use chrono::{DateTime, Utc};
+use serde::{
+    de::{value::MapAccessDeserializer, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use serde_json::{Map, Value};
 
 use crate::models::{QuotaFormat, QuotaWindow};
 
-const MODEL_BLACKLIST: [&str; 9] = [
-    "MODEL_CHAT_20706",
-    "MODEL_CHAT_23310",
-    "MODEL_GOOGLE_GEMINI_2_5_FLASH",
-    "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING",
-    "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
-    "MODEL_GOOGLE_GEMINI_2_5_PRO",
-    "MODEL_PLACEHOLDER_M19",
-    "MODEL_PLACEHOLDER_M9",
-    "MODEL_PLACEHOLDER_M12",
-];
-
-#[derive(Debug)]
-pub struct ModelConfig {
-    label: String,
-    model_id: Option<String>,
-    remaining_fraction: f64,
-    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+struct Bucket {
+    key: &'static str,
+    alias: Option<&'static str>,
+    id: &'static str,
+    label: &'static str,
+    period_seconds: u64,
 }
 
-const BUCKETS: [(&str, &str, &str, u64); 4] = [
-    ("gemini-5h", "geminiPro", "Session", 5 * 60 * 60),
-    ("gemini-weekly", "geminiWeekly", "Weekly", 7 * 24 * 60 * 60),
-    ("3p-5h", "claude", "Claude", 5 * 60 * 60),
-    (
-        "3p-weekly",
-        "claudeWeekly",
-        "Claude Weekly",
-        7 * 24 * 60 * 60,
-    ),
+const BUCKETS: [Bucket; 4] = [
+    Bucket {
+        key: "gemini-5h",
+        alias: None,
+        id: "geminiPro",
+        label: "Session",
+        period_seconds: 5 * 60 * 60,
+    },
+    Bucket {
+        key: "gemini-weekly",
+        alias: None,
+        id: "geminiWeekly",
+        label: "Weekly",
+        period_seconds: 7 * 24 * 60 * 60,
+    },
+    Bucket {
+        key: "3p-5h",
+        alias: Some("claude-5h"),
+        id: "claude",
+        label: "Claude",
+        period_seconds: 5 * 60 * 60,
+    },
+    Bucket {
+        key: "3p-weekly",
+        alias: Some("claude-weekly"),
+        id: "claudeWeekly",
+        label: "Claude Weekly",
+        period_seconds: 7 * 24 * 60 * 60,
+    },
 ];
 
-pub fn parse_quota_summary(value: &Value) -> Option<Vec<QuotaWindow>> {
-    let groups = value
-        .pointer("/response/groups")
-        .or_else(|| value.get("groups"))?
-        .as_array()?;
-    let mut found = std::collections::HashMap::new();
-    for bucket in groups
-        .iter()
-        .filter_map(|group| group.get("buckets").and_then(Value::as_array))
-        .flatten()
-    {
-        let Some(id) = bucket.get("bucketId").and_then(Value::as_str) else {
-            continue;
-        };
-        if !BUCKETS.iter().any(|spec| spec.0 == id) || found.contains_key(id) {
-            continue;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum QuotaParseError {
+    Invalid,
+    Expired,
+}
+
+struct Measurement {
+    remaining: f64,
+    resets_at: Option<DateTime<Utc>>,
+}
+
+impl Measurement {
+    fn read(bucket: &Value, read_fraction: impl FnOnce(&Value) -> Option<f64>) -> Option<Self> {
+        if !matches!(
+            bucket.get("disabled"),
+            None | Some(Value::Null | Value::Bool(false))
+        ) {
+            return None;
         }
-        let Some(fraction) = bucket.get("remainingFraction").and_then(number) else {
-            continue;
-        };
-        let reset = bucket
-            .get("resetTime")
+        let remaining = read_fraction(bucket.get("remaining_fraction")?)?;
+        if !(0.0..=1.0).contains(&remaining) {
+            return None;
+        }
+        let resets_at = bucket
+            .get("reset_time")
             .and_then(Value::as_str)
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .map(|date| date.to_utc());
-        found.insert(id.to_owned(), (fraction, reset));
-    }
-    Some(
-        BUCKETS
-            .iter()
-            .filter_map(|(bucket_id, quota_id, label, period_seconds)| {
-                let (remaining, resets_at) = found.get(*bucket_id)?;
-                Some(QuotaWindow {
-                    id: (*quota_id).into(),
-                    label: (*label).into(),
-                    used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
-                    resets_at: *resets_at,
-                    period_seconds: *period_seconds,
-                    format: QuotaFormat::Percent,
-                    used_value: None,
-                    limit_value: None,
-                    unit: None,
-                    estimated: false,
-                    source_note: None,
-                })
-            })
-            .collect(),
-    )
-}
-
-pub fn parse_plan(value: &Value) -> Option<String> {
-    let raw = value
-        .pointer("/userStatus/userTier/name")
-        .or_else(|| value.pointer("/userStatus/planStatus/planInfo/planName"))
-        .and_then(Value::as_str)?
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(value) = raw.strip_prefix("Google AI ") {
-        return Some(title_case(value));
-    }
-    for tier in ["Ultra", "Pro", "Free"] {
-        if raw
-            .to_ascii_lowercase()
-            .contains(&tier.to_ascii_lowercase())
-        {
-            return Some(tier.into());
-        }
-    }
-    Some(title_case(raw))
-}
-
-pub fn parse_user_status(value: &Value) -> Option<(Option<String>, Vec<ModelConfig>)> {
-    value.get("userStatus")?;
-    let configs = value
-        .pointer("/userStatus/cascadeModelConfigData/clientModelConfigs")
-        .and_then(Value::as_array)
-        .map(|values| values.iter().filter_map(model_from_ls).collect())
-        .unwrap_or_default();
-    Some((parse_plan(value), configs))
-}
-
-pub fn parse_command_model_configs(value: &Value) -> Option<Vec<ModelConfig>> {
-    Some(
-        value
-            .get("clientModelConfigs")?
-            .as_array()?
-            .iter()
-            .filter_map(model_from_ls)
-            .collect(),
-    )
-}
-
-pub fn parse_cloud_models(value: &Value) -> Vec<ModelConfig> {
-    let Some(models) = value.get("models").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    models
-        .iter()
-        .filter_map(|(key, model)| {
-            if model.get("isInternal").and_then(Value::as_bool) == Some(true) {
-                return None;
-            }
-            let label = model
-                .get("displayName")
-                .and_then(Value::as_str)
-                .and_then(trimmed)
-                .or_else(|| model.get("label").and_then(Value::as_str).and_then(trimmed))?;
-            let model_id = model
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(trimmed)
-                .unwrap_or(key)
-                .to_owned();
-            Some(model_config(label, Some(model_id), model.get("quotaInfo")))
-        })
-        .collect()
-}
-
-pub fn parse_quota_buckets(value: &Value) -> Vec<ModelConfig> {
-    value
-        .get("buckets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|bucket| {
-            let id = bucket
-                .get("modelId")
-                .and_then(Value::as_str)
-                .and_then(trimmed)?
-                .to_owned();
-            Some(model_config(&id, Some(id.clone()), Some(bucket)))
-        })
-        .collect()
-}
-
-pub fn build_legacy_quotas(configs: Vec<ModelConfig>) -> Vec<QuotaWindow> {
-    let mut gemini: Option<(f64, Option<chrono::DateTime<chrono::Utc>>)> = None;
-    let mut claude: Option<(f64, Option<chrono::DateTime<chrono::Utc>>)> = None;
-    for config in configs {
-        if config
-            .model_id
-            .as_deref()
-            .is_some_and(|id| MODEL_BLACKLIST.contains(&id))
-        {
-            continue;
-        }
-        let pool = if config.label.to_ascii_lowercase().contains("gemini") {
-            &mut gemini
-        } else {
-            &mut claude
-        };
-        if pool
-            .as_ref()
-            .is_none_or(|(remaining, _)| config.remaining_fraction < *remaining)
-        {
-            *pool = Some((config.remaining_fraction, config.resets_at));
-        }
-    }
-    [
-        ("geminiPro", "Session", gemini),
-        ("claude", "Claude", claude),
-    ]
-    .into_iter()
-    .filter_map(|(id, label, pool)| {
-        let (remaining, resets_at) = pool?;
-        Some(QuotaWindow {
-            id: id.into(),
-            label: label.into(),
-            used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.to_utc())
+            .filter(|value| *value != DateTime::<Utc>::UNIX_EPOCH);
+        Some(Self {
+            remaining,
             resets_at,
-            period_seconds: 5 * 60 * 60,
+        })
+    }
+
+    fn into_window(self, bucket: &Bucket) -> QuotaWindow {
+        QuotaWindow {
+            id: bucket.id.into(),
+            label: bucket.label.into(),
+            used_percent: ((1.0 - self.remaining) * 100.0).round(),
+            resets_at: self.resets_at,
+            period_seconds: bucket.period_seconds,
             format: QuotaFormat::Percent,
             used_value: None,
             limit_value: None,
             unit: None,
             estimated: false,
             source_note: None,
-        })
-    })
-    .collect()
-}
-
-fn model_from_ls(value: &Value) -> Option<ModelConfig> {
-    let label = value
-        .get("label")
-        .and_then(Value::as_str)
-        .and_then(trimmed)?;
-    let model_id = value
-        .pointer("/modelOrAlias/model")
-        .and_then(Value::as_str)
-        .and_then(trimmed)
-        .map(str::to_owned);
-    Some(model_config(label, model_id, value.get("quotaInfo")))
-}
-
-fn model_config(label: &str, model_id: Option<String>, quota: Option<&Value>) -> ModelConfig {
-    ModelConfig {
-        label: label.to_owned(),
-        model_id,
-        remaining_fraction: quota
-            .and_then(|value| value.get("remainingFraction"))
-            .and_then(number)
-            .unwrap_or(0.0),
-        resets_at: quota
-            .and_then(|value| value.get("resetTime"))
-            .and_then(Value::as_str)
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .map(|date| date.to_utc()),
+        }
     }
 }
 
-fn trimmed(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (!value.is_empty()).then_some(value)
-}
-
-fn title_case(value: &str) -> String {
-    value
-        .split_whitespace()
-        .map(|word| {
-            let mut chars = word.chars();
-            chars
-                .next()
-                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-                .unwrap_or_default()
+fn current_windows(
+    measurements: [Option<Measurement>; BUCKETS.len()],
+    now: DateTime<Utc>,
+) -> Result<Vec<QuotaWindow>, QuotaParseError> {
+    if measurements.iter().all(Option::is_none) {
+        return Err(QuotaParseError::Invalid);
+    }
+    let windows: Vec<_> = BUCKETS
+        .iter()
+        .zip(measurements)
+        .filter_map(|(bucket, measurement)| {
+            let measurement = measurement?;
+            measurement
+                .resets_at
+                .is_none_or(|reset| reset > now)
+                .then(|| measurement.into_window(bucket))
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    if windows.is_empty() {
+        Err(QuotaParseError::Expired)
+    } else {
+        Ok(windows)
+    }
 }
 
-fn number(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-        .filter(|value| value.is_finite())
+fn read_json_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, QuotaParseError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let payload = object(&mut deserializer).map_err(|_| QuotaParseError::Invalid)?;
+    deserializer.end().map_err(|_| QuotaParseError::Invalid)?;
+    Ok(payload)
+}
+
+// A derived struct would also accept a positional JSON array. The wire protocol
+// uses objects; enforce that shape while retaining duplicate-field rejection.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn parse_cli_quota_summary(
+    bytes: &[u8],
+    now: DateTime<Utc>,
+) -> Result<Vec<QuotaWindow>, QuotaParseError> {
+    use std::borrow::Cow;
+
+    #[derive(Deserialize)]
+    struct Response<'a> {
+        #[serde(borrow)]
+        status: Cow<'a, str>,
+        num_turns: u64,
+        #[serde(borrow)]
+        conversation_id: Cow<'a, str>,
+        #[serde(borrow, deserialize_with = "object")]
+        command: UsageCommand<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct UsageCommand<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(deserialize_with = "object")]
+        data: UsageData,
+    }
+
+    #[derive(Deserialize)]
+    struct UsageData {
+        groups: Vec<Value>,
+    }
+
+    let response: Response<'_> = read_json_object(bytes)?;
+    if response.status != "SUCCESS"
+        || response.num_turns != 0
+        || !response.conversation_id.is_empty()
+        || response.command.name != "usage"
+    {
+        return Err(QuotaParseError::Invalid);
+    }
+
+    let mut measurements = [const { None }; BUCKETS.len()];
+    for bucket in response
+        .command
+        .data
+        .groups
+        .iter()
+        .filter_map(|group| group.get("buckets")?.as_array())
+        .flatten()
+    {
+        let Some(key) = bucket.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(index) = BUCKETS.iter().position(|spec| spec.key == key) else {
+            continue;
+        };
+        if measurements[index].is_none() {
+            measurements[index] = Measurement::read(bucket, |value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str()?.parse::<f64>().ok())
+            });
+        }
+    }
+    current_windows(measurements, now)
+}
+
+pub(super) fn parse_statusline(
+    bytes: &[u8],
+    now: DateTime<Utc>,
+) -> Result<(Option<String>, Vec<QuotaWindow>), QuotaParseError> {
+    #[derive(Deserialize)]
+    struct Payload {
+        quota: Map<String, Value>,
+        #[serde(default)]
+        plan_tier: Value,
+    }
+
+    let Payload { quota, plan_tier } = read_json_object(bytes)?;
+    let measurements = BUCKETS.each_ref().map(|bucket| {
+        // A present canonical key wins even when it is disabled or malformed.
+        let value = quota.get(bucket.key).or_else(|| quota.get(bucket.alias?))?;
+        Measurement::read(value, Value::as_f64)
+    });
+    let windows = current_windows(measurements, now)?;
+    let plan = plan_tier.as_str().and_then(|raw| {
+        let raw = raw.trim();
+        [
+            ("Free", "Google AI Free"),
+            ("Pro", "Google AI Pro"),
+            ("Ultra", "Google AI Ultra"),
+        ]
+        .into_iter()
+        .find(|(tier, branded)| raw.eq_ignore_ascii_case(tier) || raw.eq_ignore_ascii_case(branded))
+        .map(|(tier, _)| tier.to_owned())
+    });
+    Ok((plan, windows))
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::json;
 
-    use super::{
-        build_legacy_quotas, parse_cloud_models, parse_command_model_configs, parse_quota_buckets,
-        parse_quota_summary, parse_user_status,
-    };
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        "2026-11-30T12:00:00Z".parse().unwrap()
+    }
+
+    const CLI: &str = r#"{
+        "status":"SUCCESS", "num_turns":0, "conversation_id":"",
+        "command":{"name":"usage", "data":{"groups":[{"buckets":[
+            {"id":"gemini-5h","remaining_fraction":1,"reset_time":"2026-11-30T12:00:00Z"},
+            {"id":"gemini-weekly","remaining_fraction":"0.625","reset_time":"2026-12-02T10:00:00+02:00"},
+            {"id":"3p-5h","remaining_fraction":0,"reset_time":"1970-01-01T01:00:00+01:00"},
+            {"id":"3p-weekly","remaining_fraction":0.5,"disabled":true},
+            {"id":"claude-weekly","remaining_fraction":0.5},
+            {"id":"unrelated","remaining_fraction":0.25}
+        ]}]}}
+    }"#;
 
     #[test]
-    fn maps_authoritative_pool_summary_in_fixed_order() {
-        let value: Value = serde_json::from_str(include_str!("fixtures/quota_summary.json"))
-            .expect("valid fixture");
-        let quotas = parse_quota_summary(&value).unwrap();
+    fn maps_only_current_official_cli_buckets() {
+        let quotas = parse_cli_quota_summary(CLI.as_bytes(), now()).unwrap();
         assert_eq!(quotas.len(), 2);
-        assert_eq!(quotas[0].id, "geminiPro");
-        assert_eq!(quotas[0].used_percent, 20.0);
-        assert_eq!(quotas[1].id, "claudeWeekly");
+        assert_eq!(quotas[0].id, "geminiWeekly");
+        assert_eq!(quotas[0].used_percent, 38.0);
+        assert_eq!(quotas[0].period_seconds, 604_800);
+        assert_eq!(
+            quotas[0].resets_at,
+            Some("2026-12-02T08:00:00Z".parse().unwrap())
+        );
+        assert_eq!(quotas[1].id, "claude");
+        assert_eq!(quotas[1].used_percent, 100.0);
+        assert_eq!(quotas[1].period_seconds, 18_000);
+        assert_eq!(quotas[1].resets_at, None);
     }
 
     #[test]
-    fn pools_language_server_models_by_the_worst_remaining_fraction() {
-        let value = json!({"userStatus": {
-            "userTier": {"name": "Google AI Pro"},
-            "cascadeModelConfigData": {"clientModelConfigs": [
-                {"label": "Gemini 3 Pro", "quotaInfo": {"remainingFraction": 0.5}},
-                {"label": "Gemini Flash", "quotaInfo": {"remainingFraction": 0.8}},
-                {"label": "Claude Sonnet", "quotaInfo": {"remainingFraction": 0.7}}
-            ]}
-        }});
-        let (plan, configs) = parse_user_status(&value).unwrap();
-        let quotas = build_legacy_quotas(configs);
+    fn rejects_any_non_usage_or_ambiguous_cli_envelope() {
+        for (valid, invalid) in [
+            (r#""status":"SUCCESS""#, r#""status":"ERROR""#),
+            (
+                r#""status":"SUCCESS""#,
+                r#""status":"ERROR","status":"SUCCESS""#,
+            ),
+            (r#""num_turns":0"#, r#""num_turns":1"#),
+            (r#""num_turns":0"#, r#""num_turns":"0""#),
+            (r#""num_turns":0"#, r#""num_turns":0.0"#),
+            (r#""num_turns":0"#, r#""num_turns":1,"num_turns":0"#),
+            (r#""conversation_id":"""#, r#""conversation_id":" ""#),
+            (r#""conversation_id":"""#, r#""conversation_id":null"#),
+            (r#""name":"usage""#, r#""name":"quota""#),
+            (r#""name":"usage""#, r#""name":"quota","name":"usage""#),
+        ] {
+            assert_eq!(
+                parse_cli_quota_summary(CLI.replace(valid, invalid).as_bytes(), now()),
+                Err(QuotaParseError::Invalid),
+                "{invalid}"
+            );
+        }
+        let good: Value = serde_json::from_str(CLI).unwrap();
+        let command = &good["command"];
+        let data = &command["data"];
+        let groups = &data["groups"];
+        for rejected in [
+            json!(["SUCCESS", 0, "", command]),
+            json!({"status":"SUCCESS","num_turns":0,"conversation_id":"","command":["usage",data]}),
+            json!({"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{"name":"usage","data":[groups]}}),
+            json!({"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{"name":"usage","data":{"groups":{"notAnArray":groups}}}}),
+            json!({"status":"SUCCESS","num_turns":0,"command": command}),
+        ] {
+            assert_eq!(
+                parse_cli_quota_summary(&serde_json::to_vec(&rejected).unwrap(), now()),
+                Err(QuotaParseError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_statusline_plan_and_canonical_keys_without_filling_expired_buckets() {
+        let (plan, quotas) = parse_statusline(
+            br#"{"plan_tier":"  google AI pRo  ","quota":{
+                "gemini-5h":{"remaining_fraction":0.4,"reset_time":"2026-11-30T14:00:00+02:00"},
+                "gemini-weekly":{"remaining_fraction":0.25,"reset_time":"invalid"},
+                "claude-5h":{"remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"},
+                "claude-weekly":{"remaining_fraction":0.75},
+                "3p-weekly":{"remaining_fraction":0.1,"disabled":true}
+            }}"#,
+            now(),
+        )
+        .unwrap();
         assert_eq!(plan.as_deref(), Some("Pro"));
-        assert_eq!(
-            quotas
-                .iter()
-                .map(|quota| quota.id.as_str())
-                .collect::<Vec<_>>(),
-            ["geminiPro", "claude"]
-        );
-        assert_eq!(quotas[0].used_percent, 50.0);
-        assert_eq!(quotas[1].used_percent, 30.0);
+        assert_eq!(quotas.len(), 2);
+        assert_eq!(quotas[0].id, "geminiWeekly");
+        assert_eq!(quotas[0].used_percent, 75.0);
+        assert_eq!(quotas[1].id, "claude");
+        assert_eq!(quotas[1].used_percent, 50.0);
+        assert!(quotas.iter().all(|quota| quota.resets_at.is_none()));
+
+        for canonical in [json!(null), json!({"remaining_fraction":1.01})] {
+            let payload = json!({"quota":{
+                "3p-5h":canonical,
+                "claude-5h":{"remaining_fraction":0.4}
+            }});
+            assert_eq!(
+                parse_statusline(&serde_json::to_vec(&payload).unwrap(), now()),
+                Err(QuotaParseError::Invalid)
+            );
+        }
     }
 
     #[test]
-    fn command_models_cloud_models_and_quota_buckets_share_pooling_rules() {
-        let command = json!({"clientModelConfigs": [
-            {"label": "Claude Opus", "quotaInfo": {"remainingFraction": 0.25}}
-        ]});
-        assert_eq!(
-            build_legacy_quotas(parse_command_model_configs(&command).unwrap())[0].id,
-            "claude"
+    fn displays_only_known_statusline_tiers_and_all_four_supported_buckets() {
+        for (tier, expected) in [
+            (json!("  ULTRA "), Some("Ultra")),
+            (json!("Google AI Free"), Some("Free")),
+            (json!("Google AI Pro trial"), None),
+            (json!(123), None),
+        ] {
+            let payload = json!({"plan_tier": tier, "quota":{
+                "gemini-5h":{"remaining_fraction":0},
+                "gemini-weekly":{"remaining_fraction":1},
+                "3p-5h":{"remaining_fraction":0.5},
+                "3p-weekly":{"remaining_fraction":0.25},
+                "claude-5h":{"remaining_fraction":0.8}
+            }});
+            let (plan, windows) =
+                parse_statusline(&serde_json::to_vec(&payload).unwrap(), now()).unwrap();
+            assert_eq!(plan.as_deref(), expected);
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|window| (window.id.as_str(), window.used_percent))
+                    .collect::<Vec<_>>(),
+                [
+                    ("geminiPro", 100.0),
+                    ("geminiWeekly", 0.0),
+                    ("claude", 50.0),
+                    ("claudeWeekly", 75.0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_expired_from_invalid_quota_for_both_sources() {
+        let expired =
+            r#"{"id":"gemini-5h","remaining_fraction":1,"reset_time":"2026-11-30T11:59:59Z"}"#;
+        let cli = format!(
+            r#"{{"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{{"name":"usage","data":{{"groups":[{{"buckets":[{expired}]}}]}}}}}}"#
         );
-
-        let cloud = json!({"models": {
-            "good": {"model": "MODEL_GOOD", "displayName": "Gemini 3 Pro", "quotaInfo": {"remainingFraction": 0.4}},
-            "internal": {"displayName": "Claude Internal", "isInternal": true},
-            "blacklisted": {"model": "MODEL_GOOGLE_GEMINI_2_5_PRO", "displayName": "Gemini 2.5 Pro"}
-        }});
-        let quotas = build_legacy_quotas(parse_cloud_models(&cloud));
-        assert_eq!(quotas.len(), 1);
-        assert_eq!(quotas[0].used_percent, 60.0);
-
-        let buckets = json!({"buckets": [
-            {"modelId": "gemini-3-pro", "remainingFraction": 0.5},
-            {"modelId": "gemini-3-flash", "remainingFraction": 0.9}
-        ]});
-        let quotas = build_legacy_quotas(parse_quota_buckets(&buckets));
-        assert_eq!(quotas[0].id, "geminiPro");
-        assert_eq!(quotas[0].used_percent, 50.0);
+        let statusline = format!(r#"{{"quota":{{"gemini-5h":{expired}}}}}"#);
+        assert_eq!(
+            parse_cli_quota_summary(cli.as_bytes(), now()),
+            Err(QuotaParseError::Expired)
+        );
+        assert_eq!(
+            parse_statusline(statusline.as_bytes(), now()),
+            Err(QuotaParseError::Expired)
+        );
+        for payload in [
+            br#"{"quota":{"gemini-5h":{"remaining_fraction":-0.01}}}"#.as_slice(),
+            br#"{"quota":{"gemini-5h":{"remaining_fraction":"0.50"}}}"#,
+            br#"{"quota":{"gemini-5h":{"remaining_amount":1}}}"#,
+            br#"{"quota":{"unrelated":{"remaining_fraction":0.5}}}"#,
+            br#"{"quota":[]}"#,
+            br#"[{"gemini-5h":{"remaining_fraction":0.5}},"Pro"]"#,
+            br#"{"quota":{"gemini-5h":{"remaining_fraction":0.5}}} junk"#,
+        ] {
+            assert_eq!(
+                parse_statusline(payload, now()),
+                Err(QuotaParseError::Invalid)
+            );
+        }
     }
 }
