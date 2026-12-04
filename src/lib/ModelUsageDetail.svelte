@@ -8,20 +8,23 @@
     credits?: boolean;
     breakdown: ModelUsageBreakdown;
     estimateComplete?: boolean;
-    top: number;
-    onEnter: () => void;
-    onLeave: () => void;
+    top?: number;
+    native?: boolean;
+    onEnter?: () => void;
+    onLeave?: () => void;
   }
 
   let {
     title,
     breakdown,
-    top,
+    top = 0,
+    native = false,
     onEnter,
     onLeave,
     credits = false,
     estimateComplete = true,
   }: Props = $props();
+  let pointerInside = false;
   const cacheRateTitle =
     'Cache read tokens / all prompt tokens; output excluded. Unknown if prompt usage is incomplete.';
 
@@ -71,11 +74,24 @@
 
 <div
   class="model-usage-detail"
-  style={`top:${top}px;max-height:max(0px,calc(100vh - ${top}px - 8px))`}
+  class:detail-card--native={native}
+  style={native ? undefined : `top:${top}px;max-height:max(0px,calc(100vh - ${top}px - 8px))`}
   role="tooltip"
+  tabindex="-1"
   aria-label={`${title} model usage`}
-  onmouseenter={onEnter}
-  onmouseleave={onLeave}
+  onmouseenter={() => {
+    pointerInside = true;
+    onEnter?.();
+  }}
+  onmouseleave={(event) => {
+    pointerInside = false;
+    if (!event.currentTarget.contains(document.activeElement)) onLeave?.();
+  }}
+  onfocusin={onEnter}
+  onfocusout={(event) => {
+    if (!pointerInside && !event.currentTarget.contains(event.relatedTarget as Node | null))
+      onLeave?.();
+  }}
 >
   <h3>{title}</h3>
   <div class="model-usage-cache model-usage-cache-total" title={cacheRateTitle}>
@@ -141,20 +157,22 @@
 <style>
   :global {
     .model-usage-detail {
-      position: fixed;
-      right: 8px;
-      z-index: 100;
       box-sizing: border-box;
-      width: 280px;
-      max-width: calc(100vw - 16px);
       padding: 14px;
-      overflow-y: auto;
       border: 1px solid var(--separator);
       border-radius: 12px;
       color: var(--text);
       background: color-mix(in srgb, var(--tray) 97%, transparent);
       box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
       animation: model-detail-in 120ms ease-out both;
+    }
+
+    .model-usage-detail:not(.detail-card--native) {
+      position: fixed;
+      right: 8px;
+      z-index: 100;
+      width: min(280px, calc(100vw - 16px));
+      overflow-y: auto;
     }
 
     .model-usage-detail h3 {

@@ -88,14 +88,15 @@ impl OpenCodeUsageScanner {
                 Err(()) => failed_databases += 1,
             }
         }
-        let events = deduplicate_events(events, pricing);
+        let events = deduplicate_events(events);
         self.storage
-            .record_usage_events(
+            .record_usage_events_merged(
                 "opencode",
                 LEDGER_IDENTITY,
                 LEDGER_SCHEMA_VERSION,
                 &events,
                 OpenCodeUsageEvent::event_key,
+                OpenCodeUsageEvent::merge_retained,
             )
             .map_err(|_| OpenCodeError::UsageStorage)?;
         let events = self
@@ -165,10 +166,7 @@ impl OpenCodeUsageScanner {
     }
 }
 
-fn deduplicate_events(
-    events: Vec<OpenCodeUsageEvent>,
-    pricing: &ModelPricing,
-) -> Vec<OpenCodeUsageEvent> {
+fn deduplicate_events(events: Vec<OpenCodeUsageEvent>) -> Vec<OpenCodeUsageEvent> {
     let mut deduplicated = HashMap::<(String, String), OpenCodeUsageEvent>::new();
     for candidate in events {
         let (session, message) = candidate.key();
@@ -177,9 +175,7 @@ fn deduplicate_events(
                 entry.insert(candidate);
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if candidate.is_better_than(entry.get(), pricing) {
-                    entry.insert(candidate);
-                }
+                entry.get_mut().merge_duplicate(candidate);
             }
         }
     }
@@ -223,7 +219,7 @@ fn aggregate_history(
                 record.cache_usage,
             );
         }
-        if record.tokens > 0 && (record.incomplete_cost || record.cost.is_none()) {
+        if record.incomplete_cost {
             accumulator.mark_incomplete(date);
             if record.unknown_model {
                 accumulator.add_unknown_model(date, &record.model);
@@ -281,14 +277,11 @@ mod unit_tests {
                 parts: Vec::new(),
             }
         };
-        let records = deduplicate_events(
-            vec![
-                event(100, None, "gpt-6.1-sol"),
-                event(200, Some(2.0), "gpt-6.1-sol"),
-                event(300, None, "unpriced-model"),
-            ],
-            &pricing,
-        )
+        let records = deduplicate_events(vec![
+            event(100, None, "gpt-6.1-sol"),
+            event(200, Some(2.0), "gpt-6.1-sol"),
+            event(300, None, "unpriced-model"),
+        ])
         .into_iter()
         .map(|event| event.into_usage(&pricing))
         .collect::<Vec<_>>();
@@ -301,17 +294,24 @@ mod unit_tests {
     #[test]
     fn calendar_window_keeps_first_midnight_and_rejects_future_instants() {
         let now = Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 0).unwrap();
-        let first = now.with_timezone(&chrono::Local).date_naive()
-            .checked_sub_days(chrono::Days::new(29)).unwrap();
+        let first = now
+            .with_timezone(&chrono::Local)
+            .date_naive()
+            .checked_sub_days(chrono::Days::new(29))
+            .unwrap();
         let midnight = chrono::Local
             .from_local_datetime(&first.and_hms_opt(0, 0, 0).unwrap())
-            .single().unwrap().to_utc();
+            .single()
+            .unwrap()
+            .to_utc();
         let rows = [
             midnight - chrono::Duration::seconds(1),
             midnight,
             now,
             now + chrono::Duration::seconds(1),
-        ].into_iter().map(|timestamp| {
+        ]
+        .into_iter()
+        .map(|timestamp| {
             let mut row = record(100, Some(1.0), true);
             row.timestamp = timestamp;
             row
@@ -323,6 +323,62 @@ mod unit_tests {
         assert_eq!(period.estimated_cost_usd, Some(2.0));
         assert_eq!(history.daily.len(), 2);
         assert_eq!(history.daily.last().unwrap().date, first.to_string());
+    }
+
+    #[test]
+    fn sol_fast_estimates_use_request_date_and_explicit_cost_stays_exact() {
+        let pricing = crate::pricing::test_bundled_pricing();
+        for (month, day, exact, expected) in [
+            (11, 30, None, 9.96),
+            (12, 1, None, 13.2),
+            (12, 1, Some(0.5), 0.5),
+        ] {
+            let now = Utc.with_ymd_and_hms(2026, month, day, 0, 0, 0).unwrap();
+            let mut message = serde_json::json!({
+                "role": "assistant", "providerID": "opencode", "modelID": "gpt-5.6-sol-fast",
+                "tokens": {
+                    "input": 300_000, "output": 50_000, "total": 550_000,
+                    "cache": {"read": 100_000, "write": 100_000}
+                }
+            });
+            if let Some(cost) = exact {
+                message["cost"] = serde_json::json!(cost);
+            }
+            let record = parse_message("s".into(), "m".into(), Some(now.timestamp()), &message)
+                .unwrap()
+                .into_usage(&[], &pricing);
+            let history = aggregate_history([record], now);
+            let period = history.today.unwrap();
+            assert_eq!(period.tokens, 550_000);
+            assert!(period.estimate_complete);
+            assert_eq!(period.cost_estimated, exact.is_none());
+            assert!((period.estimated_cost_usd.unwrap() - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn dated_sol_requests_switch_rates_at_the_utc_december_boundary() {
+        let pricing = crate::pricing::test_bundled_pricing();
+        let message = serde_json::json!({
+            "role": "assistant", "providerID": "opencode", "modelID": "gpt-5.6-sol-2026-07-09",
+            "tokens": {
+                "input": 100_000, "output": 10_000, "total": 110_000,
+                "cache": {"read": 0, "write": 0}
+            }
+        });
+        for (now, expected) in [
+            (Utc.with_ymd_and_hms(2026, 11, 30, 23, 59, 59).unwrap(), 0.6),
+            (Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(), 0.8),
+        ] {
+            let record = parse_message("s".into(), "m".into(), Some(now.timestamp()), &message)
+                .unwrap()
+                .into_usage(&[], &pricing);
+            let period = aggregate_history([record], now).last_30_days.unwrap();
+            assert_eq!(period.tokens, 110_000);
+            assert!(period.estimate_complete);
+            assert!(period.cost_estimated);
+            assert!((period.estimated_cost_usd.unwrap() - expected).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -426,6 +482,121 @@ mod completeness_cause_regressions {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn step_totals_gate_estimates_but_not_recorded_step_costs() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let message = serde_json::json!({
+            "role": "assistant", "providerID": "opencode", "modelID": "gpt-6-astra"
+        });
+        let billed_step = parse_part(&serde_json::json!({
+            "type": "step-finish", "tokens": {"input": 50, "total": 50}, "cost": 0.5
+        }))
+        .unwrap();
+        for total in [0, 999] {
+            for exact in [None, Some(0.25)] {
+                let mut step = serde_json::json!({
+                    "type": "step_finish", "tokens": {"input": 100, "output": 10, "total": total}
+                });
+                if let Some(cost) = exact {
+                    step["costUSD"] = serde_json::json!(cost);
+                }
+                let parts = [billed_step, parse_part(&step).unwrap()];
+                let record = parse_message("s".into(), "m".into(), Some(now.timestamp()), &message)
+                    .unwrap()
+                    .into_usage(&parts, &pricing);
+                let period = aggregate_history([record], now).last_30_days.unwrap();
+                assert_eq!(period.tokens, total + 50);
+                assert_eq!(
+                    period.estimated_cost_usd,
+                    Some(0.5 + exact.unwrap_or_default())
+                );
+                assert_eq!(period.estimate_complete, exact.is_some());
+                assert!(!period.cost_estimated);
+                assert!(period.unknown_models.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn step_estimates_cannot_hide_a_conflicting_message_total() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let parts = [
+            parse_part(&serde_json::json!({
+                "type": "step-finish", "tokens": {"input": 100, "output": 10, "total": 110}
+            }))
+            .unwrap(),
+            parse_part(&serde_json::json!({
+                "type": "step-finish", "tokens": {"input": 50, "total": 50}, "cost": 0.5
+            }))
+            .unwrap(),
+        ];
+        for total in [0, 999] {
+            let message = serde_json::json!({
+                "role": "assistant", "providerID": "opencode", "modelID": "gpt-6-astra",
+                "tokens": {"input": 100, "output": 10, "total": total}
+            });
+            let record = parse_message("s".into(), "m".into(), Some(now.timestamp()), &message)
+                .unwrap()
+                .into_usage(&parts, &pricing);
+            let period = aggregate_history([record], now).last_30_days.unwrap();
+            assert_eq!(period.tokens, total);
+            assert_eq!(period.estimated_cost_usd, Some(0.5));
+            assert!(!period.estimate_complete);
+            assert!(!period.cost_estimated);
+        }
+    }
+
+    #[test]
+    fn conflicting_zero_total_keeps_its_usage_or_exact_fee_when_deduplicated() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let event = |tokens, exact: Option<f64>| {
+            let mut message = serde_json::json!({
+                "role": "assistant", "providerID": "opencode", "modelID": "gpt-6-astra",
+                "tokens": tokens
+            });
+            if let Some(cost) = exact {
+                message["cost"] = serde_json::json!(cost);
+            }
+            OpenCodeUsageEvent {
+                message: parse_message("s".into(), "m".into(), Some(now.timestamp()), &message)
+                    .unwrap(),
+                parts: Vec::new(),
+            }
+        };
+        for (other_tokens, exact) in [
+            (
+                serde_json::json!({"input": 0, "output": 0, "total": 0}),
+                None,
+            ),
+            (
+                serde_json::json!({"input": 100, "output": 10, "total": 110}),
+                Some(0.5),
+            ),
+        ] {
+            let events = vec![
+                event(other_tokens, None),
+                event(
+                    serde_json::json!({"input": 100, "output": 10, "total": 0}),
+                    exact,
+                ),
+            ];
+            let history = aggregate_history(
+                deduplicate_events(events)
+                    .into_iter()
+                    .map(|event| event.into_usage(&pricing)),
+                now,
+            );
+            let period = history.last_30_days.unwrap();
+            assert_eq!(period.tokens, 0);
+            assert_eq!(period.estimated_cost_usd, exact);
+            assert_eq!(period.estimate_complete, exact.is_some());
+            assert!(!period.cost_estimated);
         }
     }
 }

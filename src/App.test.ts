@@ -405,6 +405,106 @@ describe('TokenLedger OMP dashboard', () => {
     ).toBeInTheDocument();
   });
 
+  it('withdraws expired Antigravity quotas, refreshes once, and keeps completed observations readable', async () => {
+    vi.useFakeTimers();
+    const clock = Date.parse('2035-02-10T12:00:00Z');
+    vi.setSystemTime(clock);
+    const initial = structuredClone(antigravityState);
+    const reset = new Date(clock + 1_000).toISOString();
+    for (const quota of initial.snapshot!.quotas) quota.resetsAt = reset;
+    const initialUsage = { providers: { antigravity: initial } };
+    const settings: SettingsViewState = {
+      ...settingsState,
+      settings: {
+        ...settingsState.settings,
+        providers: [
+          {
+            id: 'antigravity',
+            enabled: true,
+            detected: true,
+            expanded: false,
+            metrics: ['geminiPro', 'geminiWeekly'].map((id) => ({
+              id: `antigravity.${id}`,
+              enabled: true,
+              section: 'alwaysVisible',
+              pinned: false,
+            })),
+          },
+        ],
+      },
+    };
+    let finishRefresh!: (value: UsageViewState) => void;
+    const refreshResult = new Promise<UsageViewState>((resolve) => (finishRefresh = resolve));
+    const requests = () =>
+      mocks.invoke.mock.calls.filter(([command]) => command === 'refresh_provider_usage');
+    mockInvoke((command) => {
+      if (command === 'get_usage_state') return Promise.resolve(initialUsage);
+      if (command === 'get_app_settings') return Promise.resolve(settings);
+      if (command === 'refresh_provider_usage') return refreshResult;
+      return Promise.resolve();
+    });
+    try {
+      render(App);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByRole('progressbar', { name: 'Weekly used' })).toHaveAttribute(
+        'aria-valuenow',
+        '13',
+      );
+      expect(requests()).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      const expiredSession = screen.getByRole('region', { name: 'Session quota' });
+      const expiredWeekly = screen.getByRole('region', { name: 'Weekly quota' });
+      expect(within(expiredSession).getByText('No data')).toBeVisible();
+      expect(within(expiredWeekly).getByText('No data')).toBeVisible();
+      expect(within(expiredWeekly).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+      expect(requests()).toEqual([
+        ['refresh_provider_usage', { providerId: 'antigravity', force: false }],
+      ]);
+
+      finishRefresh({
+        providers: {
+          antigravity: {
+            ...initial,
+            weeklyQuotaHistory: [
+              {
+                quotaId: 'geminiWeekly',
+                startedAt: new Date(clock - 7 * 86_400_000 + 1_000).toISOString(),
+                scheduledResetAt: reset,
+                endedAt: reset,
+                lastObservedAt: new Date(clock).toISOString(),
+                lastObservedUsedPercent: 13,
+              },
+            ],
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(within(expiredWeekly).getByText('No data')).toBeVisible();
+      expect(requests()).toHaveLength(1);
+      expect(
+        screen.queryByRole('button', { name: 'Session quota history' }),
+      ).not.toBeInTheDocument();
+      await fireEvent.click(screen.getByRole('button', { name: 'Weekly quota history' }));
+      const history = screen.getByRole('region', { name: 'Weekly quota history' });
+      expect(within(history).getByText('13%')).toBeVisible();
+      expect(
+        within(history).getByText('Quota observations, not token usage or billing totals.'),
+      ).toBeVisible();
+
+      const receiveUsage = mocks.listen.mock.calls.find(([name]) => name === 'usage-state')![1];
+      receiveUsage({ payload: { providers: { antigravity: antigravityState } } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByRole('progressbar', { name: 'Weekly used' })).toHaveAttribute(
+        'aria-valuenow',
+        '13',
+      );
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it('renames an observed Claude card from its context menu', async () => {
     const claudeSettings: SettingsViewState = {
       ...settingsState,
@@ -1076,7 +1176,10 @@ describe('TokenLedger OMP dashboard', () => {
     const retry = screen.getByRole('button', { name: 'Retry Codex' });
     retry.focus();
     await fireEvent.click(retry);
-    expect(mocks.invoke).toHaveBeenCalledWith('refresh_provider_usage', { providerId: 'codex' });
+    expect(mocks.invoke).toHaveBeenCalledWith('refresh_provider_usage', {
+      providerId: 'codex',
+      force: true,
+    });
     await waitFor(() =>
       expect(screen.getByRole('group', { name: 'Codex provider' })).toHaveFocus(),
     );
@@ -1114,6 +1217,8 @@ describe('TokenLedger OMP dashboard', () => {
       screen.queryByRole('dialog', { name: 'Rate Limit Resets details' }),
     ).not.toBeInTheDocument();
     expect(mocks.invoke).not.toHaveBeenCalledWith('dismiss_main_window');
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    expect(mocks.invoke).toHaveBeenCalledWith('dismiss_main_window');
   });
 
   it('refreshes only the provider selected in a context menu', async () => {
@@ -1166,7 +1271,10 @@ describe('TokenLedger OMP dashboard', () => {
     });
     await fireEvent.click(await screen.findByRole('menuitem', { name: 'Refresh Codex' }));
 
-    expect(mocks.invoke).toHaveBeenCalledWith('refresh_provider_usage', { providerId: 'codex' });
+    expect(mocks.invoke).toHaveBeenCalledWith('refresh_provider_usage', {
+      providerId: 'codex',
+      force: true,
+    });
     expect(within(codex).getByLabelText('Refreshing')).toBeInTheDocument();
     expect(within(claude).queryByLabelText('Refreshing')).not.toBeInTheDocument();
     expect(screen.getByText('Updating…')).toBeInTheDocument();

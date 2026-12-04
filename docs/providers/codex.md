@@ -85,7 +85,7 @@ Cost Display**. The choice is saved and applies to Codex usage rows, model detai
 pinned usage metrics and shared screenshots. In credit mode, the overview includes only providers
 with a credit estimate; other providers' dollar costs are not converted into Codex credits.
 
-Prices verified against official OpenAI documentation on 2026-09-30, per million tokens:
+Standard list rates per million tokens (GPT-5.6 Sol list rates verified on 2026-12-04):
 
 | Model         | Standard API input / cached / output (USD) | Codex input / cached / output (credits) | API Fast | Purchased credit Fast |
 | ------------- | ------------------------------------------ | --------------------------------------- | -------- | --------------------- |
@@ -95,23 +95,31 @@ Prices verified against official OpenAI documentation on 2026-09-30, per million
 | GPT-6.1 Sol   | 2 / 0.1 / 10                               | 50 / 2.5 / 250                          | 2×       | 2×                    |
 | GPT-6 Sol     | 2 / 0.2 / 10                               | 50 / 5 / 250                            | 2×       | 2×                    |
 | GPT-6 Luna    | 0.1 / 0.01 / 0.5                           | 2.5 / 0.25 / 12.5                       | 2×       | 2×                    |
-| GPT-5.6 Sol   | 4 / 0.4 / 20                               | 100 / 10 / 500                          | 2×       | 2×                    |
+| GPT-5.6 Sol   | 5 / 0.5 / 30                               | 125 / 12.5 / 750                        | 2×       | 2×                    |
 | GPT-5.6 Terra | 2 / 0.2 / 12                               | 50 / 5 / 300                            | 2×       | 2×                    |
 | GPT-5.6 Luna  | 0.2 / 0.02 / 1.2                           | 5 / 0.5 / 30                            | 2×       | 2×                    |
 
-API USD uses the currently published Standard API price, excluding Batch/Flex reductions and
-third-party or carried client discounts. GPT-5.6 Sol's published Standard price includes OpenAI's
-promotion through at least 2026-11-21; no unpublished post-promotion price is invented. API Fast
+API USD excludes Batch/Flex reductions and third-party or carried client discounts. API Fast
 uses its own multiplier. For GPT-6 and GPT-5.6, requests above 272,000 prompt tokens use the
 published long-context API rates for the entire request: 2× input and cache rates, 1.5× output,
-before any speed multiplier. API cache writes cost 1.25× uncached input.
+before any speed multiplier. API cache writes cost 1.25× uncached input for 30 minutes and
+2.5× for 12 hours.
+
+Historical GPT-5.6 estimates use the request's UTC date. For Sol, the [API promotion](https://developers.openai.com/api/docs/changelog)
+used $4 / $0.40 / $20 per million from August 21 through November 30, 2026. The API list rates
+apply outside that window. The [purchased-credit card](https://learn.chatgpt.com/docs/pricing#token-rates)
+supports 100 / 10 / 500 credits per million from August 21 through November 21, 2026, and the list
+rates before August 21 and from December 4 onward. November 22 through December 3 remains unpriced
+in credits because the actual credit promotion cutoff is not established.
+[Terra and Luna's API prices fell on July 30, 2026](https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/);
+earlier API requests use the previous rates, while their earlier purchased-credit rates remain unknown.
 
 Codex credit estimates use the independent published token credit card. They do not inherit API
 Batch/Flex discounts, API Fast multipliers, API-only long-context surcharges or cache-write charges.
 Hover a credit value to see its USD equivalent at the fixed display anchor **2,500 credits = $100**
 (1 credit = $0.04). This equivalent is not the API list-price estimate or a subscription invoice.
-At Standard speed, the models in the table have the same input, cached-input and output
-numbers after this display conversion. Credit estimates use purchased-credit/Enterprise PAYG
+At Standard speed and at the list rates in the table, input, cached-input and output prices are
+the same after this display conversion. Credit estimates use purchased-credit/Enterprise PAYG
 Fast rates (2×), not included subscription-limit consumption (2.5×). These are different quantities;
 do not infer subscription usage from the displayed credit estimate.
 For GPT-6.2 Astra and Sol, Ultrafast uses 3× Standard for API and purchased-credit
@@ -132,21 +140,20 @@ image tokens are outside this local text-token estimator. Purchased credit price
 subscription allowances depend on the plan and are not inferred from this display conversion.
 `cr` is the compact display unit. Unknown/unpublished rates, including Spark research preview,
 remain unpriced. For OMP, explicit request speed takes precedence; only assistant requests may
-inherit an explicitly configured session branch's speed. An assistant without either source also
-stays unknown. Auxiliary `model_usage` entries never inherit that branch or default to Standard.
-Historical numeric cost buckets can establish speed when they uniquely match a verified producer's
-rates. For GPT-6 Astra and GPT-6.1 Sol (including provider prefixes), OMP 18.11 uses Standard 1×,
-Fast 2.5× and Ultrafast 8×. For exact `gpt-6.2-astra` and `gpt-6.2-sol`, OMP 18.22.2 uses
-Standard 1× and Fast 2×, with Ultrafast 6× supported for inference only on Sol. The GPT-6.2 rule
-requires complete numeric token and cost buckets, a matching positive total, and agreement with
-`premiumRequests` if present. Neither producer schedule charges ordinary cache writes or applies
-the API long-context surcharge. These costs are tier evidence, not display prices: API USD and
-purchased credits still use their independent rates, including the request-date Ultrafast rate.
-An ordinary refresh can recover tiers from available source logs; no speed is assumed for older
-unresolved requests whose source is gone.
-Codex's own legacy log format retains its Standard default when no speed is recorded; that default
-does not apply to OMP. Missing, conflicting or non-discriminating evidence remains unknown, even
-for a known model.
+inherit an explicitly configured branch's speed. If neither applies, historical token and cost
+buckets can establish speed only when they agree and uniquely match a supported producer pricing
+profile. This applies to GPT-6 Astra and GPT-6.1 Sol (including recognized provider prefixes in
+source logs) and exact IDs GPT-6.1 Terra, GPT-6 Luna, GPT-6.2 Astra and Sol, GPT-6 Sol, and GPT-5.6
+Luna and Sol. For example, OMP 18.11 used 1× Standard, 2.5× Fast and 8× Ultrafast on GPT-6 Astra
+and GPT-6.1 Sol. For GPT-6.2, the OMP 18.22.2 profile requires complete numeric buckets and
+agreement with `premiumRequests` if present; only Sol can establish Ultrafast from this profile.
+Producer costs prove speed, not what to charge. Display estimates use their independent rate cards.
+Some retained requests can recover speed from sufficient producer evidence even without the
+source file. Missing, contradictory, or ambiguous evidence stays unknown.
+
+Codex's own legacy log format defaults to Standard when no speed is recorded. OMP and pi do not
+inherit that default. For pi Codex requests, only explicit, valid request speed and matching token
+buckets qualify for an estimate: a carried dollar total alone does not establish speed.
 
 Only events explicitly recorded as `model_usage` with `purpose: "memory"` contribute zero to
 estimated costs. This exclusion applies to API USD and Codex credits in daily, session, weekly,
@@ -169,10 +176,12 @@ image-model tokens only where the original baseline has explicit Oh My Pi attrib
 An unproven balance remains unattributed and cannot produce a complete estimate.
 
 OMP's separate `usage.orchestration` input, output and cache-read buckets are included in usage.
-An already supplied `totalTokens` is not incremented again. The ledger retains the merged
-token buckets and finite original orchestration evidence, not response text. Malformed or
-unsupported orchestration evidence cannot establish speed or a complete cost estimate for
-in-scope requests outside the explicit memory exclusion.
+An already supplied `totalTokens` is not incremented again. The ledger retains the merged token
+buckets and finite original orchestration evidence, not response text. If the buckets disagree
+with the reported total, that total is preserved but the estimate remains incomplete in both
+display modes, even with explicit speed. A zero total with nonzero buckets also stays incomplete;
+empty cancelled replies do not affect the estimate. Malformed orchestration likewise cannot
+establish speed or cost outside the explicit memory exclusion.
 Estimates cover locally available Codex and same-account Oh My Pi logs, not unrecorded cloud
 activity or actual billed credit deductions.
 

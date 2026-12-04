@@ -1,13 +1,13 @@
 use std::marker::PhantomData;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{
     de::{value::MapAccessDeserializer, MapAccess, Visitor},
     Deserialize, Deserializer,
 };
 use serde_json::{Map, Value};
 
-use crate::models::{QuotaFormat, QuotaWindow};
+use crate::models::{ProviderSnapshot, QuotaFormat, QuotaWindow, WeeklyQuotaCycle};
 
 struct Bucket {
     key: &'static str,
@@ -16,6 +16,10 @@ struct Bucket {
     label: &'static str,
     period_seconds: u64,
 }
+
+const WEEK_SECONDS: u64 = 7 * 24 * 60 * 60;
+const RESET_JITTER: Duration = Duration::minutes(5);
+const RETAINED_WEEKS_PER_POOL: usize = 16;
 
 const BUCKETS: [Bucket; 4] = [
     Bucket {
@@ -30,7 +34,7 @@ const BUCKETS: [Bucket; 4] = [
         alias: None,
         id: "geminiWeekly",
         label: "Weekly",
-        period_seconds: 7 * 24 * 60 * 60,
+        period_seconds: WEEK_SECONDS,
     },
     Bucket {
         key: "3p-5h",
@@ -44,7 +48,7 @@ const BUCKETS: [Bucket; 4] = [
         alias: Some("claude-weekly"),
         id: "claudeWeekly",
         label: "Claude Weekly",
-        period_seconds: 7 * 24 * 60 * 60,
+        period_seconds: WEEK_SECONDS,
     },
 ];
 
@@ -76,7 +80,7 @@ impl Measurement {
             .and_then(Value::as_str)
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .map(|value| value.to_utc())
-            .filter(|value| *value != DateTime::<Utc>::UNIX_EPOCH);
+            .filter(|value| *value > DateTime::<Utc>::UNIX_EPOCH);
         Some(Self {
             remaining,
             resets_at,
@@ -100,29 +104,141 @@ impl Measurement {
     }
 }
 
-fn current_windows(
-    measurements: [Option<Measurement>; BUCKETS.len()],
-    now: DateTime<Utc>,
-) -> Result<Vec<QuotaWindow>, QuotaParseError> {
-    if measurements.iter().all(Option::is_none) {
-        return Err(QuotaParseError::Invalid);
+#[derive(Debug, PartialEq)]
+pub(super) struct QuotaReport {
+    pub(super) windows: Vec<QuotaWindow>,
+    expired_buckets: u8,
+}
+
+impl QuotaReport {
+    pub(super) fn retain_current_at(&mut self, now: DateTime<Utc>) -> Result<(), QuotaParseError> {
+        let mut has_current_timed_bucket = false;
+        self.windows.retain(|window| match window.resets_at {
+            None => true,
+            Some(reset) if reset > now => {
+                has_current_timed_bucket = true;
+                true
+            }
+            Some(_) => {
+                self.expired_buckets |= bucket_mask(&window.id);
+                false
+            }
+        });
+        // An idle bucket does not make a report with only expired timed quotas current.
+        if self.has_expired_windows() && !has_current_timed_bucket {
+            Err(QuotaParseError::Expired)
+        } else {
+            Ok(())
+        }
     }
+
+    pub(super) fn has_expired_windows(&self) -> bool {
+        self.expired_buckets != 0
+    }
+
+    /// Both reports must have been filtered at the same time before comparing them.
+    pub(super) fn replaces_expired_from(&self, earlier: &Self) -> bool {
+        self.windows.iter().any(|window| {
+            window.resets_at.is_some() && earlier.expired_buckets & bucket_mask(&window.id) != 0
+        })
+    }
+}
+
+fn bucket_mask(id: &str) -> u8 {
+    BUCKETS
+        .iter()
+        .position(|bucket| bucket.id == id)
+        .map_or(0, |index| 1 << index)
+}
+
+fn quota_report(
+    measurements: [Option<Measurement>; BUCKETS.len()],
+) -> Result<QuotaReport, QuotaParseError> {
     let windows: Vec<_> = BUCKETS
         .iter()
         .zip(measurements)
-        .filter_map(|(bucket, measurement)| {
-            let measurement = measurement?;
-            measurement
-                .resets_at
-                .is_none_or(|reset| reset > now)
-                .then(|| measurement.into_window(bucket))
-        })
+        .filter_map(|(bucket, measurement)| Some(measurement?.into_window(bucket)))
         .collect();
     if windows.is_empty() {
-        Err(QuotaParseError::Expired)
+        Err(QuotaParseError::Invalid)
     } else {
-        Ok(windows)
+        Ok(QuotaReport {
+            windows,
+            expired_buckets: 0,
+        })
     }
+}
+
+/// Keep local history separate from the live report, which may come from a
+/// different account. Older observations cannot rewrite a superseded window.
+pub(crate) fn observe_weekly_quotas(
+    cycles: &mut Vec<WeeklyQuotaCycle>,
+    snapshot: &ProviderSnapshot,
+) -> bool {
+    let observed_at = snapshot.refreshed_at;
+    let mut changed = false;
+    for quota in &snapshot.quotas {
+        if quota.period_seconds != WEEK_SECONDS || quota.estimated {
+            continue;
+        }
+        let Some(reset) = quota.resets_at.filter(|reset| *reset > observed_at) else {
+            continue;
+        };
+        let Some(start) = reset
+            .checked_sub_signed(Duration::weeks(1))
+            .filter(|start| *start <= observed_at)
+        else {
+            continue;
+        };
+        let latest = cycles.iter_mut().find(|cycle| cycle.quota_id == quota.id);
+        if let Some(latest) = latest {
+            let shift = start - latest.started_at;
+            if shift < -RESET_JITTER || observed_at < latest.last_observed_at {
+                continue;
+            }
+            if shift <= RESET_JITTER {
+                // Anchor to the first inferred start, rather than allowing successive
+                // small adjustments to drift across a previous week's boundary.
+                if latest.scheduled_reset_at != reset
+                    || latest.last_observed_at != observed_at
+                    || latest.last_observed_used_percent != quota.used_percent
+                {
+                    latest.scheduled_reset_at = reset;
+                    latest.last_observed_at = observed_at;
+                    latest.last_observed_used_percent = quota.used_percent;
+                    changed = true;
+                }
+                continue;
+            }
+            // An overlapping observation implies an earlier cutover, not a
+            // provider-attested reset time or a usage attribution.
+            latest.ended_at = Some(latest.scheduled_reset_at.min(start));
+        }
+        cycles.push(WeeklyQuotaCycle {
+            quota_id: quota.id.clone(),
+            started_at: start,
+            scheduled_reset_at: reset,
+            ended_at: None,
+            last_observed_at: observed_at,
+            last_observed_used_percent: quota.used_percent,
+        });
+        cycles.sort_unstable_by(|left, right| {
+            right
+                .started_at
+                .cmp(&left.started_at)
+                .then_with(|| left.quota_id.cmp(&right.quota_id))
+        });
+        let mut retained = 0;
+        cycles.retain(|cycle| {
+            if cycle.quota_id != quota.id {
+                return true;
+            }
+            retained += 1;
+            retained <= RETAINED_WEEKS_PER_POOL
+        });
+        changed = true;
+    }
+    changed
 }
 
 fn read_json_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, QuotaParseError> {
@@ -157,10 +273,7 @@ where
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn parse_cli_quota_summary(
-    bytes: &[u8],
-    now: DateTime<Utc>,
-) -> Result<Vec<QuotaWindow>, QuotaParseError> {
+pub(super) fn parse_cli_quota_summary(bytes: &[u8]) -> Result<QuotaReport, QuotaParseError> {
     use std::borrow::Cow;
 
     #[derive(Deserialize)]
@@ -219,13 +332,12 @@ pub(super) fn parse_cli_quota_summary(
             });
         }
     }
-    current_windows(measurements, now)
+    quota_report(measurements)
 }
 
 pub(super) fn parse_statusline(
     bytes: &[u8],
-    now: DateTime<Utc>,
-) -> Result<(Option<String>, Vec<QuotaWindow>), QuotaParseError> {
+) -> Result<(Option<String>, QuotaReport), QuotaParseError> {
     #[derive(Deserialize)]
     struct Payload {
         quota: Map<String, Value>,
@@ -239,7 +351,7 @@ pub(super) fn parse_statusline(
         let value = quota.get(bucket.key).or_else(|| quota.get(bucket.alias?))?;
         Measurement::read(value, Value::as_f64)
     });
-    let windows = current_windows(measurements, now)?;
+    let report = quota_report(measurements)?;
     let plan = plan_tier.as_str().and_then(|raw| {
         let raw = raw.trim();
         [
@@ -251,7 +363,7 @@ pub(super) fn parse_statusline(
         .find(|(tier, branded)| raw.eq_ignore_ascii_case(tier) || raw.eq_ignore_ascii_case(branded))
         .map(|(tier, _)| tier.to_owned())
     });
-    Ok((plan, windows))
+    Ok((plan, report))
 }
 
 #[cfg(test)]
@@ -262,6 +374,21 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         "2026-11-30T12:00:00Z".parse().unwrap()
+    }
+
+    fn active_cli(bytes: &[u8], now: DateTime<Utc>) -> Result<Vec<QuotaWindow>, QuotaParseError> {
+        let mut report = parse_cli_quota_summary(bytes)?;
+        report.retain_current_at(now)?;
+        Ok(report.windows)
+    }
+
+    fn active_statusline(
+        bytes: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<(Option<String>, Vec<QuotaWindow>), QuotaParseError> {
+        let (plan, mut report) = parse_statusline(bytes)?;
+        report.retain_current_at(now)?;
+        Ok((plan, report.windows))
     }
 
     const CLI: &str = r#"{
@@ -278,7 +405,7 @@ mod tests {
 
     #[test]
     fn maps_only_current_official_cli_buckets() {
-        let quotas = parse_cli_quota_summary(CLI.as_bytes(), now()).unwrap();
+        let quotas = active_cli(CLI.as_bytes(), now()).unwrap();
         assert_eq!(quotas.len(), 2);
         assert_eq!(quotas[0].id, "geminiWeekly");
         assert_eq!(quotas[0].used_percent, 38.0);
@@ -311,7 +438,7 @@ mod tests {
             (r#""name":"usage""#, r#""name":"quota","name":"usage""#),
         ] {
             assert_eq!(
-                parse_cli_quota_summary(CLI.replace(valid, invalid).as_bytes(), now()),
+                active_cli(CLI.replace(valid, invalid).as_bytes(), now()),
                 Err(QuotaParseError::Invalid),
                 "{invalid}"
             );
@@ -328,7 +455,7 @@ mod tests {
             json!({"status":"SUCCESS","num_turns":0,"command": command}),
         ] {
             assert_eq!(
-                parse_cli_quota_summary(&serde_json::to_vec(&rejected).unwrap(), now()),
+                active_cli(&serde_json::to_vec(&rejected).unwrap(), now()),
                 Err(QuotaParseError::Invalid)
             );
         }
@@ -336,10 +463,10 @@ mod tests {
 
     #[test]
     fn normalizes_statusline_plan_and_canonical_keys_without_filling_expired_buckets() {
-        let (plan, quotas) = parse_statusline(
+        let (plan, quotas) = active_statusline(
             br#"{"plan_tier":"  google AI pRo  ","quota":{
                 "gemini-5h":{"remaining_fraction":0.4,"reset_time":"2026-11-30T14:00:00+02:00"},
-                "gemini-weekly":{"remaining_fraction":0.25,"reset_time":"invalid"},
+                "gemini-weekly":{"remaining_fraction":0.25,"reset_time":"2026-12-01T12:00:00Z"},
                 "claude-5h":{"remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"},
                 "claude-weekly":{"remaining_fraction":0.75},
                 "3p-weekly":{"remaining_fraction":0.1,"disabled":true}
@@ -353,7 +480,8 @@ mod tests {
         assert_eq!(quotas[0].used_percent, 75.0);
         assert_eq!(quotas[1].id, "claude");
         assert_eq!(quotas[1].used_percent, 50.0);
-        assert!(quotas.iter().all(|quota| quota.resets_at.is_none()));
+        assert!(quotas[0].resets_at.is_some());
+        assert!(quotas[1].resets_at.is_none());
 
         for canonical in [json!(null), json!({"remaining_fraction":1.01})] {
             let payload = json!({"quota":{
@@ -361,7 +489,7 @@ mod tests {
                 "claude-5h":{"remaining_fraction":0.4}
             }});
             assert_eq!(
-                parse_statusline(&serde_json::to_vec(&payload).unwrap(), now()),
+                active_statusline(&serde_json::to_vec(&payload).unwrap(), now()),
                 Err(QuotaParseError::Invalid)
             );
         }
@@ -383,7 +511,7 @@ mod tests {
                 "claude-5h":{"remaining_fraction":0.8}
             }});
             let (plan, windows) =
-                parse_statusline(&serde_json::to_vec(&payload).unwrap(), now()).unwrap();
+                active_statusline(&serde_json::to_vec(&payload).unwrap(), now()).unwrap();
             assert_eq!(plan.as_deref(), expected);
             assert_eq!(
                 windows
@@ -409,11 +537,11 @@ mod tests {
         );
         let statusline = format!(r#"{{"quota":{{"gemini-5h":{expired}}}}}"#);
         assert_eq!(
-            parse_cli_quota_summary(cli.as_bytes(), now()),
+            active_cli(cli.as_bytes(), now()),
             Err(QuotaParseError::Expired)
         );
         assert_eq!(
-            parse_statusline(statusline.as_bytes(), now()),
+            active_statusline(statusline.as_bytes(), now()),
             Err(QuotaParseError::Expired)
         );
         for payload in [
@@ -426,8 +554,61 @@ mod tests {
             br#"{"quota":{"gemini-5h":{"remaining_fraction":0.5}}} junk"#,
         ] {
             assert_eq!(
-                parse_statusline(payload, now()),
+                active_statusline(payload, now()),
                 Err(QuotaParseError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn expires_timed_buckets_without_using_untimed_values_as_replacements() {
+        let now = now();
+        let (_, mut statusline) = parse_statusline(
+            br#"{"quota":{
+                "gemini-5h":{"remaining_fraction":0.25,"reset_time":"2026-11-30T12:00:00Z"},
+                "gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2026-12-01T12:00:00Z"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(statusline.retain_current_at(now), Ok(()));
+        assert_eq!(statusline.retain_current_at(now), Ok(()));
+        assert!(statusline.has_expired_windows());
+        assert_eq!(statusline.windows[0].id, "geminiWeekly");
+
+        for (id, reset, replaces) in [
+            ("gemini-weekly", "2026-12-01T12:00:00Z", false),
+            ("gemini-5h", "0001-01-01T00:00:00Z", false),
+            ("gemini-5h", "1970-01-01T00:00:00Z", false),
+            ("gemini-5h", "2026-11-30T12:00:00Z", false),
+            ("gemini-5h", "2026-11-30T13:00:00Z", true),
+        ] {
+            let payload = json!({
+                "status":"SUCCESS","num_turns":0,"conversation_id":"",
+                "command":{"name":"usage","data":{"groups":[{"buckets":[
+                    {"id":id,"remaining_fraction":0.5,"reset_time":reset},
+                    {"id":"3p-weekly","remaining_fraction":0.75,"reset_time":"2026-12-01T12:00:00Z"}
+                ]}]}}
+            });
+            let mut cli = parse_cli_quota_summary(&serde_json::to_vec(&payload).unwrap()).unwrap();
+            assert_eq!(cli.retain_current_at(now), Ok(()));
+            assert_eq!(
+                cli.replaces_expired_from(&statusline),
+                replaces,
+                "{id} {reset}"
+            );
+        }
+
+        let (_, mut idle_and_expired) = parse_statusline(
+            br#"{"quota":{
+                "gemini-5h":{"remaining_fraction":0.25,"reset_time":"2026-11-30T12:00:00Z"},
+                "gemini-weekly":{"remaining_fraction":1,"reset_time":"0001-01-01T00:00:00Z"}
+            }}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                idle_and_expired.retain_current_at(now),
+                Err(QuotaParseError::Expired)
             );
         }
     }

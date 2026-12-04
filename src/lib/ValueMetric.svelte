@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { claimCodexResetCredit } from './backend';
+  import { createDetailPopover } from './detailPopover.svelte';
+  import type { DetailContent } from './detailPopoverProtocol';
   import { formatMetricValue } from './metricFormat';
   import { formatReset } from './pacing';
   import Icon from './Icon.svelte';
@@ -12,17 +14,30 @@
     now: number;
     resetDisplay: 'countdown' | 'exact';
     timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
+    resetCreditGeneration?: number;
   }
 
-  let { label, metric, now, resetDisplay, timeFormat }: Props = $props();
-  let detailOpen = $state(false);
-  let detailTop = $state(8);
-  let showTimer: ReturnType<typeof setTimeout> | undefined;
-  let hideTimer: ReturnType<typeof setTimeout> | undefined;
-  let detailTrigger = $state<HTMLButtonElement>();
-  let restoringTriggerFocus = false;
+  let { label, metric, now, resetDisplay, timeFormat, resetCreditGeneration }: Props = $props();
   const showsResetDetail = $derived(metric?.id === 'rateLimitResets');
   const hasEstimatedValue = $derived(metric?.values.some((value) => value.estimated) ?? false);
+  const detailContent = $derived.by((): DetailContent | null =>
+    metric?.id === 'rateLimitResets'
+      ? {
+          kind: 'reset',
+          title: label,
+          count: Math.max(0, Math.floor(metric.values[0]?.number ?? 0)),
+          expiries: metric.expiriesAt,
+          now,
+          timeFormat,
+        }
+      : null,
+  );
+  const detail = createDetailPopover({
+    content: () => detailContent,
+    resetCreditGeneration: () => resetCreditGeneration,
+    estimatedHeight: () => Math.min(72 + (metric?.expiriesAt.length ?? 0) * 34, 340),
+    hoverDelay: 350,
+  });
 
   const reading = $derived(
     metric?.values
@@ -63,74 +78,21 @@
     if (remaining <= 7 * 24 * 60 * 60 * 1000) return 'warning';
     return 'normal';
   });
-
-  function scheduleShow(event: Event) {
-    if (restoringTriggerFocus) {
-      restoringTriggerFocus = false;
-      return;
-    }
-    if (!showsResetDetail || detailOpen || showTimer) return;
-    if (hideTimer) clearTimeout(hideTimer);
-    const target = event.currentTarget as HTMLElement;
-    const rect = target.getBoundingClientRect();
-    const estimatedHeight = Math.min(72 + (metric?.expiriesAt.length ?? 0) * 34, 340);
-    detailTop = Math.max(8, Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8));
-    showTimer = setTimeout(() => {
-      detailOpen = true;
-      showTimer = undefined;
-    }, 350);
-  }
-  function scheduleHide() {
-    if (showTimer) clearTimeout(showTimer);
-    showTimer = undefined;
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      detailOpen = false;
-      hideTimer = undefined;
-    }, 180);
-  }
-  function keepOpen() {
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = undefined;
-  }
-  function toggleDetail(event: Event) {
-    if (!showsResetDetail) return;
-    if (detailOpen) {
-      detailOpen = false;
-      return;
-    }
-    scheduleShow(event);
-    if (showTimer) clearTimeout(showTimer);
-    showTimer = undefined;
-    detailOpen = true;
-  }
-  async function dismissDetail() {
-    detailOpen = false;
-    await tick();
-    restoringTriggerFocus = true;
-    detailTrigger?.focus();
-    restoringTriggerFocus = false;
-  }
-  onDestroy(() => {
-    if (showTimer) clearTimeout(showTimer);
-    if (hideTimer) clearTimeout(hideTimer);
-  });
 </script>
 
 <div class="value-row">
   <span>{label}</span>
   {#if showsResetDetail}
     <button
-      bind:this={detailTrigger}
       type="button"
       class="value-reading value-reading--interactive"
-      aria-expanded={detailOpen}
+      aria-expanded={detail.expanded}
       aria-label={`${label}: ${reading}`}
-      onmouseenter={scheduleShow}
-      onmouseleave={scheduleHide}
-      onfocus={scheduleShow}
-      onblur={scheduleHide}
-      onclick={toggleDetail}
+      onmouseenter={detail.preview}
+      onmouseleave={detail.triggerLeave}
+      onfocus={detail.preview}
+      onblur={detail.triggerBlur}
+      onclick={detail.press}
     >
       {#if expirySeverity}<i class="expiry-dot expiry-dot--{expirySeverity}" aria-hidden="true"
         ></i>{/if}
@@ -159,17 +121,18 @@
   {/if}
 </div>
 
-{#if detailOpen && metric}
+{#if detail.inline && metric}
   <ResetCreditsDetail
     title={label}
     count={Math.max(0, Math.floor(metric.values[0]?.number ?? 0))}
     expiries={metric.expiriesAt}
     {now}
     {timeFormat}
-    top={detailTop}
-    onEnter={keepOpen}
-    onLeave={scheduleHide}
-    onDismiss={() => void dismissDetail()}
+    top={detail.top}
+    onEnter={detail.panelEnter}
+    onLeave={detail.panelLeave}
+    onClaim={claimCodexResetCredit}
+    onDismiss={detail.dismiss}
   />
 {/if}
 

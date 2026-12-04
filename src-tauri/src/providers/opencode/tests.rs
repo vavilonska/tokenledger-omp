@@ -148,6 +148,15 @@ fn exact_message(provider: &str, model: &str, cost: f64, input: u64, output: u64
     .to_string()
 }
 
+fn message_with_total(total: u64) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "providerID": "opencode",
+        "modelID": "priced-model",
+        "tokens": {"input": 100, "output": 10, "total": total}
+    })
+}
+
 fn scan(paths: Vec<PathBuf>) -> super::scanner::OpenCodeUsageScan {
     let ledger_directory = tempdir().unwrap();
     OpenCodeUsageScanner::new(
@@ -211,6 +220,226 @@ fn retained_usage_survives_deleted_messages_and_reprices_estimates() {
         .unwrap()
         .unwrap();
     assert_eq!(reopened.usage.last_30_days.unwrap(), period);
+}
+
+#[test]
+fn scanned_message_totals_and_exact_fees_survive_retention() {
+    use serde_json::json;
+
+    let pricing = pricing();
+    for (tokens, reported_cost, expected) in [
+        (
+            json!({"input": 100, "output": 10, "total": 999}),
+            None,
+            Some((999, None, false, false)),
+        ),
+        (
+            json!({"input": 100, "output": 10, "total": 0}),
+            None,
+            Some((0, None, false, false)),
+        ),
+        (
+            json!({"input": 100, "output": 10}),
+            None,
+            Some((110, Some(0.00012), true, true)),
+        ),
+        (json!({"input": 0, "output": 0, "total": 0}), None, None),
+        (
+            json!({"input": 100, "output": 10, "total": 999}),
+            Some(0.5),
+            Some((999, Some(0.5), false, true)),
+        ),
+        (
+            json!({"input": 100, "output": 10, "total": 0}),
+            Some(0.5),
+            Some((0, Some(0.5), false, true)),
+        ),
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("opencode.db");
+        let connection = create_database(&path, false);
+        let mut message = json!({
+            "role": "assistant", "providerID": "opencode", "modelID": "priced-model", "tokens": tokens
+        });
+        if let Some(cost) = reported_cost {
+            message["cost"] = json!(cost);
+        }
+        insert_message(
+            &connection,
+            "session",
+            "message",
+            now().timestamp_millis(),
+            &message.to_string(),
+        );
+        drop(connection);
+
+        let scanner = OpenCodeUsageScanner::for_paths(vec![path.clone()]);
+        for paths in [vec![path], Vec::new()] {
+            let usage = scanner
+                .scan_paths(paths, now(), &pricing)
+                .unwrap()
+                .unwrap()
+                .usage;
+            for period in [usage.today, usage.last_30_days] {
+                let Some((tokens, cost, estimated, complete)) = expected else {
+                    assert!(period.is_none(), "{message}");
+                    continue;
+                };
+                let period = period.unwrap();
+                assert_eq!(period.tokens, tokens, "{message}");
+                assert_eq!(period.cost_estimated, estimated, "{message}");
+                assert_eq!(period.estimate_complete, complete, "{message}");
+                match (period.estimated_cost_usd, cost) {
+                    (Some(actual), Some(expected)) => {
+                        assert!((actual - expected).abs() < 1e-12, "{message}")
+                    }
+                    (actual, expected) => assert_eq!(actual, expected, "{message}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn duplicate_message_keeps_exact_fee_after_its_database_is_removed() {
+    let directory = tempdir().unwrap();
+    let exact_path = directory.path().join("opencode-a.db");
+    let weak_path = directory.path().join("opencode-b.db");
+    let weak = message_with_total(999);
+    let mut exact = weak.clone();
+    exact["cost"] = serde_json::json!(0.5);
+    for (path, message) in [(&exact_path, exact), (&weak_path, weak)] {
+        let connection = create_database(path, false);
+        insert_message(
+            &connection,
+            "session",
+            "message",
+            now().timestamp_millis(),
+            &message.to_string(),
+        );
+    }
+
+    let pricing = pricing();
+    let open = || OpenCodeUsageScanner::for_paths(vec![weak_path.clone()]);
+    let assert_exact = |scanner: &OpenCodeUsageScanner| {
+        let usage = scanner.scan(now(), &pricing).unwrap().unwrap().usage;
+        for period in [usage.today.unwrap(), usage.last_30_days.unwrap()] {
+            assert_eq!(period.tokens, 999);
+            assert_eq!(period.estimated_cost_usd, Some(0.5));
+            assert!(!period.cost_estimated);
+            assert!(period.estimate_complete);
+        }
+    };
+    let scanner = open();
+    assert_exact(&scanner);
+    fs::remove_file(&exact_path).unwrap();
+    assert_exact(&scanner);
+    drop(scanner);
+    assert_exact(&open());
+}
+
+#[test]
+fn duplicate_step_fee_beats_an_estimate_but_keeps_the_latest_attested_tokens() {
+    let directory = tempdir().unwrap();
+    let exact_path = directory.path().join("opencode-a.db");
+    let weak_path = directory.path().join("opencode-b.db");
+    let exact = create_database(&exact_path, true);
+    let weak = create_database(&weak_path, false);
+    let timestamp = now().timestamp_millis();
+    for (connection, total) in [(&exact, 999), (&weak, 110)] {
+        insert_message(
+            connection,
+            "session",
+            "message",
+            timestamp,
+            &message_with_total(total).to_string(),
+        );
+    }
+    exact
+        .execute(
+            "INSERT INTO part (id, message_id, session_id, time_created, data)
+             VALUES ('part', 'message', 'session', ?1, ?2)",
+            params![
+                timestamp,
+                r#"{"type":"step-finish","tokens":{"input":100,"output":10},"cost":0.5}"#
+            ],
+        )
+        .unwrap();
+    drop(exact);
+
+    let scanner = OpenCodeUsageScanner::for_paths(vec![weak_path]);
+    let pricing = pricing();
+    let assert_subtotal = |tokens| {
+        let usage = scanner.scan(now(), &pricing).unwrap().unwrap().usage;
+        let period = usage.last_30_days.unwrap();
+        assert_eq!(period.tokens, tokens);
+        assert_eq!(period.estimated_cost_usd, Some(0.5));
+        assert!(!period.cost_estimated);
+        assert!(!period.estimate_complete);
+    };
+    assert_subtotal(999);
+    fs::remove_file(&exact_path).unwrap();
+    weak.execute(
+        "UPDATE message SET data = ?1 WHERE id = 'message'",
+        [message_with_total(0).to_string()],
+    )
+    .unwrap();
+    assert_subtotal(0);
+}
+
+#[test]
+fn duplicate_message_does_not_inherit_unrelated_fees_or_old_estimates() {
+    for initial_fee in [Some(0.5), None] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("opencode.db");
+        let connection = create_database(&path, false);
+        let timestamp = now().timestamp_millis();
+        let mut initial = message_with_total(110);
+        if let Some(fee) = initial_fee {
+            initial["cost"] = serde_json::json!(fee);
+        }
+        insert_message(
+            &connection,
+            "session",
+            "message",
+            timestamp,
+            &initial.to_string(),
+        );
+
+        let scanner = OpenCodeUsageScanner::for_paths(vec![path]);
+        let pricing = pricing();
+        let period = || {
+            scanner
+                .scan(now(), &pricing)
+                .unwrap()
+                .unwrap()
+                .usage
+                .last_30_days
+                .unwrap()
+        };
+        let before = period();
+        assert_eq!(before.cost_estimated, initial_fee.is_none());
+        assert!(
+            (before.estimated_cost_usd.unwrap() - initial_fee.unwrap_or(0.00012)).abs() < 1e-12
+        );
+
+        // A different creation time indicates a different request, even with the same IDs.
+        let timestamp = if initial_fee.is_some() {
+            timestamp - 1_000
+        } else {
+            timestamp
+        };
+        connection
+            .execute(
+                "UPDATE message SET time_created = ?1, data = ?2 WHERE id = 'message'",
+                params![timestamp, message_with_total(999).to_string()],
+            )
+            .unwrap();
+        let after = period();
+        assert_eq!(after.tokens, 999);
+        assert_eq!(after.estimated_cost_usd, None);
+        assert!(!after.estimate_complete);
+    }
 }
 
 #[test]

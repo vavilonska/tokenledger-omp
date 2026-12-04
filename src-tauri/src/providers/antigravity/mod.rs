@@ -4,15 +4,18 @@ mod statusline;
 
 use std::path::PathBuf;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::{
     models::{
         MetricDefinition, MetricSection, ProviderDefinition, ProviderErrorKind, ProviderSnapshot,
-        QuotaWindow, UsageHistory,
+        UsageHistory,
     },
     providers::{ProviderError, UsageProvider},
 };
+
+pub(crate) use mapper::observe_weekly_quotas;
+use mapper::QuotaReport;
 
 pub(crate) fn definition() -> ProviderDefinition {
     ProviderDefinition {
@@ -32,7 +35,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::AlwaysVisible,
                 true,
                 "S",
-            ),
+            )
+            .with_quota_reset(),
             MetricDefinition::quota(
                 "antigravity.geminiWeekly",
                 "Weekly",
@@ -42,7 +46,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::AlwaysVisible,
                 true,
                 "W",
-            ),
+            )
+            .with_quota_reset(),
             MetricDefinition::quota(
                 "antigravity.claude",
                 "Claude",
@@ -52,7 +57,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::OnDemand,
                 false,
                 "C",
-            ),
+            )
+            .with_quota_reset(),
             MetricDefinition::quota(
                 "antigravity.claudeWeekly",
                 "Claude Weekly",
@@ -62,7 +68,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::OnDemand,
                 false,
                 "CW",
-            ),
+            )
+            .with_quota_reset(),
         ],
     }
 }
@@ -90,19 +97,53 @@ struct QuotaError {
     cli: cli::CliError,
 }
 
-type QuotaReport = (Option<String>, Vec<QuotaWindow>);
-
 fn select_quota_source(
-    statusline: Result<QuotaReport, statusline::SnapshotError>,
-    run_cli: impl FnOnce() -> Result<Vec<QuotaWindow>, cli::CliError>,
-) -> Result<QuotaReport, QuotaError> {
-    // Even a partial report represents one source. Never fill its missing
-    // windows or plan with a report that may belong to another account.
-    statusline.or_else(|statusline| {
-        run_cli()
-            .map(|windows| (None, windows))
-            .map_err(|cli| QuotaError { statusline, cli })
-    })
+    statusline: Result<(Option<String>, QuotaReport), statusline::SnapshotError>,
+    run_cli: impl FnOnce() -> Result<QuotaReport, cli::CliError>,
+    now: impl Fn() -> DateTime<Utc>,
+) -> Result<(Option<String>, QuotaReport, DateTime<Utc>), QuotaError> {
+    let statusline = statusline.and_then(|(plan, mut report)| {
+        let observed_at = now();
+        report
+            .retain_current_at(observed_at)
+            .map_err(|_| statusline::SnapshotError::ExpiredWindows)?;
+        Ok((plan, report, observed_at))
+    });
+    let statusline = match statusline {
+        Ok((plan, report, observed_at)) if !report.has_expired_windows() => {
+            return Ok((plan, report, observed_at));
+        }
+        other => other,
+    };
+
+    let cli = run_cli();
+    let checked_at = now();
+    let cli = cli.and_then(|mut report| {
+        report
+            .retain_current_at(checked_at)
+            .map_err(|_| cli::CliError::ExpiredWindows)?;
+        Ok(report)
+    });
+    let statusline_error = match statusline {
+        Ok((plan, mut report, observed_at)) => {
+            // Keep a still-usable snapshot unless the CLI proves one of its
+            // expired pools has rolled over. Never merge windows or plans.
+            if report.retain_current_at(checked_at).is_ok()
+                && !cli
+                    .as_ref()
+                    .is_ok_and(|fresh| fresh.replaces_expired_from(&report))
+            {
+                return Ok((plan, report, observed_at));
+            }
+            statusline::SnapshotError::ExpiredWindows
+        }
+        Err(error) => error,
+    };
+    cli.map(|report| (None, report, checked_at))
+        .map_err(|cli| QuotaError {
+            statusline: statusline_error,
+            cli,
+        })
 }
 
 impl UsageProvider for AntigravityProvider {
@@ -119,21 +160,22 @@ impl UsageProvider for AntigravityProvider {
     }
 
     fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
-        let (plan, quotas) =
-            select_quota_source(statusline::quotas(&self.snapshot_path, Utc::now()), || {
-                cli::quotas(&self.tool_directory)
-            })
-            .map_err(|error| ProviderError::from_display(ProviderErrorKind::LocalData, error))?;
+        let (plan, report, observed_at) = select_quota_source(
+            statusline::quotas(&self.snapshot_path),
+            || cli::quotas(&self.tool_directory),
+            Utc::now,
+        )
+        .map_err(|error| ProviderError::from_display(ProviderErrorKind::LocalData, error))?;
         Ok(ProviderSnapshot {
             provider_id: "antigravity".into(),
             plan,
-            quotas,
+            quotas: report.windows,
             value_metrics: Vec::new(),
             status_metrics: Vec::new(),
             notices: Vec::new(),
             usage: UsageHistory::default(),
             warnings: Vec::new(),
-            refreshed_at: Utc::now(),
+            refreshed_at: observed_at,
         })
     }
 }
@@ -146,49 +188,128 @@ mod tests {
         "2026-11-30T12:00:00Z".parse().unwrap()
     }
 
-    #[test]
-    fn partial_valid_statusline_wins_without_a_cli_process() {
-        let statusline = mapper::parse_statusline(
-            br#"{"plan_tier":"Pro","quota":{
-                "gemini-5h":{"remaining_fraction":0.5,"reset_time":"2026-11-30T12:00:00Z"},
-                "claude-weekly":{"remaining_fraction":0.25}
-            }}"#,
-            now(),
+    fn statusline_report(quota: &str) -> (Option<String>, QuotaReport) {
+        mapper::parse_statusline(format!(r#"{{"plan_tier":"Pro","quota":{quota}}}"#).as_bytes())
+            .unwrap()
+    }
+
+    fn cli_report(buckets: &str) -> QuotaReport {
+        mapper::parse_cli_quota_summary(
+            format!(
+                r#"{{"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{{
+                    "name":"usage","data":{{"groups":[{{"buckets":{buckets}}}]}}
+                }}}}"#
+            )
+            .as_bytes(),
         )
-        .unwrap();
-        let (plan, windows) =
-            select_quota_source(Ok(statusline), || panic!("must not launch agy")).unwrap();
-        assert_eq!(plan.as_deref(), Some("Pro"));
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].id, "claudeWeekly");
-        assert_eq!(windows[0].used_percent, 75.0);
+        .unwrap()
+    }
+
+    fn partly_expired_statusline() -> (Option<String>, QuotaReport) {
+        statusline_report(
+            r#"{
+                "gemini-5h":{"remaining_fraction":0.5,"reset_time":"2026-11-30T12:00:00Z"},
+                "3p-weekly":{"remaining_fraction":0.25,"reset_time":"2026-12-02T00:00:00Z"}
+            }"#,
+        )
     }
 
     #[test]
-    fn invalid_snapshot_uses_only_the_cli_report() {
-        let (plan, windows) = select_quota_source(Err(statusline::SnapshotError::Stale), || {
-            Ok(mapper::parse_cli_quota_summary(
-                br#"{"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{
-                    "name":"usage","data":{"groups":[{"buckets":[
-                        {"id":"gemini-weekly","remaining_fraction":0.75}
-                    ]}]}
-                }}"#,
-                now(),
-            )
-            .unwrap())
-        })
+    fn fresh_partial_snapshot_wins_without_a_cli_process() {
+        let statusline = statusline_report(r#"{"claude-weekly":{"remaining_fraction":0.25}}"#);
+        let (plan, report, observed_at) =
+            select_quota_source(Ok(statusline), || panic!("must not launch agy"), now).unwrap();
+        assert_eq!(plan.as_deref(), Some("Pro"));
+        assert_eq!(observed_at, now());
+        assert_eq!(report.windows.len(), 1);
+        assert_eq!(report.windows[0].id, "claudeWeekly");
+        assert_eq!(report.windows[0].used_percent, 75.0);
+    }
+
+    #[test]
+    fn same_pool_with_a_future_reset_replaces_the_whole_statusline() {
+        let (plan, report, _) = select_quota_source(
+            Ok(partly_expired_statusline()),
+            || {
+                Ok(cli_report(
+                    r#"[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":"2026-11-30T17:00:00Z"}]"#,
+                ))
+            },
+            now,
+        )
         .unwrap();
         assert_eq!(plan, None);
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].id, "geminiWeekly");
-        assert_eq!(windows[0].used_percent, 25.0);
+        assert_eq!(report.windows.len(), 1);
+        assert_eq!(report.windows[0].id, "geminiPro");
+        assert_eq!(report.windows[0].used_percent, 25.0);
+    }
+
+    #[test]
+    fn keeps_current_statusline_without_evidence_that_an_expired_pool_rolled_over() {
+        for cli in [
+            Err(cli::CliError::Unavailable),
+            Ok(cli_report(
+                r#"[{"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2026-12-01T00:00:00Z"}]"#,
+            )),
+            Ok(cli_report(
+                r#"[{"id":"gemini-5h","remaining_fraction":0.75}]"#,
+            )),
+        ] {
+            let (plan, report, _) =
+                select_quota_source(Ok(partly_expired_statusline()), || cli, now).unwrap();
+            assert_eq!(plan.as_deref(), Some("Pro"));
+            assert_eq!(report.windows.len(), 1);
+            assert_eq!(report.windows[0].id, "claudeWeekly");
+        }
+    }
+
+    #[test]
+    fn unusable_statusline_uses_only_the_cli_report() {
+        let (plan, report, observed_at) = select_quota_source(
+            Err(statusline::SnapshotError::Stale),
+            || {
+                Ok(cli_report(
+                    r#"[{"id":"gemini-weekly","remaining_fraction":0.75}]"#,
+                ))
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(plan, None);
+        assert_eq!(observed_at, now());
+        assert_eq!(report.windows.len(), 1);
+        assert_eq!(report.windows[0].id, "geminiWeekly");
+        assert_eq!(report.windows[0].used_percent, 25.0);
+    }
+
+    #[test]
+    fn does_not_restore_statusline_that_expires_during_cli_fallback() {
+        let clock = std::cell::Cell::new(now());
+        let error = select_quota_source(
+            Ok(partly_expired_statusline()),
+            || {
+                clock.set("2026-12-02T00:00:00Z".parse().unwrap());
+                Ok(cli_report(
+                    r#"[{"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"2026-12-02T00:00:00Z"}]"#,
+                ))
+            },
+            || clock.get(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.statusline,
+            statusline::SnapshotError::ExpiredWindows
+        ));
+        assert!(matches!(error.cli, cli::CliError::ExpiredWindows));
     }
 
     #[test]
     fn dual_failure_reports_both_sources_without_a_report() {
-        let error = select_quota_source(Err(statusline::SnapshotError::Stale), || {
-            Err(cli::CliError::Unavailable)
-        })
+        let error = select_quota_source(
+            Err(statusline::SnapshotError::Stale),
+            || Err(cli::CliError::Unavailable),
+            now,
+        )
         .unwrap_err();
         assert!(matches!(error.statusline, statusline::SnapshotError::Stale));
         assert!(matches!(error.cli, cli::CliError::Unavailable));

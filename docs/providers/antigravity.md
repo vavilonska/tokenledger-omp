@@ -1,7 +1,7 @@
 # Antigravity 配额 / Antigravity quotas
 
-TokenLedger OMP 只显示 Antigravity 报告的 Gemini 与第三方模型共享配额，不统计会话历史、用量或费用。
-TokenLedger OMP shows only the shared Gemini and third-party quota pools reported by Antigravity, not session history, usage totals, or costs.
+TokenLedger OMP 只显示 Antigravity 报告的 Gemini 与第三方模型共享配额，不统计会话历史、token 用量或费用。
+TokenLedger OMP shows only the shared Gemini and third-party quota pools reported by Antigravity, not conversation history, token usage, or costs.
 
 | 指标 / Metric | 配额窗口 / Pool and window                                    |
 | ------------- | ------------------------------------------------------------- |
@@ -10,19 +10,29 @@ TokenLedger OMP shows only the shared Gemini and third-party quota pools reporte
 | Claude        | 第三方模型，滚动 5 小时 / third-party models, rolling 5 hours |
 | Claude Weekly | 第三方模型，每周 / third-party models, weekly                 |
 
+## 周配额历史 / Weekly quota history
+
+在 **Weekly** 或 **Claude Weekly** 配额行点击 **History**（历史），可查看该池已结束的周窗。历史保存在本机，显示 TokenLedger OMP 对每个窗口最后一次观测到的配额占用比例及观测时间。它不代表窗口结束时的最终占用，不是消费记录或实际账单；有历史也不代表当前配额可用。
+
+Choose **History** on the **Weekly** or **Claude Weekly** quota row to see completed weekly windows for that pool. History stays on this device and shows the last quota percentage that TokenLedger OMP observed for each window and when it saw it. It is not necessarily the percentage at the end of the window, a usage record, or a bill. History does not substitute for current quota.
+
 ## 数据来源 / Sources
 
 1. **Statusline 快照 / Statusline snapshot.** 默认读公开版应用数据目录下的 `antigravity/statusline.json`（Windows：`%APPDATA%\io.github.vavilonska.tokenledgeromp\antigravity\statusline.json`）。用 `ANTIGRAVITY_STATUSLINE_SNAPSHOT_PATH` 可指定其他文件；变量存在时只读指定文件，不因文件无效或缺失而改读默认文件。文件必须是本机绝对路径指向的普通文件，路径不得包含符号链接或 Windows 重解析点。文件不得超过 64 KiB，修改时间不得在未来，也不得早于五分钟前。
 
    By default, TokenLedger OMP reads `antigravity/statusline.json` under its app data folder (on Windows: `%APPDATA%\io.github.vavilonska.tokenledgeromp\antigravity\statusline.json`). Set `ANTIGRAVITY_STATUSLINE_SNAPSHOT_PATH` to select a different file. When set, even an invalid or missing override prevents reading the default file. Use an absolute path to a regular local file with no symbolic links or Windows reparse points in the path. The file must be at most 64 KiB and last modified no more than five minutes ago, not in the future.
 
-2. **官方 `agy` 后备 / Official `agy` fallback (Windows only).** 快照无可用配额时，支持未受企业管理的官方 Windows `agy.exe` 稳定版 1.1.11 或更新版本。路径依次为 `ANTIGRAVITY_CLI_PATH`（若设置，只用此路径）、`%LOCALAPPDATA%\agy\bin\agy.exe`、应用数据目录下的 `tools/antigravity/agy.exe`。请只指定从 [Google 官方渠道](https://antigravity.google/docs/getting-started?tab=cli) 安装的程序，并在你自己的终端中完成 `agy` 登录。
+2. **官方 `agy` 后备 / Official `agy` fallback (Windows only).** 自动后备支持未受企业管理的官方 Windows `agy.exe` 稳定版 [1.1.11](https://antigravity.google/releases?tab=cli&version=1.1.11) 或更新版本。路径依次为 `ANTIGRAVITY_CLI_PATH`（若设置，只用此路径）、`%LOCALAPPDATA%\agy\bin\agy.exe`、应用数据目录下的 `tools/antigravity/agy.exe`。请只指定从 [Google 官方渠道](https://antigravity.google/docs/getting-started?tab=cli) 安装的程序，并在你自己的终端中完成 `agy` 登录。
 
-   When the snapshot has no usable quota, the fallback supports the official unmanaged Windows `agy.exe` stable version 1.1.11 or later. It checks `ANTIGRAVITY_CLI_PATH` (exclusive when set), then `%LOCALAPPDATA%\agy\bin\agy.exe`, then `tools/antigravity/agy.exe` in the app data folder. Use only an executable installed from [Google's official distribution](https://antigravity.google/docs/getting-started?tab=cli), and sign in to `agy` separately in your own terminal.
+   The automatic fallback supports the official unmanaged Windows `agy.exe` stable version [1.1.11](https://antigravity.google/releases?tab=cli&version=1.1.11) or later. It checks `ANTIGRAVITY_CLI_PATH` (exclusive when set), then `%LOCALAPPDATA%\agy\bin\agy.exe`, then `tools/antigravity/agy.exe` in the app data folder. Use only an executable installed from [Google's official distribution](https://antigravity.google/docs/getting-started?tab=cli), and sign in to `agy` separately in your own terminal.
 
-有效快照优先且不启动 `agy`。后备仅在临时工作区和配置中执行 `/usage`，不发起模型轮次、不改写你的 Antigravity 设置。TokenLedger OMP 不直接读取登录凭据。刷新只展示一个来源；若两个来源都不可用，会显示原因，不显示上次的配额。
+快照足够新且含可用配额、没有已重置的窗口时，不启动 `agy`。如果只有部分窗口已重置，只有当 `agy` 为同一已重置的配额池报告了带未来重置时间的新窗口，才整份替换；否则仍显示快照中有效的配额。快照完全不可用时，使用 `agy` 的配额报告。两个来源的配额和套餐永远不混用，两个都不可用时只显示原因，不沿用上一次刷新的配额。
 
-A usable snapshot wins without launching `agy`. The fallback runs only `/usage` in a disposable workspace and profile, without a model turn or changes to your Antigravity settings. TokenLedger OMP does not read sign-in credentials directly. Each refresh shows one source; if both are unavailable, it reports why and does not show the previous quotas.
+When a fresh snapshot has usable quotas and none of its windows has passed its reset time, TokenLedger OMP does not launch `agy`. If only some windows have expired, the CLI replaces the entire snapshot only when it reports a new window with a future reset for one of those same pools. Otherwise, the still-current snapshot windows remain. If the snapshot is unusable, the app uses the CLI report. It never mixes quotas or plans across sources. If neither source is usable, it shows the reasons instead of reusing the previous quotas.
+
+后备仅在临时工作区和配置中执行只读 [`/usage`](https://antigravity.google/docs/cli/commands/usage/)，不发起模型轮次、不改写你的 Antigravity 设置。若 `agy --help` 列出 `--settings`，后备会显式传入临时设置文件；探测成功但未列出时，使用临时用户目录下的默认设置文件。探测失败则不执行 `/usage`。TokenLedger OMP 不直接读取登录凭据，也不会显示 `agy` 的原始诊断输出。
+
+The fallback runs the read-only [`/usage`](https://antigravity.google/docs/cli/commands/usage/) in a disposable workspace and profile, without a model turn or changes to your Antigravity settings. It passes the temporary settings file with `--settings` when `agy --help` lists the flag. If help succeeds without listing it, the fallback uses the default settings location under the disposable home. If the probe fails, it does not run `/usage`. TokenLedger OMP does not read sign-in credentials directly or show raw CLI diagnostics.
 
 ## 设置快照 / Set up a snapshot
 
@@ -160,5 +170,5 @@ On macOS or Linux, or for a custom file, pass the absolute output path to the sc
 ## 排错 / Troubleshooting
 
 - **快照缺失、过期或路径不合规 / Missing, stale, or unsafe snapshot:** 确认自定义 statusline 在 `agy` 中运行，把快照写到正确位置，再刷新应用。 / Confirm the statusline is running in `agy` and writes to the selected path, then refresh the app.
-- **`agy` 不可用或不满足版本要求 / Missing or unsupported `agy`:** 检查路径和版本；如已设置 `ANTIGRAVITY_CLI_PATH`，修正或取消该变量。受企业管理的安装不使用自动后备。 / Check the path and version. Fix or unset an incorrect `ANTIGRAVITY_CLI_PATH`. Managed installations do not use the automatic fallback.
-- **`agy` 未返回可用配额 / `agy` returned no usable quota:** 在你自己的终端打开 `agy`，检查登录和 `/usage`，再刷新应用。只有实际报告、尚未重置的配额桶才会显示。 / Open `agy` in your terminal and check sign-in and `/usage`, then refresh. Only reported quota buckets that have not reset are shown.
+- **`agy` 不可用或无法探测 / Missing CLI or failed probe:** 检查路径、版本和 `agy --help`；如已设置 `ANTIGRAVITY_CLI_PATH`，修正或取消该变量。受企业管理的安装不使用自动后备。 / Check the path, version, and `agy --help`. Fix or unset an incorrect `ANTIGRAVITY_CLI_PATH`. Managed installations do not use the automatic fallback.
+- **`agy` 超时或未返回可用配额 / `agy` timed out or returned no usable quota:** 在你自己的终端打开 `agy`，检查登录和 `/usage`，再刷新应用。如果隔离环境中的 `agy` 仍无法取得配额，请改用 statusline 快照。 / Open `agy` in your terminal, check sign-in and `/usage`, then refresh. If the isolated CLI still cannot obtain quota, use a statusline snapshot instead.

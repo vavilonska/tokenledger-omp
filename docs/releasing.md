@@ -1,5 +1,32 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.20 计价、配额刷新与详情窗 / Pricing, quota refresh and detail windows
+
+- 对有请求记录的来源，只有 token 与费用证据一致时才恢复缺失的速度档位。API 美元价与购买的 Codex credits 分别按请求日期计价；总量冲突或价格未知时不补猜。`gemini-4-hydrogen-tiered-high` 按 Hydrogen 计价；没有 `-high` 的 `gemini-4-hydrogen-tiered` 不视为同一别名。
+- 升级后，旧 OMP 账本若没有保存速度未知的原因，只有源日志仍在时才重新判断。旧记录若已把显式零总量改写为分桶之和，又已删除源日志，就无法还原原报数。来源独立报告的费用与按 token 估算的费用分开处理。
+- 补充价卡现在从本项目的 [公开价表](https://github.com/vavilonska/tokenledger-omp/blob/main/src-tauri/resources/pricing_supplement.json) 刷新，与安装时内置的价表同源。
+- Antigravity 的 5 小时和每周配额到期时合并刷新，并撤下过期值。重置时间的小幅漂移不另算一周；真正提前重置时保留上一段已观测的配额。记录的是最后一次观测的占用比例，不是实耗 token 数或费用。
+- 优先采用新鲜的官方 statusline；需要后备时，先检查 Windows 官方 `agy` 是否支持 `--settings`，再用隔离配置运行 `/usage`。只有能更新所需配额桶的 CLI 报告才整份替换，不拼接两个来源，也不读取登录凭据。
+- 桌面端的用量、周期和重置积分详情在主窗旁空间较多的一侧打开。移入详情时主窗保持可见；有嵌套模型详情时，第一次 `Escape` 先关闭模型详情。浏览器中仍使用内联卡片。
+
+Missing speed tiers are recovered only from consistent request evidence. API prices
+and purchased Codex credits use separate rate cards for the request date. Conflicting
+totals or an unknown rate leave the estimate incomplete. The bundled supplement
+and its online updates now come from this project's public pricing table.
+Older OMP entries with an unexplained speed need their source log before a tier can
+be recovered. If an older parser replaced a reported zero total with the bucket sum
+and the source is gone, the original zero cannot be reconstructed. An independently
+reported charge is not an estimate from conflicting token counts.
+
+Expired Antigravity quotas are withdrawn and refreshed together. Reset-time jitter
+does not start a second week; an early reset preserves the preceding observations.
+The history records the last observed percentage, not tokens spent or money charged.
+A fresh official statusline takes precedence. A qualifying Windows `agy /usage`
+report replaces it as a whole; the two sources are never mixed.
+
+On desktop, details open to the left or right of the main window, depending on space.
+Escape closes nested model details first. Browser views keep the inline cards.
+
 ## 0.5.19 Antigravity 配额来源 / Antigravity quota sources
 
 - 先读取新鲜、仅含当前配额的本机 statusline 快照；没有可用桶时，才在 Windows

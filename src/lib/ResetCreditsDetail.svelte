@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { claimCodexResetCredit } from './backend';
   import { formatReset } from './pacing';
   import type { ResetClaimOutcome } from './types';
 
@@ -11,14 +10,27 @@
     expiries: string[];
     now: number;
     timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
-    top: number;
-    onEnter: () => void;
-    onLeave: () => void;
+    top?: number;
+    native?: boolean;
+    onEnter?: () => void;
+    onLeave?: () => void;
+    onClaim: (expiry: string, requestId: string) => Promise<ResetClaimOutcome>;
     onDismiss: () => void;
   }
 
-  let { title, count, expiries, now, timeFormat, top, onEnter, onLeave, onDismiss }: Props =
-    $props();
+  let {
+    title,
+    count,
+    expiries,
+    now,
+    timeFormat,
+    top = 0,
+    native = false,
+    onEnter,
+    onLeave,
+    onClaim,
+    onDismiss,
+  }: Props = $props();
   let confirmingExpiry = $state<string | null>(null);
   let pendingExpiry = $state<string | null>(null);
   let result = $state<{ expiry: string; outcome: ResetClaimOutcome } | null>(null);
@@ -26,6 +38,7 @@
   let cancelButton = $state<HTMLButtonElement>();
   let claimTriggerIndex = $state<number | null>(null);
   const requestIds = new SvelteMap<string, string>();
+  let pointerInside = false;
 
   const entries = $derived(
     [...expiries].sort().map((expiry, index) => {
@@ -67,7 +80,7 @@
   );
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
     if (confirmingExpiry) {
@@ -110,7 +123,7 @@
     pendingExpiry = expiry;
     let outcome: ResetClaimOutcome;
     try {
-      outcome = await claimCodexResetCredit(expiry, requestId);
+      outcome = await onClaim(expiry, requestId);
     } catch {
       outcome = 'failed';
     }
@@ -129,15 +142,30 @@
 <div
   bind:this={dialogElement}
   class="reset-credits-detail"
-  style={`top:${top}px`}
+  class:detail-card--native={native}
+  style={native ? undefined : `top:${top}px`}
   role="dialog"
   tabindex="-1"
   aria-label={`${title} details`}
-  onmouseenter={onEnter}
+  onmouseenter={() => {
+    pointerInside = true;
+    onEnter?.();
+  }}
   onfocusin={onEnter}
   onmouseleave={() => {
+    pointerInside = false;
     if (!confirmingExpiry && !pendingExpiry && !dialogElement?.contains(document.activeElement)) {
-      onLeave();
+      onLeave?.();
+    }
+  }}
+  onfocusout={(event) => {
+    if (
+      !pointerInside &&
+      !confirmingExpiry &&
+      !pendingExpiry &&
+      !event.currentTarget.contains(event.relatedTarget as Node | null)
+    ) {
+      onLeave?.();
     }
   }}
 >
@@ -222,12 +250,7 @@
 <style>
   :global {
     .reset-credits-detail {
-      position: fixed;
-      right: 8px;
-      z-index: 100;
       box-sizing: border-box;
-      width: 250px;
-      max-height: calc(100vh - 16px);
       overflow: hidden;
       border: 1px solid var(--separator);
       border-radius: 11px;
@@ -240,9 +263,20 @@
       animation: reset-detail-in 120ms ease-out both;
     }
 
-    .reset-detail-body {
+    .reset-credits-detail:not(.detail-card--native) {
+      position: fixed;
+      right: 8px;
+      z-index: 100;
+      width: min(250px, calc(100vw - 16px));
       max-height: calc(100vh - 16px);
+    }
+
+    .reset-detail-body {
       padding: 14px;
+    }
+
+    .reset-credits-detail:not(.detail-card--native) > .reset-detail-body {
+      max-height: calc(100vh - 16px);
       overflow-y: auto;
     }
 

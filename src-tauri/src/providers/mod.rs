@@ -77,6 +77,7 @@ pub struct ProviderRefresh {
     pub snapshot: ProviderSnapshot,
     pub cache_identity: Option<String>,
     pub account: Option<AccountRefresh>,
+    pub(crate) reset_credit_subject: Option<codex::ResetCreditSubject>,
 }
 
 impl<'a> CacheIdentity<'a> {
@@ -123,6 +124,7 @@ pub trait UsageProvider: Send + Sync {
             snapshot,
             cache_identity: self.cache_identity().resolved_value().map(str::to_owned),
             account: None,
+            reset_credit_subject: None,
         })
     }
 

@@ -134,10 +134,10 @@ export const providerCatalog: ProviderCatalog = {
       localUsageSourceNote: null,
       links: [],
       metrics: [
-        quota('antigravity.geminiPro', 'Session', 'geminiPro', true),
-        quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'),
-        quota('antigravity.claude', 'Claude', 'claude', true),
-        quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'),
+        { ...quota('antigravity.geminiPro', 'Session', 'geminiPro', true), quotaReset: {} },
+        { ...quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'), quotaReset: {} },
+        { ...quota('antigravity.claude', 'Claude', 'claude', true), quotaReset: {} },
+        { ...quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'), quotaReset: {} },
       ],
     },
     {

@@ -88,6 +88,10 @@ describe('quota pacing', () => {
     ).toBe('spent');
   });
 
+  it('does not show a pacing warning after a spent window resets', () => {
+    expect(projectPace(quota(100, 1), now).severity).toBe('level');
+  });
+
   it('supports countdown and exact reset modes', () => {
     const reset = new Date(now + 90 * 60_000).toISOString();
     expect(formatReset(reset, now, 'countdown')).toBe('Resets in 1h 30m');
@@ -99,7 +103,7 @@ describe('quota pacing', () => {
     expect(formatReset(new Date(now + 60 * 60_000).toISOString(), now, 'countdown')).toBe(
       'Resets in 1h',
     );
-    expect(formatReset(new Date(now - 1).toISOString(), now, 'exact')).toBe('Resets soon');
+    expect(formatReset(new Date(now - 1).toISOString(), now, 'exact')).toBe('Reset unavailable');
     const tomorrow = new Date(now);
     tomorrow.setDate(tomorrow.getDate() + 1);
     tomorrow.setHours(12, 0, 0, 0);

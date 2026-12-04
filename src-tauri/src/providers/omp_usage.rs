@@ -43,6 +43,7 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 13;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
 const ANCHOR_CLUSTER_SECONDS: i64 = 5 * 60;
@@ -287,8 +288,8 @@ fn retain_session_events(
         cache_key,
         identity_key,
         "codex",
-        // The event schema is unchanged; compatible caches can still recover text usage.
-        11,
+        // Reparse extant logs; older compatible caches can still recover observed usage.
+        SESSION_CACHE_SCHEMA_VERSION,
         1,
         paths,
         opener,
@@ -369,6 +370,9 @@ fn select_session_events(
             index += 1;
             keep
         });
+    }
+    for event in &mut events {
+        event.recover_retained_speed();
     }
     events
 }
@@ -472,41 +476,30 @@ fn aggregate_session_events(
         );
         let date = event.timestamp.with_timezone(&Local).date_naive();
         let Some(cost) = cost else {
-            if date >= since_date {
-                accumulator.add_unpriced_variant(
-                    date,
-                    event.total,
-                    &event.model,
-                    label,
-                    event.cache_usage,
-                );
+            let add_unpriced = |accumulator: &mut DailyUsageAccumulator| {
+                if event.total == 0 {
+                    accumulator.mark_incomplete(date);
+                } else {
+                    accumulator.add_unpriced_variant(
+                        date,
+                        event.total,
+                        &event.model,
+                        label,
+                        event.cache_usage,
+                    );
+                }
                 if unknown_model {
                     accumulator.add_unknown_model(date, &event.model);
                 }
+            };
+            if date >= since_date {
+                add_unpriced(accumulator);
             }
             if session_start.is_some_and(|start| event.timestamp >= start) {
-                session_accumulator.add_unpriced_variant(
-                    date,
-                    event.total,
-                    &event.model,
-                    label,
-                    event.cache_usage,
-                );
-                if unknown_model {
-                    session_accumulator.add_unknown_model(date, &event.model);
-                }
+                add_unpriced(session_accumulator);
             }
             if weekly_start.is_some_and(|start| event.timestamp >= start) {
-                weekly_accumulator.add_unpriced_variant(
-                    date,
-                    event.total,
-                    &event.model,
-                    label,
-                    event.cache_usage,
-                );
-                if unknown_model {
-                    weekly_accumulator.add_unknown_model(date, &event.model);
-                }
+                add_unpriced(weekly_accumulator);
             }
             continue;
         };
@@ -1183,6 +1176,7 @@ mod tests {
             let event = event.as_object_mut().unwrap();
             event.remove("anonymous_occurrence");
             event.remove("speed");
+            event.remove("cost_recovery_allowed");
             event.insert("is_fast".into(), serde_json::json!(true));
         }
         storage

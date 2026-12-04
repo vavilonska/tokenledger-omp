@@ -10,14 +10,19 @@ export interface PaceProjection {
   runOutAt: number | null;
 }
 
+export function isQuotaResetElapsed(resetsAt: string | null, now: number) {
+  return resetsAt !== null && Date.parse(resetsAt) <= now;
+}
+
 export function projectPace(window: QuotaWindow, now: number): PaceProjection {
+  const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  if (reset <= now) return level();
   const used = clamp(window.usedPercent, 0, 100);
   if (isVisiblySpent(window, used)) {
     return { severity: 'spent', projectedUsedPercent: 100, evenPacePercent: null, runOutAt: now };
   }
   if (used <= 0) return level();
-  const reset = window.resetsAt ? new Date(window.resetsAt).getTime() : Number.NaN;
-  if (!Number.isFinite(reset) || reset <= now || window.periodSeconds <= 0) return level();
+  if (!Number.isFinite(reset) || window.periodSeconds <= 0) return level();
   const periodMs = window.periodSeconds * 1000;
   const start = reset - periodMs;
   const elapsed = Math.max(0, now - start);
@@ -77,8 +82,8 @@ export function formatReset(
   timeFormat: TimeFormat = 'system',
 ) {
   if (!value) return 'Reset unavailable';
-  const reset = new Date(value).getTime();
-  if (!Number.isFinite(reset)) return 'Reset unavailable';
+  const reset = Date.parse(value);
+  if (!Number.isFinite(reset) || reset <= now) return 'Reset unavailable';
   return formatDeadline('Resets', reset, now, mode, timeFormat);
 }
 

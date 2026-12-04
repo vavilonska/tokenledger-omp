@@ -150,9 +150,79 @@ pub fn retain_log_usage<T>(
 where
     T: Serialize + DeserializeOwned,
 {
+    retain_log_usage_with_writer(
+        storage,
+        provider_id,
+        identity_key,
+        identity_provider,
+        schema_version,
+        oldest_cache_schema,
+        paths,
+        parse,
+        include,
+        |events| storage.record_usage_events(provider_id, identity_key, 1, events, &event_key),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retain_log_usage_with_evidence_merge<T>(
+    storage: &Storage,
+    provider_id: &str,
+    identity_key: &str,
+    identity_provider: &str,
+    schema_version: u8,
+    oldest_cache_schema: u8,
+    paths: &[std::path::PathBuf],
+    parse: impl Fn(&str) -> Vec<T>,
+    event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
+    include: impl Fn(&T) -> bool,
+    merge: impl Fn(&T, &T) -> Option<T>,
+) -> Result<Vec<T>, LogCacheError>
+where
+    T: Serialize + DeserializeOwned,
+{
+    retain_log_usage_with_writer(
+        storage,
+        provider_id,
+        identity_key,
+        identity_provider,
+        schema_version,
+        oldest_cache_schema,
+        paths,
+        parse,
+        include,
+        |events| {
+            storage.record_usage_events_merged(
+                provider_id,
+                identity_key,
+                1,
+                events,
+                &event_key,
+                &merge,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retain_log_usage_with_writer<T>(
+    storage: &Storage,
+    provider_id: &str,
+    identity_key: &str,
+    identity_provider: &str,
+    schema_version: u8,
+    oldest_cache_schema: u8,
+    paths: &[std::path::PathBuf],
+    parse: impl Fn(&str) -> Vec<T>,
+    include: impl Fn(&T) -> bool,
+    write: impl Fn(&[T]) -> Result<(), StorageError>,
+) -> Result<Vec<T>, LogCacheError>
+where
+    T: Serialize + DeserializeOwned,
+{
     let record = |mut events: Vec<T>| {
         events.retain(&include);
-        storage.record_usage_events(provider_id, identity_key, 1, &events, &event_key)
+        write(&events)
     };
     for (path, json) in
         storage.recoverable_log_events(provider_id, identity_key, identity_provider)?

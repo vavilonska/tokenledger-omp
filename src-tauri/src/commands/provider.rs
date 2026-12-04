@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
@@ -13,6 +13,7 @@ use crate::{
     service::ProviderService,
     settings::SettingsService,
     tray_presentation,
+    window::emit_main,
 };
 
 fn resolve_provider_link<'a>(
@@ -131,7 +132,7 @@ fn reconcile_provider_credential_state(
 ) -> Result<(), String> {
     let updated = settings.reconcile_provider_credential_state(provider_id, detected, enable)?;
     tray_presentation::update(app, &service.state(), &updated, settings.registry());
-    let _ = app.emit("settings-state", settings_view_state(app, settings));
+    emit_main(app, "settings-state", settings_view_state(app, settings));
     Ok(())
 }
 
@@ -204,7 +205,7 @@ pub async fn save_provider_api_key(
     drop(credential_guard);
     service.refresh(&provider_id, true).await;
     let usage = service.state();
-    let _ = app.emit("usage-state", &usage);
+    emit_main(&app, "usage-state", &usage);
     finish_refresh(&app, &usage, &settings, &notifications);
     crate::app_info!("auth", "API key saved for {provider_id}");
     Ok(ApiKeyMutationOutcome {
@@ -274,7 +275,7 @@ pub async fn delete_provider_api_key(
     if should_refresh {
         service.refresh(&provider_id, true).await;
         let usage = service.state();
-        let _ = app.emit("usage-state", &usage);
+        emit_main(&app, "usage-state", &usage);
         finish_refresh(&app, &usage, &settings, &notifications);
     }
     crate::app_info!("auth", "saved API key removed for {provider_id}");

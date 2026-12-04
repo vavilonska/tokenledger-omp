@@ -41,6 +41,10 @@ impl RecordedCost {
             valid,
         })
     }
+
+    fn buckets(&self) -> [Option<f64>; 4] {
+        [self.input, self.output, self.cache_read, self.cache_write]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,13 +56,14 @@ pub(crate) enum SpeedEvidence {
     Omp18132TerraCost,
     Omp18186LunaCost,
     Omp18222Codex62Cost,
+    HistoricalCodexCost,
 }
 
 pub(super) fn explicit_tier(value: &Value) -> Option<RequestSpeed> {
     match value {
         Value::Object(tiers) => tiers.get("openai").and_then(explicit_tier),
         Value::String(tier) => match tier.as_str() {
-            "default" | "auto" => Some(RequestSpeed::Standard),
+            "default" | "standard" | "auto" => Some(RequestSpeed::Standard),
             "priority" | "fast" => Some(RequestSpeed::Fast),
             "ultrafast" => Some(RequestSpeed::Ultrafast),
             _ => None,
@@ -70,12 +75,12 @@ pub(super) fn explicit_tier(value: &Value) -> Option<RequestSpeed> {
 pub(super) fn resolve_speed(
     message: &Value,
     assistant: bool,
-    branch: Option<RequestSpeed>,
+    branch: Option<Option<RequestSpeed>>,
     model: &str,
     tokens: [u64; 4],
     cost: Option<&RecordedCost>,
     usage: &Map<String, Value>,
-) -> (Option<RequestSpeed>, Option<SpeedEvidence>) {
+) -> (Option<RequestSpeed>, Option<SpeedEvidence>, bool) {
     let camel = message.get("serviceTier");
     let snake = message.get("service_tier");
     // Presence of invalid or contradictory explicit metadata must not fall back to a branch.
@@ -88,14 +93,22 @@ pub(super) fn resolve_speed(
             (Some(value), None) | (None, Some(value)) => explicit_tier(value),
             (None, None) => unreachable!(),
         };
-        return (speed, speed.map(|_| SpeedEvidence::ExplicitTier));
+        return (
+            speed,
+            speed.map(|_| SpeedEvidence::ExplicitTier),
+            speed.is_none(),
+        );
     }
-    if assistant {
-        return (branch, branch.map(|_| SpeedEvidence::AssistantBranch));
+    if let Some(branch) = branch.filter(|_| assistant) {
+        return (
+            branch,
+            branch.map(|_| SpeedEvidence::AssistantBranch),
+            branch.is_none(),
+        );
     }
     cost.and_then(|cost| historical_speed(model, tokens, cost, usage))
-        .map_or((None, None), |(speed, evidence)| {
-            (Some(speed), Some(evidence))
+        .map_or((None, None, false), |(speed, evidence)| {
+            (Some(speed), Some(evidence), false)
         })
 }
 
@@ -105,6 +118,18 @@ fn historical_speed(
     cost: &RecordedCost,
     usage: &Map<String, Value>,
 ) -> Option<(RequestSpeed, SpeedEvidence)> {
+    let has_all_tokens = || {
+        ["input", "output", "cacheRead", "cacheWrite"]
+            .into_iter()
+            .all(|key| usage.get(key).and_then(Value::as_u64).is_some())
+    };
+    if matches!(model, "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-6-sol") {
+        if !has_all_tokens() {
+            return None;
+        }
+        return historical_codex_speed(model, tokens, cost)
+            .map(|speed| (speed, SpeedEvidence::HistoricalCodexCost));
+    }
     // Frozen producer USD/million buckets, NOT the mutable display pricing catalog.
     let is_codex_62 = matches!(model, "gpt-6.2-astra" | "gpt-6.2-sol");
     let (rates, evidence, priority, ultrafast) = if is_codex_62 {
@@ -150,61 +175,13 @@ fn historical_speed(
             .strip_prefix("openai-codex/")
             .or_else(|| model.strip_prefix("openai/"))
             .unwrap_or(model);
-        let rates = match model {
-            "gpt-6.1-sol" => [2.0, 10.0, 0.1, 0.0],
-            "gpt-6-astra" => [10.0, 50.0, 1.0, 0.0],
-            _ => return None,
-        };
+        let rates = astra_or_sol_rates(model)?;
         (rates, SpeedEvidence::Omp1811Cost, Some(2.5), Some(8.0))
     };
-    if !cost.valid || cost.total.is_none_or(|total| total <= 0.0) {
+    if is_codex_62 && (!has_all_tokens() || cost.buckets().iter().any(Option::is_none)) {
         return None;
     }
-    let recorded = [cost.input, cost.output, cost.cache_read, cost.cache_write];
-    if is_codex_62
-        && (recorded.iter().any(Option::is_none)
-            || ["input", "output", "cacheRead", "cacheWrite"]
-                .iter()
-                .any(|key| usage.get(*key).and_then(Value::as_u64).is_none()))
-    {
-        return None;
-    }
-    if tokens
-        .iter()
-        .zip(recorded)
-        .any(|(tokens, cost)| *tokens > 0 && cost.is_none())
-    {
-        return None;
-    }
-    let mut matched = None;
-    for (speed, multiplier) in [
-        (RequestSpeed::Standard, Some(1.0)),
-        (RequestSpeed::Fast, priority),
-        (RequestSpeed::Ultrafast, ultrafast),
-    ] {
-        let Some(multiplier) = multiplier else {
-            continue;
-        };
-        let expected = std::array::from_fn::<_, 4, _>(|index| {
-            tokens[index] as f64 * rates[index] * multiplier / 1_000_000.0
-        });
-        let close = |left: f64, right: f64| {
-            (left - right).abs() <= 1e-12_f64.max(left.abs().max(right.abs()) * 1e-8)
-        };
-        if !recorded
-            .iter()
-            .zip(expected)
-            .all(|(recorded, expected)| recorded.is_none_or(|recorded| close(recorded, expected)))
-            || !close(cost.total?, expected.iter().sum())
-        {
-            continue;
-        }
-        if matched.is_some_and(|previous| previous != speed) {
-            return None;
-        }
-        matched = Some(speed);
-    }
-    let speed = matched?;
+    let speed = match_cost(tokens, cost, [(rates, priority, ultrafast)])?;
     // A recorded premium count must agree, but it cannot replace bucket evidence.
     if is_codex_62
         && usage.get("premiumRequests").is_some_and(|reported| {
@@ -214,4 +191,110 @@ fn historical_speed(
         return None;
     }
     Some((speed, evidence))
+}
+
+fn astra_or_sol_rates(model: &str) -> Option<[f64; 4]> {
+    match model {
+        "gpt-6.1-sol" => Some([2.0, 10.0, 0.1, 0.0]),
+        "gpt-6-astra" => Some([10.0, 50.0, 1.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// Match retained producer prices as evidence of speed, not as display prices.
+pub(super) fn historical_codex_speed(
+    model: &str,
+    tokens: [u64; 4],
+    cost: &RecordedCost,
+) -> Option<RequestSpeed> {
+    if cost.buckets().iter().any(Option::is_none) {
+        return None;
+    }
+    // A client catalog can lag pricing changes. Accept supported historical profiles
+    // only when all matching profiles agree. See v18.22.2's openai-codex.kdl.
+    let long = tokens[0]
+        .saturating_add(tokens[2])
+        .saturating_add(tokens[3])
+        > 272_000;
+    let profiles: &[[f64; 4]] = match model {
+        "gpt-5.6-luna" if tokens[3] == 0 => &[
+            [1.0, 6.0, 0.1, 0.0],
+            [0.2, 1.2, 0.02, 0.0],
+            [0.4, 1.8, 0.04, 0.0],
+        ],
+        "gpt-5.6-sol" if tokens[3] == 0 => &[
+            [5.0, 30.0, 0.5, 0.0],
+            [4.0, 20.0, 0.4, 0.0],
+            [10.0, 45.0, 1.0, 0.0],
+            [8.0, 30.0, 0.8, 0.0],
+        ],
+        "gpt-6-sol" => {
+            return match_cost(tokens, cost, [([2.0, 10.0, 0.2, 0.0], Some(2.5), None)]);
+        }
+        "gpt-6-astra" | "gpt-6.1-sol" => {
+            return match_cost(
+                tokens,
+                cost,
+                [(astra_or_sol_rates(model)?, Some(2.5), Some(8.0))],
+            );
+        }
+        _ => return None,
+    };
+    match_cost(
+        tokens,
+        cost,
+        profiles
+            .iter()
+            .copied()
+            .take(if long { profiles.len() } else { 2 })
+            .flat_map(|rates| [(rates, Some(2.0), None), (rates, Some(2.5), None)]),
+    )
+}
+
+fn match_cost(
+    tokens: [u64; 4],
+    cost: &RecordedCost,
+    profiles: impl IntoIterator<Item = ([f64; 4], Option<f64>, Option<f64>)>,
+) -> Option<RequestSpeed> {
+    let total = cost.total.filter(|total| *total > 0.0)?;
+    let recorded = cost.buckets();
+    if !cost.valid
+        || tokens
+            .iter()
+            .zip(recorded)
+            .any(|(tokens, cost)| *tokens > 0 && cost.is_none())
+    {
+        return None;
+    }
+    let close = |left: f64, right: f64| {
+        (left - right).abs() <= 1e-12_f64.max(left.abs().max(right.abs()) * 1e-8)
+    };
+    let mut matched = None;
+    for (rates, priority, ultrafast) in profiles {
+        for (speed, multiplier) in [
+            (None, Some(0.5)), // Flex may otherwise masquerade as another profile's Standard.
+            (Some(RequestSpeed::Standard), Some(1.0)),
+            (Some(RequestSpeed::Fast), priority),
+            (Some(RequestSpeed::Ultrafast), ultrafast),
+        ] {
+            let Some(multiplier) = multiplier else {
+                continue;
+            };
+            let expected = std::array::from_fn::<_, 4, _>(|index| {
+                tokens[index] as f64 * rates[index] * multiplier / 1_000_000.0
+            });
+            if !recorded.iter().zip(expected).all(|(recorded, expected)| {
+                recorded.is_none_or(|recorded| close(recorded, expected))
+            }) || !close(total, expected.iter().sum())
+            {
+                continue;
+            }
+            let speed = speed?;
+            if matched.is_some_and(|previous| previous != speed) {
+                return None;
+            }
+            matched = Some(speed);
+        }
+    }
+    matched
 }

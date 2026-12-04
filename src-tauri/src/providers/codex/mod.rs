@@ -4,7 +4,7 @@ pub mod local_usage;
 pub mod mapper;
 pub mod reset_claim;
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -203,7 +203,9 @@ impl CodexProvider {
         self.refresh_with_identity().map(|(snapshot, _)| snapshot)
     }
 
-    fn refresh_with_identity(&self) -> Result<(ProviderSnapshot, Option<String>), CodexError> {
+    fn refresh_with_identity(
+        &self,
+    ) -> Result<(ProviderSnapshot, Option<ResetCreditSubject>), CodexError> {
         let now = Utc::now();
         let candidates = CodexAuthState::load_candidates()?;
         crate::app_debug!(
@@ -213,11 +215,14 @@ impl CodexProvider {
         );
         let mut last_auth_error = None;
         for mut auth in candidates {
-            let identity = auth
-                .account_identity()
-                .map(|identity| account_identity_key(&identity));
-            match self.refresh_candidate(&mut auth, now, identity.as_deref()) {
-                Ok(snapshot) => return Ok((snapshot, identity)),
+            let subject = ResetCreditSubject::from_auth(&auth);
+            match self.refresh_candidate(
+                &mut auth,
+                now,
+                subject.as_ref().map(ResetCreditSubject::identity_key),
+            ) {
+                // Reloads and token rotation in refresh_candidate preserve this identity.
+                Ok(snapshot) => return Ok((snapshot, subject)),
                 Err(
                     error @ (CodexError::SessionExpired
                     | CodexError::TokenConflict
@@ -255,8 +260,6 @@ impl CodexProvider {
         account_identity: Option<&str>,
     ) -> Result<ProviderSnapshot, CodexError> {
         let mut warnings = Vec::new();
-
-        Self::ensure_candidate_identity(auth, account_identity)?;
 
         if auth.needs_refresh(now) {
             if let Ok(live) = auth.reload() {
@@ -372,6 +375,33 @@ pub(crate) fn cycle_start(
     reset.checked_sub_signed(chrono::Duration::seconds(seconds))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ResetCreditSubject(String);
+
+impl ResetCreditSubject {
+    fn from_auth(auth: &CodexAuthState) -> Option<Self> {
+        auth.account_identity()
+            .map(|identity| Self(account_identity_key(&identity)))
+    }
+
+    fn identity_key(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(identity: &str) -> Self {
+        Self(account_identity_key(identity))
+    }
+}
+
+impl fmt::Debug for ResetCreditSubject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResetCreditSubject")
+            .finish_non_exhaustive()
+    }
+}
+
 fn account_identity_key(identity: &str) -> String {
     sha256_hex(identity.as_bytes())
 }
@@ -438,7 +468,11 @@ impl crate::providers::UsageProvider for CodexProvider {
     fn refresh_for_service(
         &self,
     ) -> Result<crate::providers::ProviderRefresh, crate::providers::ProviderError> {
-        let (snapshot, identity) = self.refresh_with_identity().map_err(provider_error)?;
+        let (snapshot, reset_credit_subject) =
+            self.refresh_with_identity().map_err(provider_error)?;
+        let identity = reset_credit_subject
+            .as_ref()
+            .map(|subject| subject.0.clone());
         Ok(crate::providers::ProviderRefresh {
             snapshot,
             cache_identity: identity.clone(),
@@ -447,6 +481,7 @@ impl crate::providers::UsageProvider for CodexProvider {
                 provider_id: "codex",
                 identity,
             }),
+            reset_credit_subject,
         })
     }
 }

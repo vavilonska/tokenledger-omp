@@ -134,8 +134,19 @@ export type ProviderErrorKind =
   | 'storage'
   | 'internal';
 
+export interface WeeklyQuotaCycle {
+  quotaId: string;
+  startedAt: string;
+  scheduledResetAt: string;
+  endedAt: string;
+  lastObservedAt: string;
+  lastObservedUsedPercent: number;
+}
+
 export interface ProviderViewState {
   snapshot: ProviderSnapshot | null;
+  weeklyQuotaHistory?: WeeklyQuotaCycle[];
+  resetCreditGeneration?: number;
   source: 'none' | 'cache' | 'live';
   refreshing: boolean;
   stale: boolean;
@@ -177,6 +188,7 @@ export interface MetricDefinition {
   defaultSection: MetricSection;
   defaultPinned: boolean;
   tray: TrayMetricDefinition | null;
+  quotaReset?: Record<string, never> | null;
 }
 
 export interface ProviderLink {

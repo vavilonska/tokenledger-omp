@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::providers::codex::ResetCreditSubject;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ApiKeyStatus {
@@ -273,10 +275,29 @@ pub enum ProviderErrorKind {
     Internal,
 }
 
+/// A locally observed quota window, not a token, request, or billing statement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeeklyQuotaCycle {
+    pub quota_id: String,
+    pub started_at: DateTime<Utc>,
+    pub scheduled_reset_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub last_observed_at: DateTime<Utc>,
+    pub last_observed_used_percent: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderViewState {
     pub snapshot: Option<ProviderSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credit_generation: Option<u64>,
+    #[serde(skip)]
+    pub(crate) reset_credit_subject: Option<ResetCreditSubject>,
+    /// Completed quota observations only; never used to restore live quota.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekly_quota_history: Vec<WeeklyQuotaCycle>,
     pub source: SnapshotSource,
     pub refreshing: bool,
     pub stale: bool,
@@ -289,6 +310,9 @@ impl Default for ProviderViewState {
     fn default() -> Self {
         Self {
             snapshot: None,
+            reset_credit_generation: None,
+            reset_credit_subject: None,
+            weekly_quota_history: Vec::new(),
             source: SnapshotSource::None,
             refreshing: false,
             stale: false,
@@ -378,6 +402,10 @@ pub struct TrayMetricDefinition {
     pub suffix: Option<String>,
 }
 
+/// This metric's reset retires its current quota reading and makes refresh due.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaResetPolicy {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MetricDefinition {
@@ -389,6 +417,8 @@ pub struct MetricDefinition {
     pub default_section: MetricSection,
     pub default_pinned: bool,
     pub tray: Option<TrayMetricDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reset: Option<QuotaResetPolicy>,
 }
 
 impl MetricDefinition {
@@ -416,7 +446,22 @@ impl MetricDefinition {
                 short_label: short_label.into(),
                 suffix: tray_suffix.map(str::to_owned),
             }),
+            quota_reset: None,
         }
+    }
+
+    pub fn with_quota_reset(mut self) -> Self {
+        self.quota_reset = Some(QuotaResetPolicy {});
+        self
+    }
+
+    pub(crate) fn expires_quota(&self, quota_id: &str) -> bool {
+        self.quota_reset.is_some()
+            && matches!(
+                &self.source,
+                MetricSource::Quota { source_id, .. } | MetricSource::QuotaOrValue { source_id, .. }
+                    if source_id == quota_id
+            )
     }
 
     #[allow(clippy::too_many_arguments)]

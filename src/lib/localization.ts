@@ -257,6 +257,12 @@ const zhHans: Record<string, string> = {
   'Cycle token usage': '周期 Token 用量',
   Started: '开始',
   Ended: '结束',
+  History: '历史',
+  'Last observed': '最近观测',
+  'Last observed percentage': '最近观测的百分比',
+  'Originally scheduled reset': '原定重置时间',
+  'Quota observations, not token usage or billing totals.':
+    '此处是额度观测，不是 Token 用量或账单金额。',
   'Server-observed percentage; tokens cover the whole cycle. Current cycle is in progress.':
     '百分比来自服务器观测；Token 为完整周期用量。当前周期尚未结束。',
   'Cycle model usage': '周期模型用量',
@@ -404,6 +410,7 @@ function translateValue(value: string): string {
     [/^(.+) options$/, (name) => `${translateValue(name)}选项`],
     [/^(.+) model usage$/, (name) => `${translateValue(name)}模型用量`],
     [/^(.+) reset cycle history$/, (name) => `${translateValue(name)}重置周期历史`],
+    [/^(.+) quota history$/, (name) => `${translateValue(name)}额度历史`],
     [/^(.+) details$/, (name) => `${translateValue(name)}详情`],
     [/^(.+), opens in browser$/, (name) => `${translateValue(name)}，在浏览器中打开`],
     [/^Only includes (.+?)(?:\.)?$/, (names) => `仅包含 ${names.replaceAll(' and ', '、')}。`],

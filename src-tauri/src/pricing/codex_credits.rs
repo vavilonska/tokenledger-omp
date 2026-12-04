@@ -1,16 +1,31 @@
-//! Codex purchased-credit rate card; currently listed rates verified 2026-11-18:
+//! Codex purchased-credit rate card; currently listed rates verified 2026-12-04:
 //! https://learn.chatgpt.com/docs/pricing#token-rates
 //! https://learn.chatgpt.com/docs/agent-configuration/speed
 //! Kept separate from API catalogs, promotions, Batch/Flex and API Fast rates.
 //! Fast uses 2x purchased credits/PAYG, not the 2.5x included-subscription multiplier.
 //! Ultrafast uses 6x purchased credits/PAYG on Astra and Sol 6.1, not included quota's 8x.
+use chrono::{DateTime, NaiveDate, Utc};
+
 use super::{ModelPricing, RequestSpeed, TokenBreakdown};
 
 pub const CREDITS_PER_USD: f64 = 25.0;
+pub(super) const LUNA_TERRA_PRICE_CUT: NaiveDate = NaiveDate::from_ymd_opt(2026, 7, 30).unwrap();
+pub(super) const SOL_PROMOTION_START: NaiveDate = NaiveDate::from_ymd_opt(2026, 8, 21).unwrap();
+const SOL_PROMOTION_GUARANTEED_END: NaiveDate = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+const SOL_LIST_VERIFIED: NaiveDate = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
 
 /// Returns USD equivalent at the user's anchor (2,500 credits = $100).
 /// Only published credit rates are supported. Spark/unlisted models remain unknown.
 pub fn equivalent_usd(pricing: &ModelPricing, model: &str, tokens: TokenBreakdown) -> Option<f64> {
+    equivalent_usd_at(pricing, model, tokens, None)
+}
+
+pub(super) fn equivalent_usd_at(
+    pricing: &ModelPricing,
+    model: &str,
+    tokens: TokenBreakdown,
+    timestamp: Option<DateTime<Utc>>,
+) -> Option<f64> {
     let canonical = pricing.supplement.canonical_name(model).unwrap_or(model);
     let (base, speed) = if let Some(base) = canonical.strip_suffix("-ultrafast") {
         (
@@ -52,7 +67,22 @@ pub fn equivalent_usd(pricing: &ModelPricing, model: &str, tokens: TokenBreakdow
         "gpt-6.1-terra" => (25.0, 1.25, 125.0, 2.0),
         "gpt-6-sol" => (50.0, 5.0, 250.0, 2.0),
         "gpt-6-luna" => (2.5, 0.25, 12.5, 2.0),
-        "gpt-5.6-sol" => (100.0, 10.0, 500.0, 2.0),
+        "gpt-5.6-sol" => match timestamp.map(|time| time.date_naive()) {
+            Some(date) if (SOL_PROMOTION_START..=SOL_PROMOTION_GUARANTEED_END).contains(&date) => {
+                (100.0, 10.0, 500.0, 2.0)
+            }
+            // The purchased-credit card does not publish the actual cutoff.
+            Some(date) if date > SOL_PROMOTION_GUARANTEED_END && date < SOL_LIST_VERIFIED => {
+                return None;
+            }
+            _ => (125.0, 12.5, 750.0, 2.0),
+        },
+        // The July announcement does not establish pre-cut purchased-credit token rates.
+        "gpt-5.6-terra" | "gpt-5.6-luna"
+            if timestamp.is_some_and(|time| time.date_naive() < LUNA_TERRA_PRICE_CUT) =>
+        {
+            return None;
+        }
         "gpt-5.6-terra" => (50.0, 5.0, 300.0, 2.0),
         "gpt-5.6-luna" => (5.0, 0.5, 30.0, 2.0),
         "gpt-5.6-cyber" => (312.5, 31.25, 1875.0, 2.0),
@@ -106,7 +136,7 @@ mod tests {
             ("gpt-6.1-terra", 2.0),
             ("gpt-6-sol", 4.0),
             ("gpt-6-luna", 0.2),
-            ("gpt-5.6-sol", 8.0),
+            ("gpt-5.6-sol", 10.0),
             ("gpt-5.5", 10.0),
         ] {
             assert_eq!(

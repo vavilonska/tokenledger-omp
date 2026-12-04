@@ -1,7 +1,13 @@
 {
-  "$comment": "OpenQuota pricing supplement. Prices models that no public catalog carries, supplies fast-variant multipliers the catalogs omit, and maps provider log model slugs to canonical pricing keys (LiteLLM keys, models.dev ids, or entries in this file). The raw main-branch file is refreshed by installed apps, so merged corrections arrive without an app release. Rates are USD per million tokens.",
-  "updated_at": "2026-11-17T00:00:00Z",
+  "$comment": "TokenLedger OMP pricing supplement. Supplies model prices, speed multipliers and aliases missing from the public catalogs. Rates are USD per million tokens.",
+  "updated_at": "2026-12-04T00:00:00Z",
   "pricing": {
+    "gemini-4-hydrogen": {
+      "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/models/gemini-4-hydrogen#pricing.",
+      "input_per_million": 1.5,
+      "cache_read_per_million": 0.075,
+      "output_per_million": 7.5
+    },
     "auto": {
       "input_per_million": 1.25,
       "cache_write_per_million": 1.25,
@@ -328,16 +334,16 @@
       "output_above_200k_per_million": 0.75
     },
     "gpt-5.6-sol": {
-      "$comment": "OpenAI API list pricing verified 2026-09-23; promotional pricing is published through at least 2026-11-21.",
-      "input_per_million": 4.0,
-      "cache_write_per_million": 5.0,
-      "cache_read_per_million": 0.4,
-      "output_per_million": 20.0,
+      "$comment": "Current OpenAI API list rates, https://developers.openai.com/api/docs/models/gpt-5.6-sol. Historical promotion is applied by request date.",
+      "input_per_million": 5.0,
+      "cache_write_per_million": 6.25,
+      "cache_read_per_million": 0.5,
+      "output_per_million": 30.0,
       "long_context_threshold_tokens": 272000,
-      "input_above_200k_per_million": 8.0,
-      "cache_read_above_200k_per_million": 0.8,
-      "cache_write_above_200k_per_million": 10.0,
-      "output_above_200k_per_million": 30.0
+      "input_above_200k_per_million": 10.0,
+      "cache_read_above_200k_per_million": 1.0,
+      "cache_write_above_200k_per_million": 12.5,
+      "output_above_200k_per_million": 45.0
     },
     "gpt-5.6-terra": {
       "input_per_million": 2.0,
@@ -398,6 +404,7 @@
     "gpt-5.6-luna": 2.0
   },
   "alias_rules": [
+    {"pattern": "(?i)^gemini-4-hydrogen-tiered-high$", "canonical": "gemini-4-hydrogen"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max|ultra))?-ultrafast$", "canonical": "gpt-6.2-astra-ultrafast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?-ultrafast(?:-(?:low|medium|high|xhigh|max|ultra))?$", "canonical": "gpt-6.2-astra-ultrafast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max|ultra))?-fast$", "canonical": "gpt-6.2-astra-fast"},
@@ -514,6 +521,7 @@
     { "pattern": "^gpt-5\\.6(?:-(?:none|low|medium|high|xhigh|max|ultra))?$", "canonical": "gpt-5.6-sol" },
     { "pattern": "^gpt-5\\.6-sol(?:-(?:none|low|medium|high|xhigh|max|ultra))?-fast$", "canonical": "gpt-5.6-sol-fast" },
     { "pattern": "^gpt-5\\.6-sol(?:-(?:none|low|medium|high|xhigh|max|ultra))?$", "canonical": "gpt-5.6-sol" },
+    { "pattern": "^gpt-5\\.6-sol-2026-07-09$", "canonical": "gpt-5.6-sol" },
     { "pattern": "^gpt-5\\.6-terra(?:-(?:none|low|medium|high|xhigh|max))?-fast$", "canonical": "gpt-5.6-terra-fast" },
     { "pattern": "^gpt-5\\.6-terra(?:-(?:none|low|medium|high|xhigh|max))?$", "canonical": "gpt-5.6-terra" },
     { "pattern": "^gpt-5\\.6-luna(?:-(?:none|low|medium|high|xhigh|max))?-fast$", "canonical": "gpt-5.6-luna-fast" },

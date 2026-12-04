@@ -91,7 +91,7 @@ mod bundled_resource_tests {
                 .resolve("gpt-5.6-sol-ultra-fast")
                 .unwrap()
                 .input_per_million,
-            8.0
+            10.0
         );
         assert_eq!(
             pricing
@@ -100,12 +100,12 @@ mod bundled_resource_tests {
                 .output_per_million,
             50.0
         );
-        assert_rates("gpt-5.6-high-fast", [8.0, 10.0, 0.8, 40.0]);
+        assert_rates("gpt-5.6-high-fast", [10.0, 12.5, 1.0, 60.0]);
         assert_rates("gpt-6-sol-high-fast", [4.0, 5.0, 0.4, 20.0]);
         assert_rates("gpt-6-luna-medium-fast", [0.2, 0.25, 0.02, 1.0]);
         assert_rates("gpt-daybreak-red-latest", [12.5, 15.625, 1.25, 75.0]);
-        assert_rates("gpt-daybreak-blue-latest", [4.0, 5.0, 0.4, 20.0]);
-        assert_rates("daybreak-blue-latest", [4.0, 5.0, 0.4, 20.0]);
+        assert_rates("gpt-daybreak-blue-latest", [5.0, 6.25, 0.5, 30.0]);
+        assert_rates("daybreak-blue-latest", [5.0, 6.25, 0.5, 30.0]);
         assert_rates("gpt-5.6-terra-max-fast", [4.0, 5.0, 0.4, 24.0]);
         assert_rates("gpt-5.6-luna-high-fast", [0.4, 0.5, 0.04, 2.4]);
         assert_rates("claude-opus-5", [5.0, 6.25, 0.5, 25.0]);
@@ -137,6 +137,34 @@ mod bundled_resource_tests {
             pricing.resolve("grok-4.5-fast").unwrap().output_per_million
         );
         assert!(pricing.resolve("glm-5.2-bogus").is_none());
+    }
+
+    #[test]
+    fn hydrogen_tiered_high_uses_the_exact_standard_text_alias() {
+        let pricing = test_bundled_pricing();
+        let tokens = TokenBreakdown {
+            input: 300_000,
+            cache_read: 100_000,
+            output: 50_000,
+            ..Default::default()
+        };
+        let cost = pricing
+            .estimated_cost_dollars("gemini-4-hydrogen-tiered-high", tokens, true)
+            .unwrap();
+        assert!((cost - 0.8325).abs() < 1e-12);
+        assert_eq!(
+            pricing.display_family("gemini-4-hydrogen-tiered-high"),
+            "gemini-4-hydrogen"
+        );
+        for model in [
+            "gemini-4-hydrogen-tiered",
+            "gemini-4-hydrogen-tiered-low",
+            "gemini-4-neon-tiered-high",
+        ] {
+            assert!(pricing
+                .estimated_cost_dollars(model, tokens, true)
+                .is_none());
+        }
     }
 
     #[test]

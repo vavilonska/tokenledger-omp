@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
   import { costReading, costTooltip } from './costDisplay';
   import Icon from './Icon.svelte';
   import CycleUsageDetail from './CycleUsageDetail.svelte';
+  import { createDetailPopover } from './detailPopover.svelte';
+  import type { DetailContent } from './detailPopoverProtocol';
   import { formatMetricNumber, formatMetricValue } from './metricFormat';
   import ModelUsageDetail from './ModelUsageDetail.svelte';
   import type { ResetCycleUsage, UsagePeriod } from './types';
@@ -14,10 +15,27 @@
     credits?: boolean;
   }
   let { label, period, cycles = [], credits = false }: Props = $props();
-  let open = $state(false);
-  let detailTop = $state(8);
-  let showTimer: ReturnType<typeof setTimeout> | undefined;
-  let hideTimer: ReturnType<typeof setTimeout> | undefined;
+  const detailContent = $derived.by((): DetailContent | null => {
+    if (cycles.length) return { kind: 'cycle', title: label, cycles, credits };
+    if (period?.modelBreakdown?.models.length) {
+      return {
+        kind: 'model',
+        title: label,
+        breakdown: period.modelBreakdown,
+        estimateComplete: period.estimateComplete,
+        credits,
+      };
+    }
+    return null;
+  });
+  const detail = createDetailPopover({
+    content: () => detailContent,
+    estimatedHeight: () =>
+      cycles.length
+        ? Math.min(74 + cycles.length * 102, 430)
+        : Math.min(104 + (period?.modelBreakdown?.models.length ?? 0) * 70, 430),
+    hoverDelay: 400,
+  });
 
   function reading(value: UsagePeriod | null) {
     if (!value) return credits ? 'Credit estimate unavailable' : 'No data';
@@ -77,37 +95,6 @@
     const heading = models.length === 1 ? 'Unknown model found' : 'Unknown models found';
     return [heading, ...models.map((model) => `- ${model}`)].join('\n');
   }
-  function scheduleShow(event: Event) {
-    keepOpen();
-    if ((!period?.modelBreakdown?.models.length && !cycles.length) || open || showTimer) return;
-    const target = event.currentTarget as HTMLElement;
-    const rect = target.getBoundingClientRect();
-    const estimatedHeight = cycles.length
-      ? Math.min(74 + cycles.length * 102, 430)
-      : Math.min(104 + (period?.modelBreakdown?.models.length ?? 0) * 70, 430);
-    detailTop = Math.max(8, Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8));
-    showTimer = setTimeout(() => {
-      open = true;
-      showTimer = undefined;
-    }, 400);
-  }
-  function scheduleHide() {
-    if (showTimer) clearTimeout(showTimer);
-    showTimer = undefined;
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = setTimeout(() => {
-      open = false;
-      hideTimer = undefined;
-    }, 180);
-  }
-  function keepOpen() {
-    if (hideTimer) clearTimeout(hideTimer);
-    hideTimer = undefined;
-  }
-  onDestroy(() => {
-    if (showTimer) clearTimeout(showTimer);
-    if (hideTimer) clearTimeout(hideTimer);
-  });
 </script>
 
 <div class="usage-row" class:usage-row--cycle={period?.estimatedLimitUsd != null}>
@@ -121,34 +108,36 @@
   >
   <button
     type="button"
-    class:usage-reading-interactive={period?.modelBreakdown?.models.length || cycles.length}
+    class:usage-reading-interactive={detailContent !== null}
     data-tooltip={valueTooltip(period)}
-    disabled={!period?.modelBreakdown?.models.length && !cycles.length}
-    onmouseenter={scheduleShow}
-    onmouseleave={scheduleHide}
-    onfocus={scheduleShow}
-    onblur={scheduleHide}>{reading(period)}</button
+    disabled={!detailContent}
+    aria-expanded={detailContent ? detail.expanded : undefined}
+    onmouseenter={detail.preview}
+    onmouseleave={detail.triggerLeave}
+    onfocus={detail.preview}
+    onblur={detail.triggerBlur}
+    onclick={detail.press}>{reading(period)}</button
   >
 </div>
 
-{#if open && cycles.length}
+{#if detail.inline && cycles.length}
   <CycleUsageDetail
     title={label}
     {cycles}
     {credits}
-    top={detailTop}
-    onEnter={keepOpen}
-    onLeave={scheduleHide}
+    top={detail.top}
+    onEnter={detail.panelEnter}
+    onLeave={detail.panelLeave}
   />
-{:else if open && period?.modelBreakdown}
+{:else if detail.inline && period?.modelBreakdown}
   <ModelUsageDetail
     title={label}
     breakdown={period.modelBreakdown}
     estimateComplete={period.estimateComplete}
     {credits}
-    top={detailTop}
-    onEnter={keepOpen}
-    onLeave={scheduleHide}
+    top={detail.top}
+    onEnter={detail.panelEnter}
+    onLeave={detail.panelLeave}
   />
 {/if}
 

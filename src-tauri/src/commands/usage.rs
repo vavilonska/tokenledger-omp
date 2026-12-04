@@ -1,12 +1,12 @@
 use std::sync::{atomic::AtomicU64, Arc};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::{
     commands::settings::emit_settings_if_account_changed,
     notifications::finish_refresh,
     pacing::NotificationEvaluator,
-    providers::codex::reset_claim::{CodexResetClaimService, ResetClaimOutcome},
+    providers::codex::reset_claim::{CodexResetClaimService, ResetClaimExpiry, ResetClaimOutcome},
     service::{ProviderService, UsageViewState},
     settings::SettingsService,
 };
@@ -14,13 +14,43 @@ use crate::{
 #[tauri::command]
 pub async fn claim_codex_reset_credit(
     app: AppHandle,
-    claims: State<'_, Arc<CodexResetClaimService>>,
-    service: State<'_, Arc<ProviderService>>,
-    settings: State<'_, Arc<SettingsService>>,
-    notifications: State<'_, Arc<NotificationEvaluator>>,
     expires_at: chrono::DateTime<chrono::Utc>,
     redeem_request_id: String,
 ) -> Result<ResetClaimOutcome, String> {
+    claim_reset_credit(
+        &app,
+        ResetClaimExpiry::Legacy(expires_at),
+        redeem_request_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn detail_claim_codex_reset_credit(
+    app: AppHandle,
+    presentation_id: u64,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    redeem_request_id: String,
+) -> Result<ResetClaimOutcome, String> {
+    let subject =
+        crate::detail_popover::authorize_reset_claim(&app, presentation_id, expires_at).await?;
+    claim_reset_credit(
+        &app,
+        ResetClaimExpiry::Presented {
+            expiry: expires_at,
+            subject,
+        },
+        redeem_request_id,
+    )
+    .await
+}
+
+async fn claim_reset_credit(
+    app: &AppHandle,
+    expiry: ResetClaimExpiry,
+    redeem_request_id: String,
+) -> Result<ResetClaimOutcome, String> {
+    let settings = app.state::<Arc<SettingsService>>();
     if !settings
         .enabled_provider_ids()
         .iter()
@@ -28,19 +58,21 @@ pub async fn claim_codex_reset_credit(
     {
         return Err("Codex is not enabled.".to_owned());
     }
-    let claims = claims.inner().clone();
+    let claims = Arc::clone(app.state::<Arc<CodexResetClaimService>>().inner());
     let outcome =
-        tauri::async_runtime::spawn_blocking(move || claims.claim(expires_at, &redeem_request_id))
+        tauri::async_runtime::spawn_blocking(move || claims.claim(expiry, &redeem_request_id))
             .await
             .map_err(|_| "The reset claim could not be completed.".to_owned())?;
 
     if outcome != ResetClaimOutcome::Failed {
+        let service = app.state::<Arc<ProviderService>>();
+        let notifications = app.state::<Arc<NotificationEvaluator>>();
         let observed_account_revision = AtomicU64::new(settings.account_revision());
-        service.refresh("codex", true).await;
+        service.inner().refresh("codex", true).await;
         let state = service.state();
-        emit_settings_if_account_changed(&app, &settings, &observed_account_revision);
-        let _ = app.emit("usage-state", &state);
-        finish_refresh(&app, &state, &settings, &notifications);
+        emit_settings_if_account_changed(app, &settings, &observed_account_revision);
+        crate::window::emit_main(app, "usage-state", &state);
+        finish_refresh(app, &state, &settings, &notifications);
     }
     Ok(outcome)
 }
@@ -63,11 +95,11 @@ pub async fn refresh_usage(
                 &progress_settings,
                 &progress_account_revision,
             );
-            let _ = progress_app.emit("usage-state", state);
+            crate::window::emit_main(&progress_app, "usage-state", state);
         })
         .await;
     emit_settings_if_account_changed(&app, &settings, &observed_account_revision);
-    let _ = app.emit("usage-state", &state);
+    crate::window::emit_main(&app, "usage-state", &state);
     finish_refresh(&app, &state, &settings, &notifications);
     Ok(state)
 }
@@ -79,16 +111,17 @@ pub async fn refresh_provider_usage(
     settings: State<'_, Arc<SettingsService>>,
     notifications: State<'_, Arc<NotificationEvaluator>>,
     provider_id: String,
+    force: Option<bool>,
 ) -> Result<UsageViewState, String> {
     if !settings.enabled_provider_ids().contains(&provider_id) {
         return Err("Provider is not enabled.".to_owned());
     }
 
     let observed_account_revision = AtomicU64::new(settings.account_revision());
-    service.refresh(&provider_id, true).await;
+    service.refresh(&provider_id, force.unwrap_or(true)).await;
     let state = service.state();
     emit_settings_if_account_changed(&app, &settings, &observed_account_revision);
-    let _ = app.emit("usage-state", &state);
+    crate::window::emit_main(&app, "usage-state", &state);
     finish_refresh(&app, &state, &settings, &notifications);
     Ok(state)
 }

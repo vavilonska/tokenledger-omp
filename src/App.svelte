@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     beginPanelResize,
@@ -34,6 +35,7 @@
   import ConfirmationSheet from './lib/ConfirmationSheet.svelte';
   import { restoreCustomization } from './lib/customizationHistory';
   import Dashboard from './lib/Dashboard.svelte';
+  import { dismissActiveDetail } from './lib/detailPopover.svelte';
   import Icon from './lib/Icon.svelte';
   import {
     installLocalization,
@@ -92,6 +94,7 @@
   let shareTimer: ReturnType<typeof setTimeout> | undefined;
   const providerStates = $derived(Object.values(viewState.providers));
   const anyRefreshing = $derived(providerStates.some((state) => state.refreshing));
+  const requestedQuotaResets = new SvelteMap<string, number>();
   const platform = desktopPlatform();
   const shortcuts = shortcutLabels(platform);
   const settingsController = new SettingsController((message) => (settingsError = message));
@@ -148,11 +151,38 @@
     };
   });
 
+  $effect(() => {
+    const providers = settingsState?.settings.providers;
+    if (!providers) return;
+    for (const { id, enabled } of providers) {
+      const resetQuotas = enabled ? catalog.resetQuotas.get(id) : undefined;
+      if (!resetQuotas) continue;
+      const state = viewState.providers[id];
+      if (!state?.snapshot || state.refreshing) continue;
+      const quotas = state.snapshot.quotas;
+      const observedAt = now;
+      untrack(() => {
+        let due = false;
+        for (const quota of quotas) {
+          const metricId = resetQuotas.get(quota.id);
+          if (!metricId || quota.resetsAt === null) continue;
+          const reset = Date.parse(quota.resetsAt);
+          if (reset <= observedAt && reset > (requestedQuotaResets.get(metricId) ?? -Infinity)) {
+            requestedQuotaResets.set(metricId, reset);
+            due = true;
+          }
+        }
+        if (due) void refreshProvider(id, false);
+      });
+    }
+  });
+
   function scheduleWindowFit() {
     windowController.scheduleFit();
   }
 
   function beginContentMorph() {
+    dismissActiveDetail();
     windowController.beginContentMorph();
   }
 
@@ -162,6 +192,7 @@
     void dismissMainWindow();
   }
   function resetTransientUi() {
+    dismissActiveDetail();
     closeOptionsMenu();
     showAbout = false;
     resetConfirmationOpen = false;
@@ -184,6 +215,7 @@
   }
   function navigate(next: Screen) {
     if (next === screen) return;
+    dismissActiveDetail();
     slidePageTransition = shouldSlideBetweenScreens(screen, next);
     slideDirection = screenRank(next) >= screenRank(screen) ? 1 : -1;
     screen = next;
@@ -321,7 +353,7 @@
       settingsError = 'TokenLedger OMP could not start a provider refresh.';
     }
   }
-  async function refreshProvider(providerId: string) {
+  async function refreshProvider(providerId: string, force = true) {
     const current = viewState.providers[providerId];
     if (!current || current.refreshing) return;
     viewState = {
@@ -332,7 +364,7 @@
       },
     };
     try {
-      viewState = await refreshProviderUsage(providerId);
+      viewState = await refreshProviderUsage(providerId, force);
       now = Date.now();
     } catch {
       const failed = viewState.providers[providerId];
@@ -345,7 +377,7 @@
           },
         };
       }
-      settingsError = `${providerDisplayName(providerId)} usage could not be refreshed.`;
+      if (force) settingsError = `${providerDisplayName(providerId)} usage could not be refreshed.`;
     }
   }
   function openProviderLink(providerId: string, linkIndex: number) {
@@ -670,6 +702,7 @@
     updateMotionPreference();
     motionQuery.addEventListener('change', updateMotionPreference);
     const refreshWindowState = () => {
+      now = Date.now();
       void settingsController.refreshIfIdle();
       updatePanelResizeEdge();
       updatePanelHeightMode();
@@ -700,6 +733,7 @@
       if (event.defaultPrevented || event.isComposing) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        if (dismissActiveDetail(true)) return;
         if (showAbout) {
           void closeAbout();
           return;
@@ -773,6 +807,7 @@
       .catch(() => (settingsError = 'TokenLedger OMP backend is unavailable.'));
     return () => {
       document.removeEventListener('keydown', handleKeydown);
+      dismissActiveDetail();
       window.clearInterval(clock);
       windowController.dispose();
       motionQuery.removeEventListener('change', updateMotionPreference);

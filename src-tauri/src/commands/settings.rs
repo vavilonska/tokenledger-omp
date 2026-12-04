@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -22,7 +22,7 @@ use crate::{
     set_autostart,
     settings::{CredentialDetectionPlan, SettingsService},
     tray_presentation,
-    window::PanelResizeSession,
+    window::{emit_main, PanelResizeSession},
 };
 
 #[derive(Clone, Copy)]
@@ -175,7 +175,8 @@ async fn save_app_settings_inner(
         &updated,
         settings_service.registry(),
     );
-    let _ = app.emit(
+    emit_main(
+        &app,
         "settings-state",
         settings_view_state(&app, &settings_service),
     );
@@ -187,11 +188,11 @@ async fn save_app_settings_inner(
         let progress_app = app.clone();
         service
             .refresh_enabled_with_progress(&newly_enabled, true, move |state| {
-                let _ = progress_app.emit("usage-state", state);
+                emit_main(&progress_app, "usage-state", state);
             })
             .await;
         let state = service.state();
-        let _ = app.emit("usage-state", &state);
+        emit_main(&app, "usage-state", &state);
         finish_refresh(&app, &state, &settings_service, &notifications);
     }
     Ok((
@@ -229,7 +230,7 @@ pub async fn reset_customization(
     let credential_detection_plan = settings.reset_detection_plan();
     tray_presentation::update(&app, &service.state(), &next, settings.registry());
     let state = settings_view_state(&app, &settings);
-    let _ = app.emit("settings-state", &state);
+    emit_main(&app, "settings-state", &state);
     drop(command_guard);
     spawn_provider_reseed(
         app,
@@ -324,7 +325,7 @@ fn spawn_provider_reseed(
                 &outcome.settings,
                 settings.registry(),
             );
-            let _ = app.emit("settings-state", settings_view_state(&app, &settings));
+            emit_main(&app, "settings-state", settings_view_state(&app, &settings));
             for provider_id in outcome.newly_enabled_provider_ids {
                 if !refresh_provider_ids.contains(&provider_id) {
                     refresh_provider_ids.push(provider_id);
@@ -343,12 +344,12 @@ fn spawn_provider_reseed(
         let progress_app = app.clone();
         let usage_state = service
             .refresh_enabled_with_progress(&refresh_provider_ids, true, move |state| {
-                let _ = progress_app.emit("usage-state", state);
+                emit_main(&progress_app, "usage-state", state);
             })
             .await;
-        let _ = app.emit("usage-state", &usage_state);
+        emit_main(&app, "usage-state", &usage_state);
         finish_refresh(&app, &usage_state, &settings, &notifications);
-        let _ = app.emit("settings-state", settings_view_state(&app, &settings));
+        emit_main(&app, "settings-state", settings_view_state(&app, &settings));
     });
 }
 
@@ -422,7 +423,7 @@ pub async fn reset_provider_customization(
     )?;
     tray_presentation::update(&app, &service.state(), &updated, settings.registry());
     let state = settings_view_state(&app, &settings);
-    let _ = app.emit("settings-state", &state);
+    emit_main(&app, "settings-state", &state);
     drop(command_guard);
     Ok(state)
 }
@@ -536,6 +537,6 @@ pub(crate) fn emit_settings_if_account_changed(
 ) {
     let revision = service.account_revision();
     if observed_revision.swap(revision, Ordering::SeqCst) != revision {
-        let _ = app.emit("settings-state", settings_view_state(app, service));
+        emit_main(app, "settings-state", settings_view_state(app, service));
     }
 }

@@ -10,7 +10,7 @@ use crate::{
     pricing::RequestSpeed,
     providers::{
         log_usage::{usage_event_key, LogFileFingerprint},
-        omp_usage::session::SessionUsageEvent,
+        omp_usage::{session::SessionUsageEvent, SESSION_CACHE_SCHEMA_VERSION},
     },
 };
 
@@ -78,6 +78,7 @@ fn legacy_values(events: &[SessionUsageEvent]) -> Value {
         for key in [
             "speed",
             "speed_evidence",
+            "cost_recovery_allowed",
             "entry_kind",
             "purpose",
             "recorded_cost",
@@ -593,7 +594,7 @@ fn source_less_legacy_boolean_preserves_anonymous_keys_ownership_and_unknown_tok
 }
 
 #[test]
-fn zero_token_unknown_tier_replies_do_not_make_priced_periods_partial() {
+fn zero_reported_total_is_partial_only_when_the_buckets_contain_usage() {
     let directory = tempdir().unwrap();
     let storage = Storage::open(&directory.path().join("cache.db")).unwrap();
     let zero = json!({"type":"message","id":"cancelled","timestamp":"2026-07-12T14:00:00Z",
@@ -615,6 +616,28 @@ fn zero_token_unknown_tier_replies_do_not_make_priced_periods_partial() {
         let period = history.last_30_days.unwrap();
         assert_eq!(period.tokens, 424);
         assert!(period.estimate_complete);
+        assert!(period.unknown_models.is_empty());
+        assert!((period.estimated_cost_usd.unwrap() - 0.002008).abs() < 1e-12);
+    }
+
+    let mut conflict = auxiliary("zero-conflict", 20, 10);
+    conflict["usage"]["totalTokens"] = json!(0);
+    write_session(directory.path(), "conflict.jsonl", &[conflict]);
+    let (outcome, histories) = source_scan(
+        &storage,
+        directory.path(),
+        "account-a",
+        &crate::pricing::test_bundled_pricing(),
+    );
+    assert_eq!(outcome.events.len(), 2);
+    assert!(outcome
+        .events
+        .iter()
+        .any(|event| event.total == 0 && event.cost.is_none()));
+    for history in histories {
+        let period = history.last_30_days.unwrap();
+        assert_eq!(period.tokens, 424);
+        assert!(!period.estimate_complete);
         assert!(period.unknown_models.is_empty());
         assert!((period.estimated_cost_usd.unwrap() - 0.002008).abs() < 1e-12);
     }
@@ -976,7 +999,8 @@ fn omp_filters_cached_images_without_deleting_existing_ledger_facts() {
             &live_path,
             fingerprint.size,
             fingerprint.modified_nanos,
-            &json!({"schema_version":11, "events":live_events}).to_string(),
+            &json!({"schema_version": SESSION_CACHE_SCHEMA_VERSION, "events": live_events})
+                .to_string(),
         )
         .unwrap();
 
@@ -1036,6 +1060,182 @@ fn omp_filters_cached_images_without_deleting_existing_ledger_facts() {
     storage.remove_log_events("omp", &live_path).unwrap();
     drop(storage);
     assert_scan(&Storage::open(&database).unwrap());
+}
+
+#[test]
+fn conflicting_totals_are_unpriced_on_source_and_ledger_replay_in_both_bases() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+    for (input, total, tier, expected_speed, expected_cost) in [
+        (100, 200, None, None, None),
+        (100, 200, Some("priority"), Some(RequestSpeed::Fast), None),
+        (
+            u64::MAX,
+            u64::MAX,
+            Some("standard"),
+            Some(RequestSpeed::Standard),
+            None,
+        ),
+        (100, 170, None, Some(RequestSpeed::Standard), Some(0.000045)),
+    ] {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let database = home.join("cache.db");
+        let storage = Storage::open(&database).unwrap();
+        let input_cost = input as f64 * 0.2 / 1_000_000.0;
+        let mut call = json!({
+            "type":"model_usage", "id":"title", "purpose":"title",
+            "timestamp":"2026-12-04T14:00:00Z", "provider":"openai-codex", "model":"gpt-5.6-luna",
+            "usage":{"input":input, "output":20, "cacheRead":50, "cacheWrite":0, "totalTokens":total,
+                "cost":{"input":input_cost, "output":0.000024, "cacheRead":0.000001,
+                    "cacheWrite":0, "total":input_cost + 0.000025}}
+        });
+        if let Some(tier) = tier {
+            call["serviceTier"] = json!(tier);
+        }
+        write_session(home, "usage.jsonl", &[call]);
+        let assert_usage = |storage: &Storage| {
+            for credits in [false, true] {
+                let mut pricing = crate::pricing::test_bundled_pricing();
+                pricing.codex_credit_mode = credits;
+                let (outcome, histories) =
+                    source_scan_at(storage, home, "account-a", &pricing, now);
+                let assert_cost = |cost: Option<f64>| match expected_cost {
+                    Some(expected) => assert!((cost.unwrap() - expected).abs() < 1e-12),
+                    None => assert_eq!(cost, None),
+                };
+                assert_eq!(outcome.events.len(), 1);
+                assert_eq!(outcome.events[0].total, total);
+                assert_cost(outcome.events[0].cost);
+                for history in histories {
+                    let period = history.last_30_days.unwrap();
+                    assert_eq!(period.tokens, total);
+                    assert_eq!(period.estimate_complete, expected_cost.is_some());
+                    assert!(period.unknown_models.is_empty());
+                    assert_cost(period.estimated_cost_usd);
+                }
+            }
+        };
+        assert_usage(&storage);
+
+        let path = fs::canonicalize(home.join("agent/sessions/usage.jsonl")).unwrap();
+        fs::remove_file(&path).unwrap();
+        storage.remove_log_events("omp", &path).unwrap();
+        let mut retained: Vec<SessionUsageEvent> =
+            storage.load_usage_events("omp", "account-a", 1).unwrap();
+        assert_eq!(retained[0].speed, expected_speed);
+        if expected_cost.is_some() {
+            // Replay can recover from complete producer cost with the newer parser's proof.
+            retained[0].speed = None;
+            retained[0].speed_evidence = None;
+            let event = serde_json::to_value(&retained[0]).unwrap();
+            storage
+                .record_usage_events("omp", "account-a", 1, &[event], entry_key)
+                .unwrap();
+        }
+        drop(storage);
+        assert_usage(&Storage::open(&database).unwrap());
+    }
+}
+
+#[test]
+fn public_v11_unknown_tier_requires_the_source_to_recover() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+    let timestamp = "2026-12-04T14:00:00Z";
+    let account = "account-a";
+    let model = "gpt-5.6-luna";
+    let id = "abc01234";
+    let response_id = "resp_legacy_tier";
+    for (source_present, conflict) in [(false, true), (true, true), (true, false)] {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let database = home.join("cache.db");
+        let storage = Storage::open(&database).unwrap();
+        let mut call = json!({
+            "type":"message", "id":id, "timestamp":timestamp,
+            "message":{"role":"assistant", "provider":"openai-codex", "model":model,
+                "responseId":response_id,
+                "usage":{"input":100, "output":20, "cacheRead":50, "cacheWrite":0,
+                    "totalTokens":170, "cost":{"input":0.00002, "output":0.000024,
+                        "cacheRead":0.000001, "cacheWrite":0.0, "total":0.000045}}}
+        });
+        if conflict {
+            call["message"]["serviceTier"] = json!("default");
+            call["message"]["service_tier"] = json!("priority");
+        }
+        write_session(home, "legacy-tier.jsonl", &[call]);
+        let source = fs::canonicalize(home.join("agent/sessions/legacy-tier.jsonl")).unwrap();
+
+        // 29b66e9's assistant parser wrote this same v1 fact for both journals. It
+        // retained the cost buckets, but neither a conflict nor a missing tier left evidence.
+        let legacy = json!({
+            "id":id, "response_id":response_id, "session_id":"session",
+            "inherited_from_fork":false, "anonymous_occurrence":0,
+            "timestamp":timestamp, "model":model, "input":100, "output":20, "cache_read":50,
+            "cache_write":0, "cache_write_1h":0, "cache_write_12h":0,
+            "incomplete_cache_write":false, "total":170, "cache_usage":[50,150],
+            "speed":null, "entry_kind":"message", "purpose":null, "orchestration":null,
+            "recorded_cost":{"input":0.00002, "output":0.000024, "cache_read":0.000001,
+                "cache_write":0.0, "total":0.000045, "valid":true},
+            "speed_evidence":null
+        });
+        storage
+            .record_usage_events("omp", account, 1, std::slice::from_ref(&legacy), |_| {
+                usage_event_key(&("response", response_id))
+            })
+            .unwrap();
+        if source_present {
+            let fingerprint =
+                LogFileFingerprint::from_metadata(&fs::metadata(&source).unwrap()).unwrap();
+            storage
+                .save_log_events(
+                    "omp",
+                    &source,
+                    fingerprint.size,
+                    fingerprint.modified_nanos,
+                    &json!({"schema_version":11,
+                        "identity_hash":crate::hashing::sha256_hex(account.as_bytes()),
+                        "events":[legacy]})
+                    .to_string(),
+                )
+                .unwrap();
+        } else {
+            fs::remove_file(source).unwrap();
+        }
+        drop(storage);
+        let reopened = Storage::open(&database).unwrap();
+
+        let priced = source_present && !conflict;
+        for credits in [false, true] {
+            let mut pricing = crate::pricing::test_bundled_pricing();
+            pricing.codex_credit_mode = credits;
+            let (outcome, histories) = source_scan_at(&reopened, home, account, &pricing, now);
+            let assert_cost = |cost: Option<f64>| {
+                if priced {
+                    assert!((cost.unwrap() - 0.000045).abs() < 1e-12);
+                } else {
+                    assert_eq!(cost, None);
+                }
+            };
+            assert_eq!(outcome.events.len(), 1);
+            assert_eq!(outcome.events[0].total, 170);
+            assert_cost(outcome.events[0].cost);
+            for history in histories {
+                let period = history.last_30_days.unwrap();
+                assert_eq!(period.tokens, 170);
+                assert_eq!(period.estimate_complete, priced);
+                assert!(period.unknown_models.is_empty());
+                assert_cost(period.estimated_cost_usd);
+            }
+        }
+        let retained: Vec<SessionUsageEvent> =
+            reopened.load_usage_events("omp", account, 1).unwrap();
+        assert_eq!(retained.len(), 1);
+        let event = &retained[0];
+        assert_eq!(event.id.as_deref(), Some(id));
+        assert_eq!(event.response_id.as_deref(), Some(response_id));
+        assert_eq!(event.session_id.as_deref(), Some("session"));
+        assert_eq!(event.speed, priced.then_some(RequestSpeed::Standard));
+    }
 }
 
 #[test]

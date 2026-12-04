@@ -1,6 +1,10 @@
 use std::{collections::HashMap, time::Duration};
 
-use reqwest::{blocking::Client, header::HeaderMap, StatusCode};
+use reqwest::{
+    blocking::{Client, ClientBuilder},
+    header::HeaderMap,
+    StatusCode,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -38,6 +42,7 @@ pub struct CodexClient {
 impl CodexClient {
     pub fn new() -> Result<Self, CodexError> {
         Self::with_endpoints(
+            Client::builder(),
             USAGE_URL,
             RESET_CREDITS_URL,
             CONSUME_RESET_CREDIT_URL,
@@ -47,13 +52,14 @@ impl CodexClient {
     }
 
     fn with_endpoints(
+        builder: ClientBuilder,
         usage_url: &str,
         reset_credits_url: &str,
         consume_reset_credit_url: &str,
         refresh_url: &str,
         timeout: Duration,
     ) -> Result<Self, CodexError> {
-        let client = Client::builder()
+        let client = builder
             .connect_timeout(Duration::from_secs(8))
             .timeout(timeout)
             .user_agent(concat!("TokenLedger OMP/", env!("CARGO_PKG_VERSION")))
@@ -264,70 +270,142 @@ fn oauth_error_code(body: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod test_support {
     use std::{
-        io::{Read, Write},
+        io::{ErrorKind, Read, Write},
         net::TcpListener,
         sync::mpsc,
-        thread,
+        thread::{self, JoinHandle},
         time::Duration,
     };
 
-    use reqwest::StatusCode;
+    use reqwest::{blocking::Client, StatusCode};
+    use serde_json::Value;
 
     use super::CodexClient;
-    use crate::providers::{codex::CodexError, test_http};
 
-    fn client(base: &str) -> CodexClient {
+    pub fn loopback_client(base: &str, timeout: Duration) -> CodexClient {
         CodexClient::with_endpoints(
+            Client::builder().no_proxy(),
             &format!("{base}/usage"),
             &format!("{base}/reset-credits"),
             &format!("{base}/reset-credits/consume"),
             &format!("{base}/token"),
-            Duration::from_secs(1),
+            timeout,
         )
         .unwrap()
     }
 
-    fn capture_once(body: &str) -> (String, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let body = body.to_owned();
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            loop {
-                let mut chunk = [0_u8; 1024];
-                let count = stream.read(&mut chunk).unwrap();
-                request.extend_from_slice(&chunk[..count]);
-                let text = String::from_utf8_lossy(&request);
-                let Some(header_end) = text.find("\r\n\r\n") else {
-                    continue;
-                };
-                let content_length = text[..header_end]
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .and_then(|value| value.parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= header_end + 4 + content_length {
-                    break;
+    pub struct TestServer {
+        base: String,
+        stop: mpsc::Sender<()>,
+        worker: JoinHandle<Vec<String>>,
+    }
+
+    impl TestServer {
+        pub fn start(
+            mut respond: impl FnMut(&str) -> (StatusCode, Value) + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut requests = Vec::new();
+                loop {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            if stopped.recv_timeout(Duration::from_millis(2))
+                                != Err(mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return requests;
+                            }
+                            continue;
+                        }
+                        Err(error) => panic!("loopback accept failed: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let request = read_request(&mut stream);
+                    let (status, body) = respond(&request);
+                    requests.push(request);
+                    let body = body.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                        status.as_u16(),
+                        body.len(),
+                    )
+                    .unwrap();
                 }
+            });
+            Self {
+                base: format!("http://{address}"),
+                stop,
+                worker,
             }
-            sender
-                .send(String::from_utf8_lossy(&request).into_owned())
-                .unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-        (format!("http://{address}"), receiver)
+        }
+
+        pub fn client(&self) -> CodexClient {
+            loopback_client(&self.base, Duration::from_secs(1))
+        }
+
+        pub fn finish(self) -> Vec<String> {
+            drop(self.stop);
+            self.worker.join().unwrap()
+        }
+    }
+
+    pub fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+    }
+
+    fn read_request(stream: &mut impl Read) -> String {
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0_u8; 1024];
+            let count = stream.read(&mut chunk).unwrap();
+            assert_ne!(count, 0, "incomplete loopback request");
+            request.extend_from_slice(&chunk[..count]);
+            let text = String::from_utf8_lossy(&request);
+            let Some(header_end) = text.find("\r\n\r\n") else {
+                continue;
+            };
+            let content_length = header(&text[..header_end], "Content-Length")
+                .map(|value| value.parse::<usize>().unwrap())
+                .unwrap_or_default();
+            if request.len() >= header_end + 4 + content_length {
+                return text.into_owned();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    use super::{
+        test_support::{header, loopback_client, TestServer},
+        CodexClient,
+    };
+    use crate::providers::{codex::CodexError, test_http};
+
+    fn client(base: &str) -> CodexClient {
+        loopback_client(base, Duration::from_secs(1))
     }
 
     #[test]
@@ -356,22 +434,22 @@ mod tests {
 
     #[test]
     fn reset_credit_consume_targets_one_credit_with_an_idempotency_key() {
-        let (base, request) = capture_once(r#"{"code":"reset"}"#);
-        let response = client(&base)
+        let server = TestServer::start(|_| (StatusCode::OK, json!({"code": "reset"})));
+        let response = server
+            .client()
             .consume_reset_credit("secret-token", Some("account-id"), "credit-1", "redeem-1")
             .unwrap();
         assert_eq!(response.body["code"], "reset");
 
-        let request = request.recv_timeout(Duration::from_secs(1)).unwrap();
+        let requests = server.finish();
+        let [request] = requests.as_slice() else {
+            panic!("expected exactly one consume request");
+        };
         assert!(request.starts_with("POST /reset-credits/consume HTTP/1.1"));
         assert!(request.contains("\"credit_id\":\"credit-1\""));
         assert!(request.contains("\"redeem_request_id\":\"redeem-1\""));
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("openai-beta: codex-1"));
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("chatgpt-account-id: account-id"));
+        assert_eq!(header(request, "OpenAI-Beta"), Some("codex-1"));
+        assert_eq!(header(request, "ChatGPT-Account-Id"), Some("account-id"));
     }
 
     #[test]
@@ -398,14 +476,7 @@ mod tests {
             &[],
             r#"{"plan":"plus"}"#,
         );
-        let client = CodexClient::with_endpoints(
-            &format!("{base}/usage"),
-            &format!("{base}/reset-credits"),
-            &format!("{base}/reset-credits/consume"),
-            &format!("{base}/token"),
-            test_http::TIMEOUT_TEST_CLIENT_LIMIT,
-        )
-        .unwrap();
+        let client = loopback_client(&base, test_http::TIMEOUT_TEST_CLIENT_LIMIT);
         let error = client.fetch_usage("secret-token", None).unwrap_err();
 
         assert!(matches!(error, CodexError::ConnectionFailed));

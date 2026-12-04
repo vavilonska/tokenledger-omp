@@ -218,12 +218,12 @@ impl DailyUsageAccumulator {
             None,
             family,
             Some(normalized_model_name(variant)),
-            true,
+            false,
             cache,
         );
     }
 
-    /// Marks an already-added subtotal incomplete without inventing an unknown model.
+    /// Records incomplete cost evidence without inventing tokens, cost or an unknown model.
     pub fn mark_incomplete(&mut self, date: NaiveDate) {
         self.days.entry(date).or_default().has_unpriced = true;
     }
@@ -390,7 +390,7 @@ fn normalized_model_name(model: &str) -> &str {
 }
 
 fn has_usage(day: &DayAccumulator) -> bool {
-    day.tokens > 0 || day.cost > 0.0
+    day.tokens > 0 || day.cost > 0.0 || day.has_unpriced
 }
 
 fn model_breakdown(day: &DayAccumulator, source_note: &str) -> Option<ModelUsageBreakdown> {
@@ -973,6 +973,7 @@ mod unpriced_regressions {
         let period = history.today.unwrap();
         assert_eq!(period.tokens, 700);
         assert_eq!(period.estimated_cost_usd, None);
+        assert!(!period.cost_estimated);
         assert!(!period.estimate_complete);
         assert_eq!(history.last_30_days.unwrap().estimated_cost_usd, None);
         let models = period.model_breakdown.unwrap().models;
@@ -1041,6 +1042,30 @@ mod unpriced_regressions {
         assert!(period.estimate_complete);
         assert!(!period.cost_estimated);
         assert!(period.unknown_models.is_empty());
+    }
+
+    #[test]
+    fn incomplete_usage_does_not_mark_the_known_exact_subtotal_as_estimated() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 10, 12, 0, 0).unwrap();
+        let today = now.with_timezone(&Local).date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let mut accumulator = DailyUsageAccumulator::default();
+        accumulator.add_exact(today, 10, 0.5, "priced", None);
+        accumulator.mark_incomplete(yesterday);
+        let previous = yesterday.pred_opt().unwrap();
+        accumulator.add_unpriced_variant(previous, 12, "unpriced", "unpriced", None);
+        let history = accumulator.build(now, "test");
+        let row = &history.daily[1];
+        assert_eq!(row.date, yesterday.to_string());
+        assert_eq!(row.tokens, 0);
+        assert_eq!(row.estimated_cost_usd, None);
+        assert!(!row.estimate_complete);
+        assert!(history.today.unwrap().estimate_complete);
+        let period = history.last_30_days.unwrap();
+        assert_eq!(period.tokens, 22);
+        assert_eq!(period.estimated_cost_usd, Some(0.5));
+        assert!(!period.estimate_complete);
+        assert!(!period.cost_estimated);
     }
 }
 

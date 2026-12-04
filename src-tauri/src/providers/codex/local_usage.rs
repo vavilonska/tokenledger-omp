@@ -32,6 +32,9 @@ pub struct TokenEvent {
     pub output: u64,
     pub reasoning: u64,
     pub total: u64,
+    // Only source evidence can distinguish a fallback total from an explicit conflict.
+    #[serde(default)]
+    total_is_fallback: bool,
     #[serde(default)]
     pub cache_write_30m: u64,
     #[serde(default)]
@@ -74,7 +77,7 @@ fn deserialize_codex_speed<'de, D: serde::Deserializer<'de>>(
 }
 
 const OMP_USAGE_SOURCE: &str = "Oh My Pi";
-const LOG_CACHE_SCHEMA_VERSION: u8 = 9;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 11;
 const CYCLE_CLUSTER_SECONDS: i64 = 5 * 60;
 
 #[cfg(test)]
@@ -536,10 +539,14 @@ fn add_cycle_event(
             source,
             None,
         );
-    } else if tokens > 0 {
-        bucket
-            .accumulator
-            .add_unpriced_variant(date, tokens, model, source, None);
+    } else {
+        if tokens == 0 {
+            bucket.accumulator.mark_incomplete(date);
+        } else {
+            bucket
+                .accumulator
+                .add_unpriced_variant(date, tokens, model, source, None);
+        }
         if unknown_model {
             bucket.accumulator.add_unknown_model(date, model);
         }
@@ -954,27 +961,23 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
             .and_then(|value| value.get("total_token_usage"))
             .map(RawUsage::from_value);
 
-        if replay_gate.is_some() {
-            if let Some(totals) = totals {
-                previous_totals = Some(totals);
-            }
-            continue;
-        }
-
-        if totals.is_some_and(|totals| previous_totals == Some(totals)) {
+        let previous = totals.and_then(|totals| previous_totals.replace(totals));
+        if replay_gate.is_some()
+            || totals
+                .zip(previous)
+                .is_some_and(|(totals, previous)| totals.repeats(previous))
+        {
             continue;
         }
 
         let usage = if let Some(last) = info.and_then(|value| value.get("last_token_usage")) {
             RawUsage::from_value(last)
         } else if let Some(totals) = totals {
-            totals.subtracting(previous_totals)
+            totals.subtracting(previous)
         } else {
             continue;
         };
-        if let Some(totals) = totals {
-            previous_totals = Some(totals);
-        }
+        // Codex can emit a context-window placeholder with a total but no request buckets.
         if usage.input == 0 && usage.cached == 0 && usage.output == 0 && usage.reasoning == 0 {
             continue;
         }
@@ -1018,6 +1021,7 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
             output: usage.output,
             reasoning: usage.reasoning,
             total: usage.total,
+            total_is_fallback: usage.total_is_fallback,
             speed: service_tier(payload)
                 .unwrap_or(current_speed)
                 .unwrap_or_default(),
@@ -1136,7 +1140,7 @@ fn has_non_null_value(value: Option<&Value>) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct RawUsage {
     input: u64,
     cached: u64,
@@ -1146,6 +1150,7 @@ struct RawUsage {
     output: u64,
     reasoning: u64,
     total: u64,
+    total_is_fallback: bool,
     cache_usage: Option<(u64, u64)>,
 }
 
@@ -1196,8 +1201,23 @@ impl RawUsage {
             .is_some_and(|cached| cached <= input);
         let output = integer(value, &["output_tokens", "completion_tokens", "output"]);
         let reasoning = integer(value, &["reasoning_output_tokens", "reasoning_tokens"]);
-        let reported = integer(value, &["total_tokens"]);
-        let recomputed = input.saturating_add(output).saturating_add(reasoning);
+        // Reasoning is a detail of output, not a separate billable bucket.
+        let billed_total = input.checked_add(output);
+        complete &= billed_total.is_some() && reasoning <= output;
+        let reported_total = value.get("total_tokens");
+        let total = match reported_total {
+            Some(reported) => {
+                let reported = reported.as_u64();
+                complete &= reported.is_some() && reported == billed_total;
+                reported.unwrap_or_default()
+            }
+            // Keep the historical display total when the log reports none.
+            None => {
+                let fallback = billed_total.and_then(|total| total.checked_add(reasoning));
+                complete &= fallback.is_some();
+                fallback.unwrap_or(u64::MAX)
+            }
+        };
         Self {
             cache_usage: complete
                 .then_some(())
@@ -1209,26 +1229,26 @@ impl RawUsage {
             cached,
             output,
             reasoning,
-            total: if reported > 0 || recomputed == 0 {
-                reported
-            } else {
-                recomputed
-            },
+            total,
+            total_is_fallback: reported_total.is_none(),
         }
     }
 
+    fn repeats(self, previous: Self) -> bool {
+        // Changes in evidence do not make an unchanged count a new request.
+        self.input == previous.input
+            && self.cached == previous.cached
+            && self.cache_write_30m == previous.cache_write_30m
+            && self.cache_write_12h == previous.cache_write_12h
+            && self.output == previous.output
+            && self.reasoning == previous.reasoning
+            && self.total == previous.total
+    }
+
     fn subtracting(self, previous: Option<Self>) -> Self {
-        let previous = previous.unwrap_or(Self {
-            input: 0,
-            cached: 0,
-            cache_write_30m: 0,
-            cache_write_12h: 0,
-            complete: true,
-            output: 0,
-            reasoning: 0,
-            total: 0,
-            cache_usage: Some((0, 0)),
-        });
+        let Some(previous) = previous else {
+            return self;
+        };
         Self {
             cache_write_30m: self
                 .cache_write_30m
@@ -1242,6 +1262,9 @@ impl RawUsage {
                 && self.cached >= previous.cached
                 && self.cache_write_30m >= previous.cache_write_30m
                 && self.cache_write_12h >= previous.cache_write_12h
+                && self.output >= previous.output
+                && self.reasoning >= previous.reasoning
+                && self.total >= previous.total
                 && self.input.saturating_sub(previous.input)
                     >= self
                         .cached
@@ -1266,6 +1289,10 @@ impl RawUsage {
             output: self.output.saturating_sub(previous.output),
             reasoning: self.reasoning.saturating_sub(previous.reasoning),
             total: self.total.saturating_sub(previous.total),
+            // Subtracting a reported baseline with nonzero reasoning does not
+            // produce a per-request fallback total.
+            total_is_fallback: self.total_is_fallback
+                && (previous.total_is_fallback || previous.reasoning == 0),
         }
     }
 }
@@ -1393,8 +1420,8 @@ fn aggregate_into(
             unknown_model,
         );
         let date = event.timestamp.with_timezone(&Local).date_naive();
-        if let Some(cost) = cost {
-            if date >= since {
+        let add = |accumulator: &mut DailyUsageAccumulator| {
+            if let Some(cost) = cost {
                 add_priced_event(
                     accumulator,
                     date,
@@ -1404,31 +1431,9 @@ fn aggregate_into(
                     "Codex",
                     event.cache_usage,
                 );
-            }
-            if session_start.is_some_and(|start| event.timestamp >= start) {
-                add_priced_event(
-                    session_accumulator,
-                    date,
-                    &event.model,
-                    event.total,
-                    cost,
-                    "Codex",
-                    event.cache_usage,
-                );
-            }
-            if weekly_start.is_some_and(|start| event.timestamp >= start) {
-                add_priced_event(
-                    weekly_accumulator,
-                    date,
-                    &event.model,
-                    event.total,
-                    cost,
-                    "Codex",
-                    event.cache_usage,
-                );
-            }
-        } else if event.total > 0 {
-            if date >= since {
+            } else if event.total == 0 {
+                accumulator.mark_incomplete(date);
+            } else {
                 accumulator.add_unpriced_variant(
                     date,
                     event.total,
@@ -1436,34 +1441,19 @@ fn aggregate_into(
                     "Codex",
                     event.cache_usage,
                 );
-                if unknown_model {
-                    accumulator.add_unknown_model(date, &event.model);
-                }
             }
-            if session_start.is_some_and(|start| event.timestamp >= start) {
-                session_accumulator.add_unpriced_variant(
-                    date,
-                    event.total,
-                    &event.model,
-                    "Codex",
-                    event.cache_usage,
-                );
-                if unknown_model {
-                    session_accumulator.add_unknown_model(date, &event.model);
-                }
+            if unknown_model {
+                accumulator.add_unknown_model(date, &event.model);
             }
-            if weekly_start.is_some_and(|start| event.timestamp >= start) {
-                weekly_accumulator.add_unpriced_variant(
-                    date,
-                    event.total,
-                    &event.model,
-                    "Codex",
-                    event.cache_usage,
-                );
-                if unknown_model {
-                    weekly_accumulator.add_unknown_model(date, &event.model);
-                }
-            }
+        };
+        if date >= since {
+            add(accumulator);
+        }
+        if session_start.is_some_and(|start| event.timestamp >= start) {
+            add(session_accumulator);
+        }
+        if weekly_start.is_some_and(|start| event.timestamp >= start) {
+            add(weekly_accumulator);
         }
     }
 }
@@ -1481,7 +1471,17 @@ fn add_priced_event(
 }
 
 fn estimate_cost(event: &TokenEvent, pricing: &ModelPricing) -> Option<f64> {
-    if !event.speed_known || !event.usage_complete {
+    if !event.speed_known || !event.usage_complete || event.reasoning > event.output {
+        return None;
+    }
+    // A retained total without proof of omission must match the billable buckets.
+    let billed_total = event.input.checked_add(event.output)?;
+    let display_total = if event.total_is_fallback {
+        billed_total.checked_add(event.reasoning)?
+    } else {
+        billed_total
+    };
+    if event.total != display_total {
         return None;
     }
     estimate_token_cost(
@@ -1556,7 +1556,11 @@ pub(crate) fn estimate_token_cost(
         None if suffix_speed == RequestSpeed::Fast && tokens.speed != RequestSpeed::Ultrafast => {
             // A catalog may contain only an already-priced Fast model.
             return codex_cost(
-                pricing.resolve(canonical)?,
+                ModelPricing::api_rates_at(
+                    dated_base_model(rate_model),
+                    pricing.resolve(canonical)?,
+                    *timestamp,
+                ),
                 tokens,
                 canonical,
                 RequestSpeed::Standard,
@@ -1569,7 +1573,12 @@ pub(crate) fn estimate_token_cost(
     } else {
         tokens.speed
     };
-    codex_cost(rates, tokens, rate_model, speed)
+    codex_cost(
+        ModelPricing::api_rates_at(dated_base_model(rate_model), rates, *timestamp),
+        tokens,
+        rate_model,
+        speed,
+    )
 }
 
 fn codex_cost(
@@ -1610,9 +1619,6 @@ fn codex_model_has_no_cache_discount(model: &str) -> bool {
 fn codex_long_context_rates(model: &str) -> Option<(f64, f64, f64)> {
     match dated_base_model(model) {
         "gpt-6-astra" => Some((20.0, 75.0, 2.0)),
-        "gpt-5.6-sol" => Some((8.0, 30.0, 0.8)),
-        "gpt-5.6-terra" => Some((4.0, 18.0, 0.4)),
-        "gpt-5.6-luna" => Some((0.4, 1.8, 0.04)),
         _ => None,
     }
 }
@@ -1644,12 +1650,15 @@ fn dated_base_model(model: &str) -> &str {
 mod tests {
     use std::{collections::HashMap, fs, io, path::Path};
 
-    use chrono::{NaiveDate, TimeZone, Utc};
+    use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::{
-        aggregate, codex_homes, codex_long_context_rates, codex_priority_multiplier, cycle_period,
-        discover_session_files, estimate_cost, parse_jsonl, scan_codex_events, TokenEvent,
+        aggregate, aggregate_into, build_cycle_buckets, build_cycle_history, codex_homes,
+        codex_priority_multiplier, cycle_period, discover_session_files, estimate_cost,
+        estimate_token_cost, model_has_rates, parse_jsonl, scan_codex_events, usage_event_key,
+        TokenEvent,
     };
     use crate::{
         pricing::{
@@ -1780,6 +1789,318 @@ mod tests {
         assert!(credits.estimate_complete);
         assert_eq!(api.tokens, 564_001);
         assert_eq!(credits.tokens, api.tokens);
+    }
+
+    #[test]
+    fn codex_legacy_reasoning_total_requires_source_provenance() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 20, 12, 0, 0).unwrap();
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let source = sessions.join("legacy.jsonl");
+        let rollout = r#"{"timestamp":"2026-08-20T12:00:00Z","type":"event_msg","payload":{"type":"token_count","model":"gpt-5.6-sol-2026-07-09","response_id":"legacy-reasoning-total","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":115}}}}"#;
+        fs::write(&source, rollout).unwrap();
+
+        // The 29b66e9 wire payload for this rollout marked it complete but did
+        // not store whether the 115 was reported or computed.
+        let legacy = json!({
+            "timestamp": "2026-08-20T12:00:00Z",
+            "model": "gpt-5.6-sol-2026-07-09",
+            "input": 100, "cached": 0, "output": 10, "reasoning": 5, "total": 115,
+            "cache_write_30m": 0, "cache_write_12h": 0,
+            "usage_complete": true, "speed_known": true, "cache_usage": null,
+            "speed": "standard",
+            "source_id": "bc555c11fbb6ac2fc5b41bffc5c3b37908ab6567424e61f3344c9d69b28e5513",
+        });
+        let database = directory.path().join("usage.db");
+        let storage = Storage::open(&database).unwrap();
+        storage
+            .record_usage_events("codex", "account", 1, &[legacy], |event| {
+                Ok(event["source_id"].as_str().unwrap().to_owned())
+            })
+            .unwrap();
+        fs::remove_file(&source).unwrap();
+        drop(storage);
+
+        let assert_history = |storage: &Storage, tokens, cost: Option<f64>| {
+            let events = scan_codex_events(
+                storage,
+                std::slice::from_ref(&home),
+                NaiveDate::MIN,
+                Some("account"),
+            )
+            .unwrap();
+            let mut pricing = test_bundled_pricing();
+            for credit_mode in [false, true] {
+                pricing.codex_credit_mode = credit_mode;
+                let history = aggregate(events.clone(), now, &pricing);
+                assert!(history.unknown_models.is_empty());
+                for period in [history.today.unwrap(), history.last_30_days.unwrap()] {
+                    assert_eq!(period.tokens, tokens, "credits={credit_mode}");
+                    assert_eq!(
+                        period.estimate_complete,
+                        cost.is_some(),
+                        "credits={credit_mode}"
+                    );
+                    match cost {
+                        Some(cost) => {
+                            assert!((period.estimated_cost_usd.unwrap() - cost).abs() < 1e-12)
+                        }
+                        None => {
+                            assert_eq!(period.estimated_cost_usd, None, "credits={credit_mode}")
+                        }
+                    }
+                }
+            }
+        };
+        let storage = Storage::open(&database).unwrap();
+        assert_history(&storage, 115, None);
+        fs::write(&source, rollout).unwrap();
+        assert_history(&storage, 115, None);
+
+        fs::write(&source, rollout.replace(",\"total_tokens\":115", "")).unwrap();
+        assert_history(&storage, 115, Some(0.0008));
+        fs::remove_file(&source).unwrap();
+        drop(storage);
+        let storage = Storage::open(&database).unwrap();
+        assert_history(&storage, 115, Some(0.0008));
+
+        fs::write(
+            &source,
+            rollout.replace("\"total_tokens\":115", "\"total_tokens\":0"),
+        )
+        .unwrap();
+        assert_history(&storage, 0, None);
+    }
+
+    #[test]
+    fn scanner_preserves_reported_totals_and_only_prices_consistent_requests() {
+        let at = |day| Utc.with_ymd_and_hms(2026, 8, day, 12, 0, 0).unwrap();
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let source = sessions.join("totals.jsonl");
+        fs::write(&source, r#"{"type":"turn_context","payload":{"model":"gpt-5.6-sol-2026-07-09"}}
+{"timestamp":"2026-08-19T12:00:00Z","type":"event_msg","payload":{"type":"token_count","response_id":"positive","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":999},"total_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}}
+{"timestamp":"2026-08-20T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":5}}}}
+{"timestamp":"2026-08-21T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":110}}}}
+{"timestamp":"2026-08-23T12:00:00Z","type":"event_msg","payload":{"type":"token_count","model":"unknown-cancelled-model","info":{"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}}"#).unwrap();
+        let zero_source = sessions.join("zero.jsonl");
+        fs::write(&zero_source, r#"{"timestamp":"2026-08-22T12:00:00Z","type":"event_msg","payload":{"type":"token_count","model":"gpt-5.6-sol-2026-07-09","response_id":"zero","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":0}}}}"#).unwrap();
+        let zero_source = fs::canonicalize(zero_source).unwrap();
+        let fingerprint =
+            LogFileFingerprint::from_metadata(&fs::metadata(&zero_source).unwrap()).unwrap();
+        let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
+        let zero_key = usage_event_key(&("response", "zero")).unwrap();
+        let old_zero = json!({
+            "source_id": zero_key, "timestamp": at(22), "model": "gpt-5.6-sol-2026-07-09",
+            "input": 100, "output": 10, "cached": 0, "reasoning": 0, "total": 110,
+        });
+        let mut retained_conflict = old_zero.clone();
+        retained_conflict["source_id"] = json!(usage_event_key(&("response", "retained")).unwrap());
+        retained_conflict["timestamp"] = json!(at(18));
+        retained_conflict["total"] = json!(999);
+        // The previous parser both cached and journaled the conflicting zero as 110.
+        storage
+            .save_log_events(
+                "codex",
+                &zero_source,
+                fingerprint.size,
+                fingerprint.modified_nanos,
+                &json!({"schema_version": 9, "events": [&old_zero]}).to_string(),
+            )
+            .unwrap();
+        storage
+            .record_usage_events(
+                "codex",
+                "account",
+                1,
+                &[old_zero, retained_conflict],
+                |event| Ok(event["source_id"].as_str().unwrap().to_owned()),
+            )
+            .unwrap();
+        let events = scan_codex_events(&storage, &[home], NaiveDate::MIN, Some("account")).unwrap();
+        let zero = events
+            .iter()
+            .find(|event| event.source_id.as_deref() == Some(zero_key.as_str()))
+            .unwrap();
+        assert_eq!((zero.input, zero.output, zero.total), (100, 10, 0));
+
+        let mut pricing = test_bundled_pricing();
+        for credit_mode in [false, true] {
+            pricing.codex_credit_mode = credit_mode;
+            let history = aggregate(events.clone(), at(23), &pricing);
+            assert!(history.today.is_none());
+            assert!(history.unknown_models.is_empty());
+            for (day, tokens, cost) in [
+                (18, 999, None), // No remaining source, but the mismatch is still visible.
+                (19, 999, None),
+                (20, 115, Some(0.0008)),
+                (21, 110, Some(0.0006)),
+                (22, 0, None),
+            ] {
+                let date = at(day).with_timezone(&Local).date_naive().to_string();
+                let daily = history
+                    .daily
+                    .iter()
+                    .find(|entry| entry.date == date)
+                    .unwrap();
+                assert_eq!(daily.tokens, tokens, "{date}, credits={credit_mode}");
+                assert_eq!(
+                    daily.estimate_complete,
+                    cost.is_some(),
+                    "{date}, credits={credit_mode}"
+                );
+                match cost {
+                    Some(cost) => assert!((daily.estimated_cost_usd.unwrap() - cost).abs() < 1e-12),
+                    None => assert_eq!(daily.estimated_cost_usd, None),
+                }
+            }
+            let month = history.last_30_days.unwrap();
+            assert_eq!(month.tokens, 2_223);
+            assert!(!month.estimate_complete);
+            assert!((month.estimated_cost_usd.unwrap() - 0.0014).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn scanner_cumulative_conflicts_stay_partial_across_cycles_and_duplicate_rollouts() {
+        let at = |minute| Utc.with_ymd_and_hms(2026, 8, 21, 12, minute, 0).unwrap();
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("codex");
+        let sessions = home.join("sessions");
+        let archive = home.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let source = sessions.join("totals.jsonl");
+        fs::write(&source, r#"{"type":"session_meta","payload":{"id":"cumulative-totals"}}
+{"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}
+{"timestamp":"2026-08-21T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}}
+{"timestamp":"2026-08-21T12:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10},"last_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}}
+{"timestamp":"2026-08-21T12:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"output_tokens":20,"total_tokens":999}}}}
+{"timestamp":"2026-08-21T12:03:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"output_tokens":30,"total_tokens":0}}}}
+{"timestamp":"2026-08-21T12:04:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":400,"output_tokens":40,"total_tokens":440},"last_token_usage":{"input_tokens":100,"output_tokens":10}}}}
+{"timestamp":"2026-08-21T12:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":50,"total_tokens":550}}}}"#).unwrap();
+        fs::copy(&source, archive.join("copied-totals.jsonl")).unwrap();
+        fs::write(sessions.join("replayed-conflict.jsonl"), r#"{"type":"session_meta","payload":{"id":"replayed-conflict"}}
+{"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}
+{"timestamp":"2026-08-20T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":115},"last_token_usage":{"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":115}}}}
+{"timestamp":"2026-08-20T12:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":5},"last_token_usage":{"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":115}}}}"#).unwrap();
+        let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
+        let events = scan_codex_events(&storage, &[home], NaiveDate::MIN, Some("account")).unwrap();
+        let mut replayed = events.iter().filter(|event| event.timestamp < at(0));
+        let request = replayed.next().unwrap();
+        assert_eq!(request.timestamp, at(0) - Duration::days(1));
+        assert_eq!(request.total, 115);
+        assert!(replayed.next().is_none());
+        let now = at(6);
+        let mut pricing = test_bundled_pricing();
+        for credit_mode in [false, true] {
+            pricing.codex_credit_mode = credit_mode;
+            let mut daily = DailyUsageAccumulator::default();
+            let mut session = DailyUsageAccumulator::default();
+            let mut weekly = DailyUsageAccumulator::default();
+            // The earlier positive conflict is outside these cycle windows. The
+            // zero conflict alone must prevent extrapolation from the usable subtotal.
+            let start = at(3);
+            let mut cycles = build_cycle_buckets(
+                vec![super::omp_usage::QuotaCycleAnchor {
+                    started_at: start,
+                    scheduled_reset_at: start + Duration::days(7),
+                    used_percent: 50.0,
+                    exhausted_at: None,
+                }],
+                now,
+            );
+            aggregate_into(
+                &events,
+                now,
+                &pricing,
+                &mut daily,
+                Some(start),
+                &mut session,
+                Some(start),
+                &mut weekly,
+                &mut cycles,
+            );
+            let history = daily.build(now, "test");
+            let yesterday = history.yesterday.unwrap();
+            assert_eq!(yesterday.tokens, 115);
+            assert_eq!(yesterday.estimated_cost_usd, None);
+            assert!(!yesterday.estimate_complete);
+            let today = history.today.unwrap();
+            // Keep the reported cumulative delta (999 - 110) unpriced.
+            assert_eq!(today.tokens, 1_219);
+            assert!(!today.estimate_complete);
+            assert!((today.estimated_cost_usd.unwrap() - 0.0018).abs() < 1e-12);
+            let cycles = build_cycle_history(cycles, now, "test");
+            let cycle = &cycles[0].cycle;
+            for period in [
+                &cycle_period(session, now, "test", Some(50.0)).unwrap(),
+                &cycle_period(weekly, now, "test", Some(50.0)).unwrap(),
+                &cycle.usage,
+            ] {
+                assert_eq!(period.tokens, 220);
+                assert!(!period.estimate_complete);
+                assert_eq!(period.estimated_limit_usd, None);
+                assert!((period.estimated_cost_usd.unwrap() - 0.0012).abs() < 1e-12);
+            }
+            let model = &cycle.model_usage.as_ref().unwrap()[0];
+            assert_eq!(model.request_count, Some(3));
+            assert!(!model.cost_complete);
+        }
+    }
+
+    #[test]
+    fn cumulative_fallbacks_require_compatible_source_totals() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 20, 12, 0, 0).unwrap();
+        let line = |at, input, output, (reasoning, reported): (u64, Option<u64>)| {
+            let mut usage = json!({
+                "input_tokens": input,
+                "output_tokens": output,
+                "reasoning_output_tokens": reasoning,
+            });
+            if let Some(total) = reported {
+                usage["total_tokens"] = json!(total);
+            }
+            json!({"timestamp": at, "type": "event_msg", "payload": {
+                "type": "token_count", "model": "gpt-5.6-sol-2026-07-09",
+                "info": {"total_token_usage": usage},
+            }})
+        };
+        let mut pricing = test_bundled_pricing();
+        for (previous, next, tokens, priceable) in [
+            ((0, Some(110)), (5, None), 115, true),
+            ((5, None), (10, None), 115, true),
+            ((5, Some(110)), (10, None), 120, false),
+            ((5, None), (10, Some(220)), 105, false),
+            ((5, Some(115)), (10, None), 115, false),
+            ((5, None), (10, Some(230)), 115, false),
+            ((5, None), (10, Some(0)), 0, false),
+            ((5, Some(110)), (0, Some(220)), 110, false),
+        ] {
+            let events = parse_jsonl(&format!(
+                "{}\n{}",
+                line(now - Duration::days(1), 100, 10, previous),
+                line(now, 200, 20, next),
+            ));
+            for credit_mode in [false, true] {
+                pricing.codex_credit_mode = credit_mode;
+                let today = aggregate(events.clone(), now, &pricing).today.unwrap();
+                assert_eq!(today.tokens, tokens, "{previous:?} -> {next:?}");
+                assert_eq!(
+                    today.estimate_complete, priceable,
+                    "{previous:?} -> {next:?}"
+                );
+                if priceable {
+                    assert!((today.estimated_cost_usd.unwrap() - 0.0008).abs() < 1e-12);
+                } else {
+                    assert_eq!(today.estimated_cost_usd, None, "{previous:?} -> {next:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2367,7 +2688,7 @@ mod tests {
         let history = aggregate(parse_jsonl(content), now, &pricing);
         let today = history.today.as_ref().unwrap();
         assert_eq!(today.tokens, 110);
-        assert_eq!(today.estimated_cost_usd, Some(0.0006));
+        assert_eq!(today.estimated_cost_usd, Some(0.0008));
         assert!(today.estimate_complete);
         assert_eq!(
             today.model_breakdown.as_ref().unwrap().models[0].model,
@@ -2440,6 +2761,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2481,6 +2803,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2513,6 +2836,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2536,6 +2860,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2554,16 +2879,70 @@ mod tests {
     }
 
     #[test]
-    fn codex_long_context_rate_matrix_matches_supported_model_families() {
-        for (model, expected) in [
-            ("gpt-5.6-sol", (8.0, 30.0, 0.8)),
-            ("gpt-5.6-terra", (4.0, 18.0, 0.4)),
-            ("gpt-5.6-luna", (0.4, 1.8, 0.04)),
+    fn sol_uses_independent_api_and_credit_windows_with_fast_and_long_context() {
+        let mut pricing = test_bundled_pricing();
+        let tokens = TokenBreakdown {
+            input: 300_000,
+            output: 50_000,
+            cache_read: 100_000,
+            cache_write_5m: 100_000,
+            speed: RequestSpeed::Fast,
+            ..TokenBreakdown::default()
+        };
+        for (month, day, api, credits) in [
+            (8, 20, 13.2, Some(7.1)),
+            (8, 21, 9.96, Some(5.28)),
+            (11, 21, 9.96, Some(5.28)),
+            (11, 22, 9.96, None),
+            (11, 30, 9.96, None),
+            (12, 1, 13.2, None),
+            (12, 3, 13.2, None),
+            (12, 4, 13.2, Some(7.1)),
         ] {
-            assert_eq!(codex_long_context_rates(model), Some(expected), "{model}");
+            let at = Utc.with_ymd_and_hms(2026, month, day, 0, 0, 0).unwrap();
+            for (credit_mode, expected) in [(false, Some(api)), (true, credits)] {
+                pricing.codex_credit_mode = credit_mode;
+                let native = estimate_token_cost(&at, "gpt-5.6-sol", tokens, &pricing);
+                let fast_slug = pricing.estimated_cost_at("gpt-5.6-sol-fast", tokens, true, at);
+                assert!(model_has_rates(&at, "gpt-5.6-sol", &pricing));
+                for actual in [native, fast_slug] {
+                    match (actual, expected) {
+                        (Some(cost), Some(expected)) => assert!((cost - expected).abs() < 1e-12),
+                        (None, None) => (),
+                        _ => panic!("{at}, credits={credit_mode}: {actual:?} != {expected:?}"),
+                    }
+                }
+            }
         }
-        assert_eq!(codex_long_context_rates("gpt-5.5-2026-04-23"), None);
-        assert_eq!(codex_long_context_rates("gpt-5.3-codex"), None);
+    }
+
+    #[test]
+    fn terra_and_luna_use_historical_api_rates_but_do_not_guess_old_credits() {
+        let mut pricing = test_bundled_pricing();
+        let tokens = TokenBreakdown {
+            input: 1_000_000,
+            output: 1_000_000,
+            ..TokenBreakdown::default()
+        };
+        let cut = Utc.with_ymd_and_hms(2026, 7, 30, 0, 0, 0).unwrap();
+        let before = cut - chrono::Duration::seconds(1);
+        for (model, old_api, list_api, list_credits) in [
+            ("gpt-5.6-terra", 27.5, 22.0, 14.0),
+            ("gpt-5.6-luna", 11.0, 2.2, 1.4),
+        ] {
+            for (credit_mode, old, list) in
+                [(false, Some(old_api), list_api), (true, None, list_credits)]
+            {
+                pricing.codex_credit_mode = credit_mode;
+                assert!(model_has_rates(&before, model, &pricing));
+                match estimate_token_cost(&before, model, tokens, &pricing) {
+                    Some(cost) => assert!((cost - old.unwrap()).abs() < 1e-12, "{model}"),
+                    None => assert!(old.is_none(), "{model}"),
+                }
+                let cost = estimate_token_cost(&cut, model, tokens, &pricing).unwrap();
+                assert!((cost - list).abs() < 1e-12, "{model}");
+            }
+        }
     }
 
     #[test]
@@ -2615,6 +2994,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2645,6 +3025,7 @@ mod tests {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             source_id: None,
@@ -2730,6 +3111,7 @@ mod speed_and_cycle_regressions {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             timestamp: now - chrono::Duration::hours(1),
@@ -3019,6 +3401,7 @@ mod model_classification_regressions {
                         cache_write_30m: 0,
                         cache_write_12h: 0,
                         usage_complete: true,
+                        total_is_fallback: false,
                         speed_known: true,
                         cache_usage: None,
                         timestamp: now,
@@ -3621,6 +4004,7 @@ mod persistent_cycle_recovery_regressions {
                     cache_write_30m: 0,
                     cache_write_12h: 0,
                     usage_complete: true,
+                    total_is_fallback: false,
                     speed_known: true,
                     cache_usage: None,
                     timestamp: day(2),
@@ -3708,11 +4092,44 @@ mod cycle_model_usage_regressions {
     }
 
     #[test]
+    fn weekly_cycle_does_not_infer_allowance_from_a_zero_total_conflict() {
+        let mut buckets = build_cycle_buckets(anchors(), day(9));
+        add_cycle_event(
+            &mut buckets,
+            day(1),
+            "gpt-6-astra",
+            100,
+            Some(0.5),
+            "Codex",
+            false,
+        );
+        add_cycle_event(
+            &mut buckets,
+            day(2),
+            "gpt-6-astra",
+            0,
+            None,
+            OMP_USAGE_SOURCE,
+            false,
+        );
+        let cycles = build_cycle_history(buckets, day(9), "test");
+        let cycle = &cycles[0].cycle;
+        assert_eq!(cycle.usage.tokens, 100);
+        assert_eq!(cycle.usage.estimated_cost_usd, Some(0.5));
+        assert_eq!(cycle.usage.estimated_limit_usd, None);
+        assert!(!cycle.usage.estimate_complete);
+        let model = &cycle.model_usage.as_ref().unwrap()[0];
+        assert_eq!(model.request_count, Some(2));
+        assert!(!model.cost_complete);
+    }
+
+    #[test]
     fn codex_cycle_models_are_complete_deduplicated_and_price_independent() {
         let event = |timestamp, model: &str, total, source: &str| TokenEvent {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             timestamp,
@@ -4047,6 +4464,7 @@ mod weekly_exhaustion_regressions {
             cache_write_30m: 0,
             cache_write_12h: 0,
             usage_complete: true,
+            total_is_fallback: false,
             speed_known: true,
             cache_usage: None,
             timestamp,

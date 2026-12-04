@@ -194,6 +194,7 @@ fn terra_18132_cache_heavy_probe_recovers_only_verified_standard_and_fast() {
     // Producer has no API long-context surcharge.
     let mut long = terra_probe(1.0);
     long["usage"]["input"] = json!(272001);
+    long["usage"]["totalTokens"] = json!(332576);
     long["usage"]["cost"]["input"] = json!(0.272001);
     long["usage"]["cost"]["total"] = json!(0.2751832);
     assert_eq!(
@@ -583,4 +584,96 @@ fn codex_62_missing_tier_rejects_bad_or_ambiguous_evidence() {
     let event = parse_jsonl(&journal(&[explicit])).remove(0);
     assert_eq!(event.speed, Some(RequestSpeed::Fast));
     assert_eq!(event.speed_evidence, Some(SpeedEvidence::ExplicitTier));
+}
+
+#[test]
+fn historical_profiles_require_complete_buckets_and_unambiguous_speed() {
+    let call = |model, tokens: [u64; 3], rates: [f64; 3]| {
+        let [input, output, cached] = tokens;
+        let [ic, oc, cc] =
+            std::array::from_fn(|index| tokens[index] as f64 * rates[index] / 1_000_000.0);
+        json!({
+            "type": "model_usage", "purpose": "title", "parentId": "fast",
+            "provider": "openai-codex", "model": model, "timestamp": "2026-12-01T12:00:00Z",
+            "usage": {
+                "input": input, "output": output, "cacheRead": cached, "cacheWrite": 0,
+                "totalTokens": input + output + cached,
+                "cost": {"input": ic, "output": oc, "cacheRead": cc, "cacheWrite": 0, "total": ic+oc+cc}
+            }
+        })
+    };
+    for (model, tokens, rates, expected) in [
+        (
+            "gpt-5.6-luna",
+            [100, 20, 50],
+            [0.2, 1.2, 0.02],
+            Some(RequestSpeed::Standard),
+        ),
+        (
+            "gpt-5.6-luna",
+            [300_000, 20, 50],
+            [0.4, 1.8, 0.04],
+            Some(RequestSpeed::Standard),
+        ),
+        ("gpt-5.6-luna", [300_000, 0, 0], [0.2, 0.0, 0.0], None),
+        (
+            "gpt-5.6-sol",
+            [100, 20, 50],
+            [5.0, 30.0, 0.5],
+            Some(RequestSpeed::Standard),
+        ),
+        (
+            "gpt-5.6-sol",
+            [100, 20, 50],
+            [8.0, 40.0, 0.8],
+            Some(RequestSpeed::Fast),
+        ),
+        (
+            "gpt-6-sol",
+            [100, 20, 50],
+            [2.0, 10.0, 0.2],
+            Some(RequestSpeed::Standard),
+        ),
+    ] {
+        let event = parse_jsonl(&journal(&[call(model, tokens, rates)])).remove(0);
+        assert_eq!(event.speed, expected, "{model} {tokens:?} {rates:?}");
+    }
+
+    let mut conflict = call("gpt-5.6-luna", [100, 20, 50], [0.2, 1.2, 0.02]);
+    conflict["serviceTier"] = json!("standard");
+    conflict["service_tier"] = json!("priority");
+    let mut missing = call("gpt-5.6-luna", [100, 0, 50], [0.2, 1.2, 0.02]);
+    missing["usage"].as_object_mut().unwrap().remove("output");
+    for event in parse_jsonl(&journal(&[conflict, missing])) {
+        assert_eq!(event.speed, None);
+        let mut retained: SessionUsageEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        retained.recover_retained_speed();
+        assert_eq!(retained.speed, None);
+    }
+}
+
+#[test]
+fn assistant_recovers_a_fingerprint_only_without_a_branch_tier() {
+    let mut message = auxiliary(100, 20, 1.0);
+    message["role"] = json!("assistant");
+    message["usage"]["cost"]["cacheRead"] = json!(0);
+    message["usage"]["cost"]["cacheWrite"] = json!(0);
+    let assistant = |parent| {
+        json!({
+            "type": "message", "timestamp": message["timestamp"],
+            "message": message, "parentId": parent
+        })
+    };
+    let events = parse_jsonl(&journal(&[
+        assistant(None),
+        assistant(Some("fast")),
+        json!({"type": "service_tier_change", "id": "unsupported", "serviceTier": "flex"}),
+        assistant(Some("unsupported")),
+    ]));
+    assert_eq!(events[0].speed, Some(RequestSpeed::Standard));
+    assert_eq!(events[1].speed, Some(RequestSpeed::Fast));
+    let mut invalid = events[2].clone();
+    invalid.recover_retained_speed();
+    assert_eq!(invalid.speed, None);
 }

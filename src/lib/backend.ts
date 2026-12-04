@@ -29,12 +29,24 @@ export function refreshUsage() {
   return invoke<UsageViewState>('refresh_usage');
 }
 
-export function refreshProviderUsage(providerId: string) {
-  return invoke<UsageViewState>('refresh_provider_usage', { providerId });
+export function refreshProviderUsage(providerId: string, force = true) {
+  return invoke<UsageViewState>('refresh_provider_usage', { providerId, force });
 }
 
 export function claimCodexResetCredit(expiresAt: string, redeemRequestId: string) {
   return invoke<ResetClaimOutcome>('claim_codex_reset_credit', { expiresAt, redeemRequestId });
+}
+
+export function claimDetailCodexResetCredit(
+  presentationId: number,
+  expiresAt: string,
+  redeemRequestId: string,
+) {
+  return invoke<ResetClaimOutcome>('detail_claim_codex_reset_credit', {
+    presentationId,
+    expiresAt,
+    redeemRequestId,
+  });
 }
 
 export function openProviderLink(providerId: string, linkIndex: number) {

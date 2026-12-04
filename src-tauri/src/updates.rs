@@ -7,11 +7,11 @@ use std::{
 };
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 use tokio::sync::Mutex;
 
-use crate::child_process::background_command;
+use crate::{child_process::background_command, window::emit_main};
 
 const RELEASE_URL: &str = "https://github.com/vavilonska/tokenledger-omp/releases";
 
@@ -187,11 +187,18 @@ async fn download_and_install_once(app: &AppHandle, update: &Update) -> Result<(
             move |chunk_length, total| {
                 let current = callback_downloaded.fetch_add(chunk_length as u64, Ordering::Relaxed)
                     + chunk_length as u64;
-                let _ =
-                    progress_app.emit("update-progress", progress(current, total, "downloading"));
+                emit_main(
+                    &progress_app,
+                    "update-progress",
+                    progress(current, total, "downloading"),
+                );
             },
             move || {
-                let _ = finish_app.emit("update-progress", progress(0, None, "installing"));
+                emit_main(
+                    &finish_app,
+                    "update-progress",
+                    progress(0, None, "installing"),
+                );
             },
         )
         .await
@@ -289,7 +296,7 @@ pub async fn install_update(
             )
         })?;
 
-    let _ = app.emit("update-progress", progress(0, None, "downloading"));
+    emit_main(&app, "update-progress", progress(0, None, "downloading"));
     if let Err(first_error) = download_and_install_once(&app, &update).await {
         if !retryable_download_error(&first_error) {
             crate::app_warn!("updates", "update installation failed: {first_error}");
@@ -302,7 +309,7 @@ pub async fn install_update(
             "updates",
             "update download failed; retrying once: {first_error}"
         );
-        let _ = app.emit("update-progress", progress(0, None, "retrying"));
+        emit_main(&app, "update-progress", progress(0, None, "retrying"));
         tokio::time::sleep(Duration::from_millis(1200)).await;
         download_and_install_once(&app, &update)
             .await

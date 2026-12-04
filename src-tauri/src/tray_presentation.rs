@@ -1,3 +1,4 @@
+use chrono::Utc;
 use tauri::{image::Image, AppHandle};
 
 #[cfg(not(target_os = "macos"))]
@@ -276,10 +277,14 @@ fn tray_metric(
 ) -> Option<TrayMetric> {
     let tray = definition.tray.as_ref()?;
     let quota = |id: &str| {
+        let now = definition.expires_quota(id).then(Utc::now);
         snapshot
             .quotas
             .iter()
-            .find(|quota| quota.id == id)
+            .find(|quota| {
+                quota.id == id
+                    && now.is_none_or(|now| quota.resets_at.is_none_or(|reset| reset > now))
+            })
             .map(|quota| {
                 if quota.format == QuotaFormat::Count {
                     if let (Some(used), Some(limit)) = (quota.used_value, quota.limit_value) {
@@ -602,6 +607,49 @@ mod tests {
         ];
 
         assert_eq!(bar_fractions(&groups), vec![0.1, 0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn tray_withdraws_expired_antigravity_quota_before_a_replacement_arrives() {
+        let now = Utc::now();
+        let catalog = crate::providers::antigravity::definition();
+        let metric = catalog
+            .metrics
+            .iter()
+            .find(|metric| metric.id == "antigravity.geminiPro")
+            .unwrap();
+        let mut snapshot = ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            plan: None,
+            quotas: vec![QuotaWindow {
+                id: "geminiPro".into(),
+                label: "Session".into(),
+                used_percent: 60.0,
+                resets_at: Some(now + chrono::Duration::minutes(1)),
+                period_seconds: 18_000,
+                format: crate::models::QuotaFormat::Percent,
+                used_value: None,
+                limit_value: None,
+                unit: None,
+                estimated: false,
+                source_note: None,
+            }],
+            value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage: UsageHistory::default(),
+            warnings: Vec::new(),
+            refreshed_at: now,
+        };
+        let used = crate::models::UsageDisplay::Used;
+        assert_eq!(
+            super::tray_metric(metric, &snapshot, used).unwrap().value,
+            "60%"
+        );
+        snapshot.quotas[0].resets_at = Some(now);
+        assert!(super::tray_metric(metric, &snapshot, used).is_none());
+        snapshot.quotas[0].resets_at = None;
+        assert!(super::tray_metric(metric, &snapshot, used).is_some());
     }
 
     #[test]

@@ -6,10 +6,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 
-use super::mapper::{parse_statusline, QuotaParseError};
-use crate::models::QuotaWindow;
+use super::mapper::{parse_statusline, QuotaParseError, QuotaReport};
 
 const SNAPSHOT_PATH_ENV: &str = "ANTIGRAVITY_STATUSLINE_SNAPSHOT_PATH";
 const MAX_BYTES: u64 = 64 * 1024;
@@ -33,7 +32,7 @@ pub(super) enum SnapshotError {
     Changed,
     #[error("statusline snapshot JSON has no valid quota buckets")]
     InvalidQuota,
-    #[error("all statusline quota buckets have passed their reset time")]
+    #[error("all timed statusline quota windows have passed their reset time")]
     ExpiredWindows,
 }
 
@@ -47,27 +46,19 @@ impl From<io::Error> for SnapshotError {
 }
 
 pub(super) fn is_available(default_path: &Path) -> bool {
-    quotas(default_path, Utc::now()).is_ok()
+    quotas(default_path).is_ok_and(|(_, mut report)| report.retain_current_at(Utc::now()).is_ok())
 }
 
-pub(super) fn quotas(
-    default_path: &Path,
-    now: DateTime<Utc>,
-) -> Result<(Option<String>, Vec<QuotaWindow>), SnapshotError> {
-    selected_quotas(
-        default_path,
-        std::env::var_os(SNAPSHOT_PATH_ENV).as_deref(),
-        now,
-    )
+pub(super) fn quotas(default_path: &Path) -> Result<(Option<String>, QuotaReport), SnapshotError> {
+    selected_quotas(default_path, std::env::var_os(SNAPSHOT_PATH_ENV).as_deref())
 }
 
 fn selected_quotas(
     default_path: &Path,
     override_path: Option<&OsStr>,
-    now: DateTime<Utc>,
-) -> Result<(Option<String>, Vec<QuotaWindow>), SnapshotError> {
+) -> Result<(Option<String>, QuotaReport), SnapshotError> {
     let bytes = read_snapshot(override_path.map_or(default_path, Path::new))?;
-    parse_statusline(&bytes, now).map_err(|error| match error {
+    parse_statusline(&bytes).map_err(|error| match error {
         QuotaParseError::Invalid => SnapshotError::InvalidQuota,
         QuotaParseError::Expired => SnapshotError::ExpiredWindows,
     })
@@ -693,11 +684,11 @@ mod tests {
         fs::write(&default, PRO).unwrap();
         fs::write(&explicit, FREE).unwrap();
 
-        let (plan, windows) = selected_quotas(&default, None, now).unwrap();
+        let (plan, report) = selected_quotas(&default, None).unwrap();
         assert_eq!(plan.as_deref(), Some("Pro"));
-        assert_eq!(windows.len(), 1);
+        assert_eq!(report.windows.len(), 1);
         assert_eq!(
-            selected_quotas(&default, Some(explicit.as_os_str()), now)
+            selected_quotas(&default, Some(explicit.as_os_str()))
                 .unwrap()
                 .0
                 .as_deref(),
@@ -705,22 +696,20 @@ mod tests {
         );
         fs::write(&explicit, b"not JSON").unwrap();
         assert!(matches!(
-            selected_quotas(&default, Some(explicit.as_os_str()), now),
+            selected_quotas(&default, Some(explicit.as_os_str())),
             Err(SnapshotError::InvalidQuota)
         ));
         fs::write(&explicit, EXPIRED).unwrap();
-        assert!(matches!(
-            selected_quotas(&default, Some(explicit.as_os_str()), now),
-            Err(SnapshotError::ExpiredWindows)
-        ));
+        let (_, mut report) = selected_quotas(&default, Some(explicit.as_os_str())).unwrap();
+        assert_eq!(report.retain_current_at(now), Err(QuotaParseError::Expired));
         fs::remove_file(&explicit).unwrap();
         assert!(matches!(
-            selected_quotas(&default, Some(explicit.as_os_str()), now),
+            selected_quotas(&default, Some(explicit.as_os_str())),
             Err(SnapshotError::Missing)
         ));
         for value in ["", "relative.json", "bad\0path.json"] {
             assert!(matches!(
-                selected_quotas(&default, Some(OsStr::new(value)), now),
+                selected_quotas(&default, Some(OsStr::new(value))),
                 Err(SnapshotError::UnsafePath)
             ));
         }

@@ -8,7 +8,8 @@ use crate::pricing::{ModelPricing, TokenBreakdown};
 pub struct CursorCsvRow {
     pub date: DateTime<Utc>,
     pub model: String,
-    pub tokens: TokenBreakdown,
+    pub total_tokens: u64,
+    pub total_conflict: bool,
     pub estimated_cost_usd: Option<f64>,
     pub cache_usage: Option<(u64, u64)>,
 }
@@ -18,11 +19,6 @@ pub fn parse_usage_csv(csv: &str, pricing: &ModelPricing) -> Vec<CursorCsvRow> {
         .into_iter()
         .filter_map(|record| {
             let date = parse_date(record.get("Date")?.trim())?;
-            let model = record
-                .get("Model")
-                .map_or("", String::as_str)
-                .trim()
-                .to_owned();
             let input = parse_integer(record.get("Input (w/o Cache Write)"));
             let cache_write = parse_integer(record.get("Input (w/ Cache Write)"));
             let cache_read = parse_integer(record.get("Cache Read"));
@@ -33,7 +29,36 @@ pub fn parse_usage_csv(csv: &str, pricing: &ModelPricing) -> Vec<CursorCsvRow> {
                 output: parse_integer(record.get("Output Tokens")).unwrap_or_default(),
                 ..TokenBreakdown::default()
             };
-            let estimated_cost_usd = pricing.estimated_cost_at(&model, tokens, false, date);
+            let bucket_total = [
+                tokens.input,
+                tokens.cache_write_5m,
+                tokens.cache_read,
+                tokens.output,
+            ]
+            .into_iter()
+            .try_fold(0_u64, u64::checked_add);
+            // Cursor's total covers all four token columns; "Cost" is dashboard spend,
+            // not the API-equivalent estimate we show here.
+            let total_field = record
+                .get("Total Tokens")
+                .filter(|value| !value.trim().is_empty());
+            let reported_total = parse_integer(total_field);
+            let total_conflict = total_field.is_some()
+                && (reported_total.is_none() || reported_total != bucket_total);
+            let total_tokens = reported_total.or(bucket_total).unwrap_or(u64::MAX);
+            if total_tokens == 0 && !total_conflict {
+                return None;
+            }
+            let model = record
+                .get("Model")
+                .map_or("", String::as_str)
+                .trim()
+                .to_owned();
+            let estimated_cost_usd = if !total_conflict {
+                pricing.estimated_cost_at(&model, tokens, false, date)
+            } else {
+                None
+            };
             Some(CursorCsvRow {
                 cache_usage: input.zip(cache_read).zip(cache_write).map(
                     |((input, read), write)| {
@@ -42,7 +67,8 @@ pub fn parse_usage_csv(csv: &str, pricing: &ModelPricing) -> Vec<CursorCsvRow> {
                 ),
                 date,
                 model,
-                tokens,
+                total_tokens,
+                total_conflict,
                 estimated_cost_usd,
             })
         })
@@ -157,7 +183,7 @@ mod tests {
         let csv = csv.replace(",300,000,", ",\"300,000\",");
         let rows = parse_usage_csv(&csv, &pricing());
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].tokens.input, 300_000);
+        assert_eq!(rows[0].total_tokens, 1_300_000);
         assert_eq!(rows[0].cache_usage, Some((0, 300_000)));
         assert!((rows[0].estimated_cost_usd.unwrap() - 10.6).abs() < 0.000_001);
     }
@@ -186,9 +212,7 @@ mod tests {
             "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens\n\
 2026-08-12T00:00:00Z,gpt-6.1-sol,1000000,0,0,0";
         let row = parse_usage_csv(csv, &test_bundled_pricing()).pop().unwrap();
-        assert_eq!(row.tokens.cache_write_5m, 1_000_000);
-        assert_eq!(row.tokens.cache_write_1h, 0);
-        assert_eq!(row.tokens.cache_write_12h, 0);
+        assert_eq!(row.total_tokens, 1_000_000);
         assert_eq!(row.cache_usage, Some((0, 1_000_000)));
         assert_eq!(row.estimated_cost_usd, Some(2.5));
     }
@@ -214,7 +238,7 @@ mod tests {
         let csv =
             "Date,Model,Input (w/o Cache Write),Output Tokens\n2026-01-01 00:00:00,unknown,100,0";
         let row = parse_usage_csv(csv, &pricing()).pop().unwrap();
-        assert_eq!(row.tokens.total_tokens(), 100);
+        assert_eq!(row.total_tokens, 100);
         assert!(row.estimated_cost_usd.is_none());
     }
 }

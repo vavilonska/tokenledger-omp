@@ -27,7 +27,7 @@ pub(crate) struct UsageRecord {
     pub(crate) cache_usage: Option<(u64, u64)>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ParsedMessage {
     pub(super) message_id: String,
     session_id: String,
@@ -36,45 +36,77 @@ pub(super) struct ParsedMessage {
     model: String,
     tokens: Option<ParsedTokens>,
     cost: StoredCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_fee: Option<RecordedFee>,
 }
 
 impl ParsedMessage {
+    fn usage_tokens(&self, parts: &[ParsedPart]) -> ParsedTokens {
+        self.tokens
+            .filter(|tokens| tokens.has_usage())
+            .unwrap_or_else(|| {
+                let part_tokens = parts
+                    .iter()
+                    .filter_map(|part| part.tokens)
+                    .fold(ParsedTokens::default(), ParsedTokens::saturating_add);
+                if part_tokens.has_usage() {
+                    part_tokens
+                } else {
+                    self.tokens.unwrap_or(part_tokens)
+                }
+            })
+    }
+
     fn pricing_details(
         &self,
         parts: &[ParsedPart],
         pricing: &ModelPricing,
     ) -> (ParsedTokens, Option<f64>, CostProvenance, bool) {
-        let part_tokens = parts
-            .iter()
-            .filter_map(|part| part.tokens)
-            .fold(ParsedTokens::default(), ParsedTokens::saturating_add);
-        let tokens = self
-            .tokens
-            .filter(|tokens| tokens.total > 0 || part_tokens.total == 0)
-            .unwrap_or(part_tokens);
-        let (cost, provenance, incomplete) = match self.cost {
-            StoredCost::Exact(cost) => (Some(cost), CostProvenance::Exact, false),
-            StoredCost::Invalid | StoredCost::Missing if !parts.is_empty() => cost_from_parts(
-                parts,
-                &self.provider_id,
-                &self.model,
-                pricing,
-                self.timestamp,
-            ),
-            StoredCost::Invalid => (None, CostProvenance::Exact, tokens.total > 0),
-            StoredCost::Missing => estimate_cost(
-                pricing,
-                &self.provider_id,
-                &self.model,
-                tokens.breakdown,
-                self.timestamp,
-            )
-            .map_or(
-                (None, CostProvenance::Estimated, tokens.total > 0),
-                |cost| (Some(cost), CostProvenance::Estimated, false),
+        let tokens = self.usage_tokens(parts);
+        let (cost, provenance, incomplete) = match (self.cost, self.retained_fee) {
+            (StoredCost::Exact(cost), _) | (_, Some(RecordedFee::Message(cost))) => {
+                (Some(cost), CostProvenance::Exact, false)
+            }
+            (_, Some(RecordedFee::Steps { amount, complete })) => {
+                (Some(amount), CostProvenance::Exact, !complete)
+            }
+            (StoredCost::Invalid | StoredCost::Missing, None) if !parts.is_empty() => {
+                let totals_match = self.tokens.is_none_or(ParsedTokens::totals_match);
+                let (cost, provenance, incomplete) = cost_from_parts(parts, |tokens| {
+                    if totals_match {
+                        estimate_cost(
+                            pricing,
+                            &self.provider_id,
+                            &self.model,
+                            tokens,
+                            self.timestamp,
+                        )
+                    } else {
+                        None
+                    }
+                });
+                // A contradictory message cannot establish complete coverage by its steps.
+                (cost, provenance, incomplete || !totals_match)
+            }
+            (StoredCost::Invalid, None) => (None, CostProvenance::Exact, false),
+            (StoredCost::Missing, None) => (
+                estimate_cost(
+                    pricing,
+                    &self.provider_id,
+                    &self.model,
+                    tokens,
+                    self.timestamp,
+                ),
+                CostProvenance::Estimated,
+                false,
             ),
         };
-        (tokens, cost, provenance, incomplete)
+        (
+            tokens,
+            cost,
+            provenance,
+            incomplete || (cost.is_none() && tokens.has_usage()),
+        )
     }
 
     pub(super) fn into_usage(self, parts: &[ParsedPart], pricing: &ModelPricing) -> UsageRecord {
@@ -87,7 +119,7 @@ impl ParsedMessage {
                 .unwrap_or(canonical);
             pricing.resolve(base).is_some() || pricing.resolve(canonical).is_some()
         };
-        let unknown_model = (cost.is_none() || incomplete_cost)
+        let unknown_model = incomplete_cost
             && self.model != "Unattributed"
             && !has_rates(&self.model)
             && !has_rates(&format!("{}/{}", self.provider_id, self.model));
@@ -115,7 +147,7 @@ impl ParsedMessage {
 }
 
 /// Numeric billing fields only; never retains a message's text or authentication data.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct OpenCodeUsageEvent {
     pub(super) message: ParsedMessage,
     pub(super) parts: Vec<ParsedPart>,
@@ -130,19 +162,97 @@ impl OpenCodeUsageEvent {
         serde_json::to_vec(&self.key()).map(|key| crate::hashing::sha256_hex(&key))
     }
 
-    pub(super) fn is_better_than(&self, current: &Self, pricing: &ModelPricing) -> bool {
-        let quality = |event: &Self| {
-            let (tokens, cost, provenance, incomplete) =
-                event.message.pricing_details(&event.parts, pricing);
-            (
-                cost.is_some() && !incomplete,
-                cost.is_some(),
-                tokens.total,
-                provenance == CostProvenance::Exact,
-                cost.unwrap_or_default(),
-            )
-        };
-        quality(self) > quality(current)
+    pub(super) fn merge_duplicate(&mut self, mut candidate: Self) {
+        if self.same_request(&candidate) {
+            // Simultaneous copies have no reliable revision order. Preserve raw token evidence,
+            // especially an explicit conflict, independently of the recorded fee.
+            if candidate.token_quality() > self.token_quality() {
+                std::mem::swap(self, &mut candidate);
+            }
+            if let Some(fee) = self.fee_from(&candidate) {
+                self.message.retained_fee = Some(fee);
+            }
+        } else {
+            // A key collision is not evidence that money belongs to the other request.
+            let quality = |event: &Self| {
+                (
+                    event.recorded_fee().map_or(0, RecordedFee::rank),
+                    event.token_quality(),
+                )
+            };
+            if quality(&candidate) > quality(self) {
+                *self = candidate;
+            }
+        }
+    }
+
+    pub(super) fn merge_retained(&self, retained: &Self) -> Option<Self> {
+        if !self.same_request(retained) {
+            return None;
+        }
+        // Current token facts supersede old ones, including a reported zero with nonzero buckets.
+        // An empty copy does not supersede an earlier snapshot containing usage.
+        if !self.tokens().has_usage() && retained.tokens().has_usage() {
+            let mut merged = retained.clone();
+            if let Some(fee) = retained.fee_from(self) {
+                merged.message.retained_fee = Some(fee);
+            }
+            return Some(merged);
+        }
+        let fee = self.fee_from(retained)?;
+        let mut merged = self.clone();
+        merged.message.retained_fee = Some(fee);
+        Some(merged)
+    }
+
+    fn same_request(&self, other: &Self) -> bool {
+        self.key() == other.key()
+            && self.message.timestamp == other.message.timestamp
+            && self.message.provider_id == other.message.provider_id
+            && self.message.model == other.message.model
+    }
+
+    fn tokens(&self) -> ParsedTokens {
+        self.message.usage_tokens(&self.parts)
+    }
+
+    fn token_quality(&self) -> (bool, u64, bool) {
+        let tokens = self.tokens();
+        // Individual steps can disagree with their buckets even if the aggregate happens to match.
+        let conflict = !tokens.totals_match()
+            || self
+                .parts
+                .iter()
+                .any(|part| part.tokens.is_some_and(|tokens| !tokens.totals_match()));
+        (conflict, tokens.total, tokens.cache_complete)
+    }
+
+    fn recorded_fee(&self) -> Option<RecordedFee> {
+        if let StoredCost::Exact(cost) = self.message.cost {
+            return Some(RecordedFee::Message(cost));
+        }
+        self.message.retained_fee.or_else(|| {
+            let (amount, _, incomplete) = cost_from_parts(&self.parts, |_| None);
+            Some(RecordedFee::Steps {
+                amount: amount.filter(|amount| amount.is_finite())?,
+                complete: !incomplete && self.message.tokens.is_none_or(ParsedTokens::totals_match),
+            })
+        })
+    }
+
+    fn fee_from(&self, other: &Self) -> Option<RecordedFee> {
+        let mut fee = other.recorded_fee()?;
+        if let RecordedFee::Steps { complete, .. } = &mut fee {
+            if *complete {
+                let current = self.tokens();
+                let original = other.tokens();
+                // Exact step amounts remain true, but do not prove coverage of changed tokens.
+                *complete = current.total == original.total
+                    && current.breakdown == original.breakdown
+                    && self.message.tokens.is_none_or(ParsedTokens::totals_match);
+            }
+        }
+        (fee.rank() > self.recorded_fee().map_or(0, RecordedFee::rank)).then_some(fee)
     }
 
     pub(super) fn into_usage(self, pricing: &ModelPricing) -> UsageRecord {
@@ -159,10 +269,18 @@ struct ParsedTokens {
 }
 
 impl ParsedTokens {
+    fn has_usage(self) -> bool {
+        self.total > 0 || self.breakdown.total_tokens() > 0
+    }
+
+    fn totals_match(self) -> bool {
+        self.total == self.breakdown.total_tokens()
+    }
+
     fn saturating_add(self, other: Self) -> Self {
         Self {
-            cache_complete: (self.cache_complete || self.total == 0)
-                && (other.cache_complete || other.total == 0),
+            cache_complete: (self.cache_complete || !self.has_usage())
+                && (other.cache_complete || !other.has_usage()),
             breakdown: TokenBreakdown {
                 input: self.breakdown.input.saturating_add(other.breakdown.input),
                 cache_write_5m: self
@@ -204,6 +322,25 @@ enum StoredCost {
     Exact(f64),
 }
 
+/// Only fees reported by OpenCode, never estimates. A step subtotal is not a message-wide fee.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum RecordedFee {
+    Message(f64),
+    Steps { amount: f64, complete: bool },
+}
+
+impl RecordedFee {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Message(_) => 3,
+            Self::Steps { complete: true, .. } => 2,
+            Self::Steps {
+                complete: false, ..
+            } => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(super) struct ParsedPart {
     tokens: Option<ParsedTokens>,
@@ -240,6 +377,7 @@ pub(super) fn parse_message(
         model,
         tokens: value.get("tokens").and_then(parse_tokens),
         cost: stored_cost(value, &["cost", "costUSD"]),
+        retained_fee: None,
     })
 }
 
@@ -290,10 +428,7 @@ pub(super) fn timestamp_from_number(value: i64) -> Option<DateTime<Utc>> {
 
 fn cost_from_parts(
     parts: &[ParsedPart],
-    provider_id: &str,
-    model: &str,
-    pricing: &ModelPricing,
-    timestamp: DateTime<Utc>,
+    estimate: impl Fn(ParsedTokens) -> Option<f64>,
 ) -> (Option<f64>, CostProvenance, bool) {
     let mut total = 0.0;
     let mut has_cost = false;
@@ -306,14 +441,14 @@ fn cost_from_parts(
                 has_cost = true;
             }
             StoredCost::Missing => {
-                let estimate = part.tokens.and_then(|tokens| {
-                    estimate_cost(pricing, provider_id, model, tokens.breakdown, timestamp)
-                });
-                if let Some(cost) = estimate {
+                let Some(tokens) = part.tokens else {
+                    continue;
+                };
+                if let Some(cost) = estimate(tokens) {
                     total += cost;
                     has_cost = true;
                     estimated = true;
-                } else if part.tokens.is_some_and(|tokens| tokens.total > 0) {
+                } else if tokens.has_usage() {
                     incomplete = true;
                 }
             }
@@ -335,16 +470,21 @@ fn estimate_cost(
     pricing: &ModelPricing,
     provider_id: &str,
     model: &str,
-    tokens: TokenBreakdown,
+    tokens: ParsedTokens,
     timestamp: DateTime<Utc>,
 ) -> Option<f64> {
-    if tokens.total_tokens() == 0 || model == "Unattributed" {
+    if tokens.total == 0 || model == "Unattributed" || !tokens.totals_match() {
         return None;
     }
     pricing
-        .estimated_cost_at(model, tokens, true, timestamp)
+        .estimated_cost_at(model, tokens.breakdown, true, timestamp)
         .or_else(|| {
-            pricing.estimated_cost_at(&format!("{provider_id}/{model}"), tokens, true, timestamp)
+            pricing.estimated_cost_at(
+                &format!("{provider_id}/{model}"),
+                tokens.breakdown,
+                true,
+                timestamp,
+            )
         })
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
@@ -385,12 +525,13 @@ fn parse_tokens(value: &Value) -> Option<ParsedTokens> {
         .pointer("/cache/write")
         .and_then(nonnegative_integer)
         .unwrap_or_default();
-    let recomputed = input
-        .saturating_add(output)
-        .saturating_add(reasoning)
-        .saturating_add(cache_read)
-        .saturating_add(cache_write);
-    let reported = object.get("total").and_then(nonnegative_integer);
+    let breakdown = TokenBreakdown {
+        input,
+        cache_write_5m: cache_write,
+        cache_read,
+        output: output.saturating_add(reasoning),
+        ..TokenBreakdown::default()
+    };
     Some(ParsedTokens {
         cache_complete: object.get("input").and_then(nonnegative_integer).is_some()
             && value
@@ -401,14 +542,11 @@ fn parse_tokens(value: &Value) -> Option<ParsedTokens> {
                 .pointer("/cache/write")
                 .and_then(nonnegative_integer)
                 .is_some(),
-        breakdown: TokenBreakdown {
-            input,
-            cache_write_5m: cache_write,
-            cache_read,
-            output: output.saturating_add(reasoning),
-            ..TokenBreakdown::default()
-        },
-        total: reported.filter(|total| *total > 0).unwrap_or(recomputed),
+        total: object
+            .get("total")
+            .and_then(nonnegative_integer)
+            .unwrap_or_else(|| breakdown.total_tokens()),
+        breakdown,
     })
 }
 
@@ -470,6 +608,7 @@ mod retained_speed_regressions {
             model: "gpt-6.1-sol".into(),
             tokens: Some(merged),
             cost: StoredCost::Missing,
+            retained_fee: None,
         };
         let usage = message.into_usage(&[], &crate::pricing::test_bundled_pricing());
         assert_eq!(usage.tokens, 1_000_000);

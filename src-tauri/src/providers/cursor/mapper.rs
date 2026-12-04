@@ -502,22 +502,34 @@ pub fn usage_history(
             continue;
         }
         let date = row.date.with_timezone(&chrono::Local).date_naive();
-        let tokens = row.tokens.total_tokens();
+        let tokens = row.total_tokens;
+        let model = row.model.trim();
+        let family = || {
+            if model.is_empty() {
+                "Unattributed".to_owned()
+            } else {
+                pricing.display_family(model)
+            }
+        };
         match row.estimated_cost_usd {
             Some(cost) => {
-                let family = if row.model.trim().is_empty() {
-                    "Unattributed".to_owned()
+                accumulator.add_variant(date, tokens, cost, &family(), model, row.cache_usage);
+            }
+            None if row.total_conflict => {
+                if tokens == 0 {
+                    accumulator.mark_incomplete(date);
                 } else {
-                    pricing.display_family(row.model.trim())
-                };
-                accumulator.add_variant(
-                    date,
-                    tokens,
-                    cost,
-                    &family,
-                    row.model.trim(),
-                    row.cache_usage,
-                );
+                    accumulator.add_unpriced_variant(
+                        date,
+                        tokens,
+                        &family(),
+                        model,
+                        row.cache_usage,
+                    );
+                }
+                if !model.is_empty() && pricing.resolve(model).is_none() {
+                    accumulator.add_unknown_model(date, model);
+                }
             }
             None if tokens > 0 => accumulator.add_unknown_model(date, &row.model),
             None => {}
@@ -688,19 +700,29 @@ mod tests {
     #[test]
     fn csv_history_uses_calendar_days_and_rejects_future_instants() {
         let now = Utc.with_ymd_and_hms(2026, 7, 18, 12, 0, 0).unwrap();
-        let first = now.with_timezone(&chrono::Local).date_naive()
-            .checked_sub_days(chrono::Days::new(29)).unwrap();
+        let first = now
+            .with_timezone(&chrono::Local)
+            .date_naive()
+            .checked_sub_days(chrono::Days::new(29))
+            .unwrap();
         let midnight = chrono::Local
             .from_local_datetime(&first.and_hms_opt(0, 0, 0).unwrap())
-            .single().unwrap().to_utc();
-        let mut csv = "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens\n".to_owned();
+            .single()
+            .unwrap()
+            .to_utc();
+        let mut csv =
+            "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens\n"
+                .to_owned();
         for timestamp in [
             midnight - chrono::Duration::seconds(1),
             midnight,
             now,
             now + chrono::Duration::seconds(1),
         ] {
-            csv.push_str(&format!("{},gpt-6.1-sol,100,0,0,10\n", timestamp.to_rfc3339()));
+            csv.push_str(&format!(
+                "{},gpt-6.1-sol,100,0,0,10\n",
+                timestamp.to_rfc3339()
+            ));
         }
         let pricing = crate::pricing::test_bundled_pricing();
         let rows = crate::providers::cursor::csv::parse_usage_csv(&csv, &pricing);
@@ -709,6 +731,114 @@ mod tests {
         assert_eq!(history.last_30_days.unwrap().tokens, 220);
         assert_eq!(history.daily.len(), 2);
         assert_eq!(history.daily.last().unwrap().date, first.to_string());
+    }
+
+    #[test]
+    fn csv_fast_alias_prices_both_sides_of_the_sol_api_promotion_boundary() {
+        let csv =
+            "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens\n\
+                   2026-11-30T23:59:59Z,gpt-5.6-sol-high-fast,100000,20000,10000,10000\n\
+                   2026-12-01T00:00:00Z,gpt-5.6-sol-high-fast,100000,20000,10000,10000\n";
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let rows = crate::providers::cursor::csv::parse_usage_csv(csv, &pricing);
+        let history = usage_history(&rows, now, &pricing);
+        let period = history.last_30_days.unwrap();
+        assert_eq!(period.tokens, 280_000);
+        assert!(period.estimate_complete);
+        assert!((period.estimated_cost_usd.unwrap() - 3.268).abs() < 1e-12);
+        let model = &period.model_breakdown.unwrap().models[0];
+        assert_eq!(model.model, "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn csv_dated_sol_uses_the_request_day_instead_of_the_catalog_snapshot_rate() {
+        let csv =
+            "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens\n\
+             2026-11-30T23:59:59Z,gpt-5.6-sol-2026-07-09,100000,20000,10000,10000\n\
+             2026-12-01T00:00:00Z,gpt-5.6-sol-2026-07-09,100000,20000,10000,10000\n";
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let rows = crate::providers::cursor::csv::parse_usage_csv(csv, &pricing);
+        assert_eq!(rows.len(), 2);
+        for (row, expected) in rows.iter().zip([0.704, 0.93]) {
+            assert!((row.estimated_cost_usd.unwrap() - expected).abs() < 1e-12);
+            let fast_cost = pricing
+                .estimated_cost_at(
+                    &row.model,
+                    TokenBreakdown {
+                        input: 100_000,
+                        cache_write_5m: 20_000,
+                        cache_read: 10_000,
+                        output: 10_000,
+                        speed: crate::pricing::RequestSpeed::Fast,
+                        ..TokenBreakdown::default()
+                    },
+                    false,
+                    row.date,
+                )
+                .unwrap();
+            assert!((fast_cost - expected * 2.0).abs() < 1e-12);
+        }
+        let period = usage_history(&rows, now, &pricing).last_30_days.unwrap();
+        assert_eq!(period.tokens, 280_000);
+        assert!(period.estimate_complete);
+        assert!((period.estimated_cost_usd.unwrap() - 1.634).abs() < 1e-12);
+    }
+
+    #[test]
+    fn csv_reported_totals_are_authoritative_without_pricing_conflicting_splits() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        for (input, output, reported, expected) in [
+            (100, 10, "999", Some((999, None, false))),
+            (100, 10, "0", Some((0, None, false))),
+            (100, 10, "", Some((110, Some(0.0008), true))),
+            (100, 10, "110", Some((110, Some(0.0008), true))),
+            (0, 0, "0", None),
+        ] {
+            let csv = format!(
+                "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens,Total Tokens,Cost\n\
+                 {now},gpt-5.6-sol,{input},0,0,{output},{reported},Included\n",
+                now = now.to_rfc3339(),
+            );
+            let rows = crate::providers::cursor::csv::parse_usage_csv(&csv, &pricing);
+            let period = usage_history(&rows, now, &pricing).today;
+            if let Some((tokens, cost, complete)) = expected {
+                let period = period.unwrap();
+                assert_eq!(period.tokens, tokens);
+                assert_eq!(period.estimated_cost_usd, cost);
+                assert_eq!(period.estimate_complete, complete);
+                assert!(period.unknown_models.is_empty());
+            } else {
+                assert!(period.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn csv_empty_requests_do_not_turn_unknown_amounts_into_zero() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let csv = "Date,Model,Input (w/o Cache Write),Input (w/ Cache Write),Cache Read,Output Tokens,Total Tokens\n\
+                   2026-12-02T12:00:00Z,gpt-5.6-sol,100,0,0,10,999\n";
+        let with_empty_row = format!("{csv}2026-12-02T12:00:00Z,gpt-5.6-sol,0,0,0,0,\n");
+        let history = |csv: &str| {
+            let rows = crate::providers::cursor::csv::parse_usage_csv(csv, &pricing);
+            usage_history(&rows, now, &pricing)
+        };
+        let with_empty = history(&with_empty_row);
+        assert_eq!(with_empty, history(csv));
+        assert_eq!(with_empty.daily.len(), 1);
+        let day = &with_empty.daily[0];
+        assert_eq!(day.tokens, 999);
+        assert_eq!(day.estimated_cost_usd, None);
+        assert!(!day.estimate_complete);
+        for period in [with_empty.today.unwrap(), with_empty.last_30_days.unwrap()] {
+            assert_eq!(period.tokens, 999);
+            assert_eq!(period.estimated_cost_usd, None);
+            assert!(!period.estimate_complete);
+        }
     }
 
     #[test]
@@ -880,30 +1010,24 @@ mod tests {
                 cache_usage: None,
                 date: now,
                 model: "claude-opus-4-8-thinking-max".into(),
-                tokens: TokenBreakdown {
-                    input: 300,
-                    ..TokenBreakdown::default()
-                },
+                total_tokens: 300,
+                total_conflict: false,
                 estimated_cost_usd: Some(3.004),
             },
             CursorCsvRow {
                 cache_usage: None,
                 date: now,
                 model: "claude-opus-4-8-thinking-high".into(),
-                tokens: TokenBreakdown {
-                    input: 100,
-                    ..TokenBreakdown::default()
-                },
+                total_tokens: 100,
+                total_conflict: false,
                 estimated_cost_usd: Some(1.006),
             },
             CursorCsvRow {
                 cache_usage: None,
                 date: now,
                 model: "unknown-cursor-model".into(),
-                tokens: TokenBreakdown {
-                    input: 50,
-                    ..TokenBreakdown::default()
-                },
+                total_tokens: 50,
+                total_conflict: false,
                 estimated_cost_usd: None,
             },
         ];

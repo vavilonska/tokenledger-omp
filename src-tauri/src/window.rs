@@ -10,13 +10,14 @@ use std::{
 
 use serde::Serialize;
 use tauri::{
-    webview::Color, AppHandle, Emitter, LogicalSize, Manager, Theme, WebviewWindow, Window,
-    WindowEvent,
+    webview::Color, AppHandle, Emitter, EventTarget, LogicalSize, Manager, Theme, WebviewWindow,
+    Window, WindowEvent,
 };
 use tauri_plugin_positioner::{Position, WindowExt};
 
 use crate::{
     desktop_integration::DesktopIntegration,
+    detail_popover,
     models::{ThemePreference, WindowMode},
     popup::PopupDismissGuard,
     settings::SettingsService,
@@ -30,6 +31,10 @@ const PANEL_SCREEN_FRACTION: f64 = 0.85;
 const PANEL_RESIZE_SAVE_DELAY: Duration = Duration::from_millis(120);
 const LIGHT_PANEL_SURFACE: Color = Color(0xff, 0xff, 0xff, 0xff);
 const DARK_PANEL_SURFACE: Color = Color(0x1d, 0x1d, 0x1f, 0xff);
+
+pub(crate) fn emit_main<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    let _ = app.emit_to(EventTarget::webview_window(MAIN_WINDOW), event, payload);
+}
 
 #[derive(Clone, Copy)]
 struct PendingPanelHeight {
@@ -344,6 +349,7 @@ pub fn apply_window_mode(
         .app_handle()
         .state::<PopupDismissGuard>()
         .cancel_pending();
+    detail_popover::close_active(window.app_handle());
     finish_native_panel_resize(window);
     if set_window_chrome(window, floating).is_err() {
         let _ = set_window_chrome(window, previous_floating);
@@ -382,10 +388,11 @@ fn hide_main_native_window(window: &Window) {
     if window.hide().is_err() {
         return;
     }
+    detail_popover::close_active(window.app_handle());
     if let Some(webview) = window.app_handle().get_webview_window(MAIN_WINDOW) {
         crate::webview_memory::set_inactive(&webview, true);
     }
-    let _ = window.app_handle().emit("main-window-hidden", ());
+    emit_main(window.app_handle(), "main-window-hidden", ());
 }
 
 pub fn hide_main_window(window: &WebviewWindow) {
@@ -413,7 +420,7 @@ pub fn open_screen(app: &AppHandle, screen: &str) {
     app.state::<PopupDismissGuard>().cancel_pending();
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         show_main_window(&window);
-        let _ = app.emit("open-screen", screen);
+        emit_main(app, "open-screen", screen);
     }
 }
 
@@ -750,6 +757,15 @@ pub fn resize_popup_anchored(window: &WebviewWindow, height: u32) -> Result<(), 
         .map_err(|_| "TokenLedger OMP window could not be resized.".into())
 }
 
+fn should_dismiss_popup(
+    guard: &PopupDismissGuard,
+    token: u64,
+    main_unfocused: bool,
+    detail_focused: bool,
+) -> bool {
+    guard.is_current(token) && main_unfocused && !detail_focused
+}
+
 fn schedule_outside_click_dismiss(window: Window) {
     let app = window.app_handle().clone();
     let token = app.state::<PopupDismissGuard>().token();
@@ -761,18 +777,39 @@ fn schedule_outside_click_dismiss(window: Window) {
             let guard = app_for_dismiss.state::<PopupDismissGuard>();
             let still_unfocused = window.is_focused().is_ok_and(|focused| !focused);
 
-            if guard.is_current(token) && still_unfocused {
-                if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
-                    session.finish(current_logical_height(&window));
+            if should_dismiss_popup(
+                &guard,
+                token,
+                still_unfocused,
+                detail_popover::has_focus(&app_for_dismiss),
+            ) {
+                guard.cancel_pending();
+                if app_for_dismiss.state::<DesktopIntegration>().is_floating() {
+                    detail_popover::close_active(&app_for_dismiss);
+                } else {
+                    if let Some(session) = app_for_dismiss.try_state::<Arc<PanelResizeSession>>() {
+                        session.finish(current_logical_height(&window));
+                    }
+                    let _ = window.set_resizable(false);
+                    hide_main_native_window(&window);
                 }
-                let _ = window.set_resizable(false);
-                hide_main_native_window(&window);
             }
         });
     });
 }
 
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == detail_popover::DETAIL_WINDOW {
+        detail_popover::handle_window_event(window, event);
+        if matches!(event, WindowEvent::Focused(false))
+            && detail_popover::is_active(window.app_handle())
+        {
+            if let Some(main) = window.app_handle().get_webview_window(MAIN_WINDOW) {
+                schedule_outside_click_dismiss(main.as_ref().window());
+            }
+        }
+        return;
+    }
     if window.label() != MAIN_WINDOW {
         return;
     }
@@ -786,6 +823,10 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                     .clamp(1.0, f64::from(u32::MAX)) as u32;
                 session.record(height);
             }
+            detail_popover::reposition(window.app_handle());
+        }
+        WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            detail_popover::reposition(window.app_handle());
         }
         WindowEvent::ThemeChanged(theme) => {
             let app = window.app_handle();
@@ -803,7 +844,8 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             if !window
                 .app_handle()
                 .state::<DesktopIntegration>()
-                .is_floating() =>
+                .is_floating()
+                || detail_popover::is_active(window.app_handle()) =>
         {
             schedule_outside_click_dismiss(window.clone())
         }
@@ -813,6 +855,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             }
             let _ = window.set_resizable(false);
             api.prevent_close();
+            detail_popover::close_active(window.app_handle());
             let integration = window.app_handle().state::<DesktopIntegration>();
             if integration.exits_on_close() {
                 window.app_handle().exit(0);
@@ -824,6 +867,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 .cancel_pending();
             hide_main_native_window(window);
         }
+        WindowEvent::Destroyed => detail_popover::close_active(window.app_handle()),
         _ => {}
     }
 }
@@ -836,12 +880,26 @@ mod tests {
 
     use super::{
         anchored_vertical_frame, panel_resize_edge_for_context, panel_resize_edge_for_frames,
-        panel_surface_color, PanelHeightMode, PanelResizeEdge, PanelResizeSession, VerticalFrame,
-        DARK_PANEL_SURFACE, LIGHT_PANEL_SURFACE,
+        panel_surface_color, should_dismiss_popup, PanelHeightMode, PanelResizeEdge,
+        PanelResizeSession, VerticalFrame, DARK_PANEL_SURFACE, LIGHT_PANEL_SURFACE,
     };
     use crate::models::ThemePreference;
+    use crate::popup::PopupDismissGuard;
     use crate::storage::Storage;
     use tauri::Theme;
+
+    #[test]
+    fn focusing_details_keeps_the_tray_panel_open_until_focus_leaves_both() {
+        let guard = PopupDismissGuard::default();
+        let from_main = guard.token();
+        assert!(!should_dismiss_popup(&guard, from_main, true, true));
+        guard.cancel_pending();
+        assert!(!should_dismiss_popup(&guard, from_main, true, false));
+
+        let from_detail = guard.token();
+        assert!(!should_dismiss_popup(&guard, from_detail, false, false));
+        assert!(should_dismiss_popup(&guard, from_detail, true, false));
+    }
 
     #[test]
     fn a_real_resize_owns_the_height_until_automatic_mode_is_restored() {

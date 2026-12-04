@@ -120,7 +120,7 @@ export function buildProviderShareRows(
     if (!definition) continue;
     const source = definition.source;
     if (source.kind === 'quota' || source.kind === 'quotaOrValue') {
-      const quota = snapshot.quotas.find((item) => item.id === source.sourceId);
+      const quota = catalog.currentQuota(snapshot, definition, now);
       if (quota) {
         rows.push(quotaShareRow(quota, settings, now));
       } else if (source.kind === 'quotaOrValue') {

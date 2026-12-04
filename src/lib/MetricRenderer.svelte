@@ -1,31 +1,44 @@
 <script lang="ts">
   import { usageSourceNote, type ProviderCatalogIndex } from './metrics';
   import { creditHistory, usagePeriod, usagePeriodLabel } from './costDisplay';
+  import QuotaHistoryTrigger from './QuotaHistoryTrigger.svelte';
   import QuotaMetric from './QuotaMetric.svelte';
   import StatusMetric from './StatusMetric.svelte';
   import UsageMetric from './UsageMetric.svelte';
   import UsageTrend from './UsageTrend.svelte';
   import ValueMetric from './ValueMetric.svelte';
-  import type { AppSettings, MetricLayout, ProviderSnapshot } from './types';
+  import type { AppSettings, MetricLayout, ProviderSnapshot, WeeklyQuotaCycle } from './types';
 
   interface Props {
     layout: MetricLayout;
     snapshot: ProviderSnapshot;
+    weeklyQuotaHistory?: WeeklyQuotaCycle[];
+    resetCreditGeneration?: number;
     settings: AppSettings;
     now: number;
     catalog: ProviderCatalogIndex;
     onSettingsChange: (settings: AppSettings) => void;
   }
-  let { layout, snapshot, settings, now, catalog, onSettingsChange }: Props = $props();
+  let {
+    layout,
+    snapshot,
+    weeklyQuotaHistory,
+    resetCreditGeneration,
+    settings,
+    now,
+    catalog,
+    onSettingsChange,
+  }: Props = $props();
   const credits = $derived(
     snapshot.usage.creditUsage != null && settings.costDisplay === 'codexCredits',
   );
   const usage = $derived(credits ? creditHistory(snapshot.usage) : snapshot.usage);
   const definition = $derived(catalog.metric(layout.id));
-  const quota = $derived.by(() => {
+  const quota = $derived(catalog.currentQuota(snapshot, definition, now));
+  const quotaHistory = $derived.by(() => {
     const source = definition?.source;
     if (source?.kind !== 'quota' && source?.kind !== 'quotaOrValue') return undefined;
-    return snapshot.quotas.find((item) => item.id === source.sourceId);
+    return weeklyQuotaHistory?.filter((entry) => entry.quotaId === source.sourceId);
   });
   const isSessionWindow = $derived(
     (definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue') &&
@@ -78,10 +91,13 @@
         resetDisplay: settings.resetDisplay === 'countdown' ? 'exact' : 'countdown',
       })}
   />
-{:else if definition?.source.kind === 'quotaOrValue' && valueMetric}
+{:else if definition?.source.kind === 'value' || (definition?.source.kind === 'quotaOrValue' && valueMetric)}
   <ValueMetric
     label={definition.label}
     metric={valueMetric}
+    resetCreditGeneration={valueMetric?.id === 'rateLimitResets'
+      ? resetCreditGeneration
+      : undefined}
     {now}
     resetDisplay={settings.resetDisplay}
     timeFormat={settings.timeFormat}
@@ -96,7 +112,6 @@
         aria-label={`${definition.label} used`}
         aria-valuemin="0"
         aria-valuemax="100"
-        aria-valuenow="0"
       ></div>
     </div>
     <div class="metric__reading"><span>No data</span><span>Reset unavailable</span></div>
@@ -107,12 +122,12 @@
   <StatusMetric label={definition.label} metric={statusMetric} />
 {:else if definition?.source.kind === 'usage'}
   <UsageMetric label={usageLabel} {period} {cycles} {credits} />
-{:else if definition?.source.kind === 'value'}
-  <ValueMetric
+{/if}
+
+{#if definition && quotaHistory?.length}
+  <QuotaHistoryTrigger
     label={definition.label}
-    metric={valueMetric}
-    {now}
-    resetDisplay={settings.resetDisplay}
+    entries={quotaHistory}
     timeFormat={settings.timeFormat}
   />
 {/if}

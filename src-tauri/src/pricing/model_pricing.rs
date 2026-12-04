@@ -49,7 +49,7 @@ impl ModelPricing {
         apply_long_context_rates: bool,
         timestamp: chrono::DateTime<chrono::Utc>,
     ) -> Option<f64> {
-        let list_cost = self.estimated_cost_dollars(model, tokens, apply_long_context_rates)?;
+        let cost = self.estimated_cost(model, tokens, apply_long_context_rates, Some(timestamp))?;
         // Midnight Pacific on 2027-03-01 is 08:00 UTC.
         const GPT_62_ULTRAFAST_LIST_START: i64 = 1_803_888_000;
         if timestamp.timestamp() < GPT_62_ULTRAFAST_LIST_START
@@ -63,20 +63,31 @@ impl ModelPricing {
             let ultrafast = tokens.speed == RequestSpeed::Ultrafast
                 || (tokens.speed == RequestSpeed::Standard && canonical.ends_with("-ultrafast"));
             if ultrafast && matches!(base, "gpt-6.2-astra" | "gpt-6.2-sol") {
-                return Some(list_cost * (3.0 / 6.0));
+                return Some(cost * (3.0 / 6.0));
             }
         }
-        Some(list_cost)
+        Some(cost)
     }
 
+    #[cfg(test)]
     pub fn estimated_cost_dollars(
         &self,
         model: &str,
         tokens: TokenBreakdown,
         apply_long_context_rates: bool,
     ) -> Option<f64> {
+        self.estimated_cost(model, tokens, apply_long_context_rates, None)
+    }
+
+    fn estimated_cost(
+        &self,
+        model: &str,
+        tokens: TokenBreakdown,
+        apply_long_context_rates: bool,
+        timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<f64> {
         if self.codex_credit_mode {
-            return super::codex_credits::equivalent_usd(self, model, tokens);
+            return super::codex_credits::equivalent_usd_at(self, model, tokens, timestamp);
         }
         let canonical = self.supplement.canonical_name(model).unwrap_or(model);
         if canonical.ends_with("-ultrafast") {
@@ -99,6 +110,9 @@ impl ModelPricing {
         } else {
             rate_model
         })?;
+        if let Some(timestamp) = timestamp {
+            rates = Self::api_rates_at(rate_model, rates, timestamp);
+        }
         if rates.fast_multiplier == 1.0
             && !rate_model.ends_with("-fast")
             && !rate_model.ends_with("-ultrafast")
@@ -106,6 +120,51 @@ impl ModelPricing {
             rates.fast_multiplier = self.supplement.fast_multiplier(rate_model).unwrap_or(1.0);
         }
         rates.cost_dollars(tokens, apply_long_context_rates)
+    }
+
+    pub(crate) fn api_rates_at(
+        model: &str,
+        mut rates: ModelRates,
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> ModelRates {
+        use super::codex_credits::{LUNA_TERRA_PRICE_CUT, SOL_PROMOTION_START};
+
+        let base = model.strip_suffix("-fast").unwrap_or(model);
+        if !matches!(base, "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra") {
+            return rates;
+        }
+        // OpenAI publishes calendar dates; estimate by the UTC day.
+        let date = timestamp.date_naive();
+        const SOL_LIST_RESUMES: chrono::NaiveDate =
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let (input_factor, output_factor) = match base {
+            // https://developers.openai.com/api/docs/changelog
+            "gpt-5.6-sol" if (SOL_PROMOTION_START..SOL_LIST_RESUMES).contains(&date) => {
+                (4.0 / 5.0, 20.0 / 30.0)
+            }
+            // https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/
+            "gpt-5.6-luna" if date < LUNA_TERRA_PRICE_CUT => (5.0, 5.0),
+            "gpt-5.6-terra" if date < LUNA_TERRA_PRICE_CUT => (1.25, 1.25),
+            _ => return rates,
+        };
+        rates.input_per_million *= input_factor;
+        rates.cache_read_per_million *= input_factor;
+        rates.cache_write_per_million *= input_factor;
+        rates.output_per_million *= output_factor;
+        for rate in [
+            &mut rates.input_above_200k_per_million,
+            &mut rates.cache_read_above_200k_per_million,
+            &mut rates.cache_write_above_200k_per_million,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *rate *= input_factor;
+        }
+        if let Some(rate) = &mut rates.output_above_200k_per_million {
+            *rate *= output_factor;
+        }
+        rates
     }
 
     /// Returns the stable display family used for provider exports that contain one slug per model

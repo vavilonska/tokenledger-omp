@@ -1,3 +1,4 @@
+import { isQuotaResetElapsed } from './pacing';
 import type {
   MetricDefinition,
   ProviderCatalog,
@@ -7,6 +8,7 @@ import type {
 
 export class ProviderCatalogIndex {
   readonly providers: ProviderDefinition[];
+  readonly resetQuotas: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly #providersById: Map<string, ProviderDefinition>;
   readonly #metricsById: Map<string, MetricDefinition>;
   readonly #apiKeyProviderIds: Set<string>;
@@ -16,6 +18,8 @@ export class ProviderCatalogIndex {
     this.#providersById = new Map();
     this.#metricsById = new Map();
     this.#apiKeyProviderIds = new Set(catalog.apiKeyProviderIds ?? []);
+    const resetQuotas = new Map<string, Map<string, string>>();
+    this.resetQuotas = resetQuotas;
 
     for (const provider of catalog.providers) {
       if (this.#providersById.has(provider.id)) {
@@ -27,6 +31,17 @@ export class ProviderCatalogIndex {
           throw new Error(`Duplicate metric definition: ${metric.id}`);
         }
         this.#metricsById.set(metric.id, metric);
+        if (
+          metric.quotaReset &&
+          (metric.source.kind === 'quota' || metric.source.kind === 'quotaOrValue')
+        ) {
+          let quotas = resetQuotas.get(provider.id);
+          if (!quotas) {
+            quotas = new Map();
+            resetQuotas.set(provider.id, quotas);
+          }
+          quotas.set(metric.source.sourceId, metric.id);
+        }
       }
     }
   }
@@ -37,6 +52,16 @@ export class ProviderCatalogIndex {
 
   metric(id: string) {
     return this.#metricsById.get(id);
+  }
+
+  currentQuota(snapshot: ProviderSnapshot, definition: MetricDefinition | undefined, now: number) {
+    const source = definition?.source;
+    if (source?.kind !== 'quota' && source?.kind !== 'quotaOrValue') return undefined;
+    return snapshot.quotas.find(
+      (quota) =>
+        quota.id === source.sourceId &&
+        (!definition?.quotaReset || !isQuotaResetElapsed(quota.resetsAt, now)),
+    );
   }
 
   displayName(id: string, providerNames?: Record<string, string>) {

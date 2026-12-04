@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::{
-    models::{AppSettings, DailyUsage, ProviderSnapshot, ResetCycleUsage},
+    models::{AppSettings, DailyUsage, ProviderSnapshot, ResetCycleUsage, WeeklyQuotaCycle},
     providers::CacheIdentity,
 };
 
@@ -127,6 +127,10 @@ impl Storage {
                payload TEXT NOT NULL,
                updated_at TEXT NOT NULL,
                PRIMARY KEY(provider_id, identity_key, window_id, cycle_key)
+             );
+             CREATE TABLE IF NOT EXISTS antigravity_quota_history (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               payload TEXT NOT NULL
              );",
         )?;
         {
@@ -257,6 +261,37 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn load_antigravity_quota_history(
+        &self,
+    ) -> Result<Vec<WeeklyQuotaCycle>, StorageError> {
+        let payload: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT payload FROM antigravity_quota_history WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| serde_json::from_str(&payload))
+            .transpose()
+            .map(|cycles| cycles.unwrap_or_default())
+            .map_err(StorageError::from)
+    }
+
+    pub(crate) fn save_antigravity_quota_history(
+        &self,
+        cycles: &[WeeklyQuotaCycle],
+    ) -> Result<(), StorageError> {
+        let payload = serde_json::to_string(cycles)?;
+        self.connection()?.execute(
+            "INSERT INTO antigravity_quota_history (id, payload) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            [payload],
+        )?;
+        Ok(())
+    }
+
     /// Compact usage facts only; callers must never pass transcript or credential payloads.
     /// An event stays with its first observed account even when a shared log is rescanned.
     pub fn record_usage_events<T: serde::Serialize>(
@@ -267,9 +302,69 @@ impl Storage {
         events: &[T],
         event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
     ) -> Result<(), StorageError> {
+        self.write_usage_events(
+            provider_id,
+            identity_key,
+            schema_version,
+            events,
+            event_key,
+            None::<fn(&T, &str) -> Result<Option<T>, serde_json::Error>>,
+        )
+    }
+
+    /// Merge source evidence with the existing fact for the same event and account.
+    /// The merge receives (incoming, retained); `None` keeps the incoming fact.
+    pub(crate) fn record_usage_events_merged<T>(
+        &self,
+        provider_id: &str,
+        identity_key: &str,
+        schema_version: u8,
+        events: &[T],
+        event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
+        merge: impl Fn(&T, &T) -> Option<T>,
+    ) -> Result<(), StorageError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        self.write_usage_events(
+            provider_id,
+            identity_key,
+            schema_version,
+            events,
+            event_key,
+            Some(|incoming: &T, json: &str| {
+                let retained = serde_json::from_str(json)?;
+                Ok(merge(incoming, &retained))
+            }),
+        )
+    }
+
+    fn write_usage_events<T: serde::Serialize>(
+        &self,
+        provider_id: &str,
+        identity_key: &str,
+        schema_version: u8,
+        events: &[T],
+        event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
+        merge: Option<impl Fn(&T, &str) -> Result<Option<T>, serde_json::Error>>,
+    ) -> Result<(), StorageError> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         {
+            let mut lookup = merge
+                .map(|merge| {
+                    transaction
+                        .prepare(
+                            "SELECT event_json FROM local_usage_events
+                             WHERE provider_id = ?1 AND event_key = ?2
+                               AND identity_key = ?3 AND schema_version = ?4",
+                        )
+                        .map(|lookup| (lookup, merge))
+                })
+                .transpose()?;
             let mut statement = transaction.prepare(
                 "INSERT INTO local_usage_events
                    (provider_id, event_key, identity_key, schema_version, event_json)
@@ -282,12 +377,27 @@ impl Storage {
                      OR local_usage_events.event_json != excluded.event_json)",
             )?;
             for event in events {
+                let key = event_key(event)?;
+                let merged = if let Some((lookup, merge)) = &mut lookup {
+                    let prior: Option<String> = lookup
+                        .query_row(
+                            params![provider_id, key, identity_key, schema_version],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match prior {
+                        Some(json) => merge(event, &json)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 statement.execute(params![
                     provider_id,
-                    event_key(event)?,
+                    key,
                     identity_key,
                     schema_version,
-                    serde_json::to_string(event)?
+                    serde_json::to_string(merged.as_ref().unwrap_or(event))?
                 ])?;
             }
         }
@@ -988,6 +1098,39 @@ mod tests {
         QuotaFormat, QuotaWindow, ResetCycleUsage, UsageHistory, UsagePeriod,
     };
     use crate::providers::CacheIdentity;
+
+    #[test]
+    fn retained_usage_evidence_cannot_merge_across_accounts_or_schemas() {
+        use serde_json::{json, Value};
+
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("usage.db")).unwrap();
+        let original = json!({"id":"event","exact":0.5});
+        let weak = json!({"id":"event","exact":null});
+        let key = |event: &Value| Ok(event["id"].as_str().unwrap().to_owned());
+        let merge = |_: &Value, retained: &Value| Some(retained.clone());
+        storage
+            .record_usage_events("pi", "a", 1, std::slice::from_ref(&original), key)
+            .unwrap();
+        storage
+            .record_usage_events_merged("pi", "b", 1, std::slice::from_ref(&weak), key, merge)
+            .unwrap();
+        assert!(storage
+            .load_usage_events::<Value>("pi", "b", 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage.load_usage_events::<Value>("pi", "a", 1).unwrap(),
+            [original]
+        );
+        storage
+            .record_usage_events_merged("pi", "a", 2, std::slice::from_ref(&weak), key, merge)
+            .unwrap();
+        assert_eq!(
+            storage.load_usage_events::<Value>("pi", "a", 2).unwrap(),
+            [weak]
+        );
+    }
 
     #[test]
     fn reconciliation_rolls_back_rekey_if_a_later_write_fails() {

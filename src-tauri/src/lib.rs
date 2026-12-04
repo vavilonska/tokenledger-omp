@@ -1,6 +1,7 @@
 mod child_process;
 mod commands;
 mod desktop_integration;
+mod detail_popover;
 mod hashing;
 mod localization;
 mod logging;
@@ -37,7 +38,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    App, AppHandle, Emitter, Manager,
+    App, AppHandle, Manager,
 };
 #[cfg(not(target_os = "linux"))]
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
@@ -56,8 +57,8 @@ use crate::{
     },
     storage::Storage,
     window::{
-        handle_window_event, open_screen, show_main_window, toggle_main_window, PanelResizeSession,
-        MAIN_WINDOW,
+        emit_main, handle_window_event, open_screen, show_main_window, toggle_main_window,
+        PanelResizeSession, MAIN_WINDOW,
     },
 };
 
@@ -241,7 +242,7 @@ fn apply_linux_tray_fallback(app: &AppHandle) {
 
     let settings = app.state::<Arc<SettingsService>>();
     let state = commands::settings::settings_view_state(app, settings.inner().as_ref());
-    let _ = app.emit("settings-state", state);
+    emit_main(app, "settings-state", state);
 }
 
 #[cfg(target_os = "linux")]
@@ -309,7 +310,8 @@ fn spawn_startup_credential_detection(
             &outcome.settings,
             settings.registry(),
         );
-        let _ = app.emit(
+        emit_main(
+            &app,
             "settings-state",
             commands::settings::settings_view_state(&app, &settings),
         );
@@ -323,12 +325,12 @@ fn spawn_startup_credential_detection(
                 &outcome.newly_enabled_provider_ids,
                 true,
                 move |state| {
-                    let _ = progress_app.emit("usage-state", state);
+                    emit_main(&progress_app, "usage-state", state);
                 },
             )
             .await;
         let state = service.state();
-        let _ = app.emit("usage-state", &state);
+        emit_main(&app, "usage-state", &state);
         notifications::finish_refresh(&app, &state, &settings, &notifications);
     });
 }
@@ -426,6 +428,7 @@ pub fn run() {
             None,
         ))
         .manage(PopupDismissGuard::default())
+        .manage(detail_popover::DetailPopover::default())
         .manage(updates::UpdateCoordinator::default())
         .setup(|app| {
             logging::init(logging::default_log_path(), models::LogLevel::Info);
@@ -567,37 +570,57 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::bootstrap::get_bootstrap_state,
-            commands::provider::open_provider_link,
-            commands::provider::get_provider_api_key_state,
-            commands::provider::save_provider_api_key,
-            commands::provider::delete_provider_api_key,
-            commands::usage::refresh_usage,
-            commands::usage::refresh_provider_usage,
-            commands::usage::claim_codex_reset_credit,
-            commands::settings::get_app_settings,
-            commands::settings::save_app_settings,
-            commands::settings::reset_customization,
-            commands::settings::reset_all_settings,
-            commands::settings::reset_provider_customization,
-            commands::settings::request_notification_permission,
-            commands::settings::open_notification_settings,
-            commands::settings::get_log_path,
-            commands::settings::open_log_folder,
-            commands::window::dismiss_main_window,
-            commands::window::get_panel_resize_edge,
-            commands::window::get_panel_height_mode,
-            commands::window::fit_panel_to_content,
-            commands::window::set_panel_height_automatic,
-            commands::window::set_panel_height_manual,
-            commands::window::begin_panel_resize,
-            commands::window::lock_panel_resize_axis,
-            commands::window::quit_app,
-            updates::check_for_updates,
-            updates::install_update,
-            updates::open_update_page
-        ])
+        .invoke_handler(|invoke| {
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                commands::bootstrap::get_bootstrap_state,
+                commands::provider::open_provider_link,
+                commands::provider::get_provider_api_key_state,
+                commands::provider::save_provider_api_key,
+                commands::provider::delete_provider_api_key,
+                commands::usage::refresh_usage,
+                commands::usage::refresh_provider_usage,
+                commands::usage::claim_codex_reset_credit,
+                commands::usage::detail_claim_codex_reset_credit,
+                commands::settings::get_app_settings,
+                commands::settings::save_app_settings,
+                commands::settings::reset_customization,
+                commands::settings::reset_all_settings,
+                commands::settings::reset_provider_customization,
+                commands::settings::request_notification_permission,
+                commands::settings::open_notification_settings,
+                commands::settings::get_log_path,
+                commands::settings::open_log_folder,
+                commands::window::dismiss_main_window,
+                commands::window::get_panel_resize_edge,
+                commands::window::get_panel_height_mode,
+                commands::window::fit_panel_to_content,
+                commands::window::set_panel_height_automatic,
+                commands::window::set_panel_height_manual,
+                commands::window::begin_panel_resize,
+                commands::window::lock_panel_resize_axis,
+                commands::window::quit_app,
+                detail_popover::detail_open,
+                detail_popover::detail_close,
+                detail_popover::detail_ready,
+                detail_popover::detail_resize,
+                detail_popover::detail_interaction,
+                updates::check_for_updates,
+                updates::install_update,
+                updates::open_update_page
+            ];
+
+            // Capabilities restrict plugin commands; custom commands need a webview check.
+            if !detail_popover::can_invoke(
+                invoke.message.webview_ref().label(),
+                invoke.message.command(),
+            ) {
+                invoke
+                    .resolver
+                    .reject("This command is unavailable in this window.");
+                return true;
+            }
+            handler(invoke)
+        })
         .on_window_event(handle_window_event)
         .run(tauri::generate_context!())
         .expect("error while running TokenLedger OMP");

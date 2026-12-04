@@ -2,11 +2,14 @@ import fs from 'node:fs';
 
 const root = new URL('../../', import.meta.url);
 const backend = fs.readFileSync(new URL('src/lib/backend.ts', root), 'utf8');
+const detailPopover = fs.readFileSync(new URL('src/lib/detailPopoverProtocol.ts', root), 'utf8');
 const application = fs.readFileSync(new URL('src-tauri/src/lib.rs', root), 'utf8');
 const invokedCommands = new Set(
-  [...backend.matchAll(/invoke(?:<[^>]+>)?\(\s*'([^']+)'/g)].map((match) => match[1]),
+  [...`${backend}\n${detailPopover}`.matchAll(/invoke(?:<[^>]+>)?\(\s*'([^']+)'/g)].map(
+    (match) => match[1],
+  ),
 );
-const handlerBlock = application.match(/invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\)/);
+const handlerBlock = application.match(/tauri::generate_handler!\[([\s\S]*?)\]/);
 if (!handlerBlock) {
   throw new Error('Could not find the Tauri invoke handler registration.');
 }

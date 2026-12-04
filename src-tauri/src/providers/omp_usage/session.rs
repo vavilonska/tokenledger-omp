@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::pricing::RequestSpeed;
 
 mod speed;
-use speed::{resolve_speed, RecordedCost, SpeedEvidence};
+use speed::{historical_codex_speed, resolve_speed, RecordedCost, SpeedEvidence};
 
 #[cfg(test)]
 mod regression;
@@ -54,6 +54,9 @@ pub(super) struct SessionUsageEvent {
     pub(super) recorded_cost: Option<RecordedCost>,
     #[serde(default)]
     pub(super) speed_evidence: Option<SpeedEvidence>,
+    /// Replay requires proof from the raw journal: legacy `speed: null` can hide a tier conflict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cost_recovery_allowed: bool,
     /// Original independent orchestration buckets; input/output/cache_read above already include them.
     #[serde(default)]
     pub(super) orchestration: Option<OrchestrationUsage>,
@@ -61,7 +64,32 @@ pub(super) struct SessionUsageEvent {
 
 impl SessionUsageEvent {
     pub(super) fn has_complete_usage(&self) -> bool {
-        !self.incomplete_cache_write && self.orchestration.as_ref().is_none_or(|usage| usage.valid)
+        !self.incomplete_cache_write
+            && self.orchestration.as_ref().is_none_or(|usage| usage.valid)
+            && checked_bucket_total(self.token_buckets()) == Some(self.total)
+    }
+
+    fn token_buckets(&self) -> [u64; 4] {
+        [self.input, self.output, self.cache_read, self.cache_write]
+    }
+
+    pub(super) fn recover_retained_speed(&mut self) {
+        if self.speed.is_some()
+            || !self.cost_recovery_allowed
+            || self.inherited_from_fork != Some(false)
+            || self.cache_usage.is_none()
+            || !self.has_complete_usage()
+        {
+            return;
+        }
+        if let Some(speed) = self
+            .recorded_cost
+            .as_ref()
+            .and_then(|cost| historical_codex_speed(&self.model, self.token_buckets(), cost))
+        {
+            self.speed = Some(speed);
+            self.speed_evidence = Some(SpeedEvidence::HistoricalCodexCost);
+        }
     }
 
     pub(super) fn is_image_usage(&self) -> bool {
@@ -71,6 +99,10 @@ impl SessionUsageEvent {
             &self.model,
         )
     }
+}
+
+fn checked_bucket_total(buckets: [u64; 4]) -> Option<u64> {
+    buckets.into_iter().try_fold(0_u64, u64::checked_add)
 }
 
 fn is_image_usage(entry_kind: Option<&str>, purpose: Option<&str>, model: &str) -> bool {
@@ -161,13 +193,17 @@ pub(super) fn parse_jsonl(content: &str) -> Vec<SessionUsageEvent> {
     parse_session_usage(content, false)
 }
 
-pub(super) fn parse_session_usage(content: &str, exclude_image_usage: bool) -> Vec<SessionUsageEvent> {
+pub(super) fn parse_session_usage(
+    content: &str,
+    exclude_image_usage: bool,
+) -> Vec<SessionUsageEvent> {
     let mut events = Vec::new();
     let mut has_header = false;
     let mut session_id = None;
     let mut parent_session = false;
     let mut session_started_at = None;
-    let mut branch_tiers = HashMap::<String, Option<RequestSpeed>>::new();
+    // Absent branch evidence permits inference; a present but invalid setting does not.
+    let mut branch_tiers = HashMap::<String, Option<Option<RequestSpeed>>>::new();
 
     for line in content.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -196,14 +232,14 @@ pub(super) fn parse_session_usage(content: &str, exclude_image_usage: bool) -> V
             .copied()
             .flatten();
         let branch_tier = if entry_type == Some("service_tier_change") {
-            match entry.get("serviceTier") {
+            Some(match entry.get("serviceTier") {
                 Some(Value::Null) => Some(RequestSpeed::Standard),
                 Some(Value::Object(tiers)) if !tiers.contains_key("openai") => {
                     Some(RequestSpeed::Standard)
                 }
                 Some(value) => speed::explicit_tier(value),
                 None => None,
-            }
+            })
         } else {
             inherited_tier
         };
@@ -280,35 +316,24 @@ pub(super) fn parse_session_usage(content: &str, exclude_image_usage: bool) -> V
                 || cache_write_1h
                     .checked_add(cache_write_12h)
                     .is_none_or(|long| long > cache_write);
-        let complete_usage = orchestration_complete && !incomplete_cache_write;
+        // A usable reported total stays authoritative for token display, not pricing.
         let total = usage
             .get("totalTokens")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| {
-                input
-                    .saturating_add(output)
-                    .saturating_add(cache_read)
-                    .saturating_add(cache_write)
+                checked_bucket_total([input, output, cache_read, cache_write]).unwrap_or(u64::MAX)
             });
-        let recorded_cost = usage.get("cost").and_then(RecordedCost::from_value);
-        let (speed, speed_evidence) = resolve_speed(
-            message,
-            entry_type == Some("message"),
-            branch_tier,
-            model,
-            [input, output, cache_read, cache_write],
-            recorded_cost.as_ref().filter(|_| complete_usage),
-            usage,
-        );
-        let cache_usage = (complete_usage
-            && ["input", "cacheRead", "cacheWrite"]
-                .iter()
-                .all(|key| usage.get(*key).and_then(Value::as_u64).is_some()))
-        .then_some((
-            cache_read,
-            input.saturating_add(cache_read).saturating_add(cache_write),
-        ));
-        events.push(SessionUsageEvent {
+        let cache_usage = (|| {
+            usage.get("input")?.as_u64()?;
+            usage.get("cacheRead")?.as_u64()?;
+            usage.get("cacheWrite")?.as_u64()?;
+            if !orchestration_complete || incomplete_cache_write {
+                return None;
+            }
+            let prompt = input.checked_add(cache_read)?.checked_add(cache_write)?;
+            Some((cache_read, prompt))
+        })();
+        let mut event = SessionUsageEvent {
             cache_usage,
             session_id: session_id.clone(),
             inherited_from_fork: if parent_session {
@@ -337,13 +362,33 @@ pub(super) fn parse_session_usage(content: &str, exclude_image_usage: bool) -> V
             cache_write_12h,
             incomplete_cache_write,
             total,
-            speed,
+            speed: None,
             entry_kind: entry_type.map(str::to_owned),
             purpose: purpose.map(str::to_owned),
-            recorded_cost,
-            speed_evidence,
+            recorded_cost: usage.get("cost").and_then(RecordedCost::from_value),
+            speed_evidence: None,
+            cost_recovery_allowed: false,
             orchestration,
-        });
+        };
+        let (speed, speed_evidence, tier_blocks_recovery) = resolve_speed(
+            message,
+            entry_type == Some("message"),
+            branch_tier,
+            model,
+            event.token_buckets(),
+            event
+                .recorded_cost
+                .as_ref()
+                .filter(|_| event.has_complete_usage()),
+            usage,
+        );
+        event.speed = speed;
+        event.speed_evidence = speed_evidence;
+        event.cost_recovery_allowed = !tier_blocks_recovery
+            && ["input", "output", "cacheRead", "cacheWrite"]
+                .into_iter()
+                .all(|key| usage.get(key).and_then(Value::as_u64).is_some());
+        events.push(event);
     }
     events
 }

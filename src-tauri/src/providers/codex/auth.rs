@@ -115,6 +115,18 @@ impl CodexAuthState {
             })
     }
 
+    #[cfg(test)]
+    pub(super) fn synthetic(access_token: &str, account_id: Option<&str>) -> Self {
+        Self {
+            source: AuthSource::File(PathBuf::new()),
+            document: Value::Null,
+            access_token: access_token.to_owned(),
+            refresh_token: None,
+            account_id: account_id.map(str::to_owned),
+            last_refresh: None,
+        }
+    }
+
     pub fn reload(&self) -> Result<Self, CodexError> {
         match &self.source {
             AuthSource::File(path) => load_from_path(path),

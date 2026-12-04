@@ -1,19 +1,26 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::{
     models::{
-        MetricSource, ProviderErrorKind, ProviderSnapshot, ProviderViewState, SnapshotSource,
+        MetricSource, ProviderDefinition, ProviderErrorKind, ProviderSnapshot, ProviderViewState,
+        SnapshotSource, WeeklyQuotaCycle,
     },
     policy::{
         FAILURE_RETRY_BACKOFF, LOW_CODEX_WEEKLY_REFRESH_INTERVAL, REFRESH_INTERVAL, STALE_AFTER,
     },
-    providers::{ProviderError, ProviderRefresh, ProviderRegistry},
+    providers::{
+        antigravity::observe_weekly_quotas, codex::ResetCreditSubject, ProviderError,
+        ProviderRefresh, ProviderRegistry,
+    },
     settings::SettingsService,
     storage::Storage,
 };
@@ -35,8 +42,10 @@ pub struct ProviderService {
     registry: Arc<ProviderRegistry>,
     storage: Arc<Storage>,
     states: RwLock<BTreeMap<String, ProviderViewState>>,
+    reset_credit_generation: AtomicU64,
     refresh_flights: HashMap<String, Arc<RefreshFlight>>,
     last_live_refresh: Mutex<HashMap<String, Instant>>,
+    antigravity_quota_cycles: Mutex<Vec<WeeklyQuotaCycle>>,
     last_failed_refresh: Mutex<HashMap<String, Instant>>,
     last_full_refresh_at: RwLock<Option<chrono::DateTime<Utc>>>,
     refresh_schedule_changed: tokio::sync::watch::Sender<()>,
@@ -107,13 +116,28 @@ impl ProviderService {
             refresh_flights.insert(id, Arc::new(RefreshFlight::new()));
         }
         let (refresh_schedule_changed, _) = tokio::sync::watch::channel(());
+        let antigravity_quota_cycles = if states.contains_key("antigravity") {
+            storage
+                .load_antigravity_quota_history()
+                .unwrap_or_else(|error| {
+                    crate::app_warn!(
+                        "cache",
+                        "Antigravity quota history could not be loaded: {error}"
+                    );
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
         Self {
             registry,
             storage,
             states: RwLock::new(states),
+            reset_credit_generation: AtomicU64::new(1),
             refresh_flights,
             last_live_refresh: Mutex::new(HashMap::new()),
             last_failed_refresh: Mutex::new(HashMap::new()),
+            antigravity_quota_cycles: Mutex::new(antigravity_quota_cycles),
             last_full_refresh_at: RwLock::new(None),
             refresh_schedule_changed,
             refresh_timeout,
@@ -122,13 +146,17 @@ impl ProviderService {
     }
 
     pub fn state(&self) -> UsageViewState {
+        self.state_at(Utc::now())
+    }
+
+    fn state_at(&self, now: DateTime<Utc>) -> UsageViewState {
         let mut providers = self
             .states
             .read()
             .map(|value| value.clone())
             .unwrap_or_default();
-        for state in providers.values_mut() {
-            update_staleness_from_snapshot_age(state);
+        for (provider_id, state) in &mut providers {
+            self.update_snapshot_view(provider_id, state, now);
         }
         let last_full_refresh_at = self
             .last_full_refresh_at
@@ -141,9 +169,9 @@ impl ProviderService {
             .map(|settings| settings.enabled_provider_ids())
             .unwrap_or_else(|| providers.keys().cloned().collect());
         let next_refresh_at = self
-            .next_refresh_delay(&enabled_provider_ids)
+            .next_refresh_delay_at(&enabled_provider_ids, now)
             .and_then(|delay| chrono::Duration::from_std(delay).ok())
-            .map(|delay| Utc::now() + delay);
+            .map(|delay| now + delay);
         UsageViewState {
             providers,
             last_full_refresh_at,
@@ -163,18 +191,6 @@ impl ProviderService {
                 ..ProviderViewState::default()
             };
         };
-        if !force && self.is_fresh_this_session(provider_id) {
-            crate::app_debug!("refresh", "cache hit {provider_id}");
-            return self.provider_state(provider_id);
-        }
-        if !force && self.is_in_failure_backoff(provider_id) {
-            crate::app_debug!(
-                "refresh",
-                "backoff skip {provider_id} (failed <{}s ago)",
-                FAILURE_RETRY_BACKOFF.as_secs()
-            );
-            return self.provider_state(provider_id);
-        }
         let Some(flight) = self.refresh_flights.get(provider_id).cloned() else {
             return self.provider_state(provider_id);
         };
@@ -191,6 +207,22 @@ impl ProviderService {
                     ..self.provider_state(provider_id)
                 };
             };
+            // Check freshness under the flight lock: another due request may
+            // have completed just before this caller acquired it.
+            if !force && self.is_fresh_this_session(provider_id) {
+                drop(flight_state);
+                crate::app_debug!("refresh", "cache hit {provider_id}");
+                return self.provider_state(provider_id);
+            }
+            if !force && self.is_in_failure_backoff(provider_id) {
+                drop(flight_state);
+                crate::app_debug!(
+                    "refresh",
+                    "backoff skip {provider_id} (failed <{}s ago)",
+                    FAILURE_RETRY_BACKOFF.as_secs()
+                );
+                return self.provider_state(provider_id);
+            }
             if !flight_state.runner_active {
                 let generation = flight_state.completed_generation.saturating_add(1);
                 flight_state.runner_active = true;
@@ -460,8 +492,68 @@ impl ProviderService {
             .ok()
             .and_then(|states| states.get(provider_id).cloned())
             .unwrap_or_default();
-        update_staleness_from_snapshot_age(&mut state);
+        self.update_snapshot_view(provider_id, &mut state, Utc::now());
         state
+    }
+
+    pub(crate) fn codex_reset_subject(
+        &self,
+        generation: u64,
+        expiry: DateTime<Utc>,
+    ) -> Option<ResetCreditSubject> {
+        let states = self.states.read().ok()?;
+        let state = states.get("codex")?;
+        if state.reset_credit_generation != Some(generation) {
+            return None;
+        }
+        let metric = state
+            .snapshot
+            .as_ref()?
+            .value_metrics
+            .iter()
+            .find(|metric| metric.id == "rateLimitResets")?;
+        if metric.values.first()?.number > 0.0 && metric.expiries_at.contains(&expiry) {
+            state.reset_credit_subject.clone()
+        } else {
+            None
+        }
+    }
+
+    fn update_snapshot_view(
+        &self,
+        provider_id: &str,
+        state: &mut ProviderViewState,
+        now: DateTime<Utc>,
+    ) {
+        state.stale = state.snapshot.as_ref().is_some_and(|snapshot| {
+            now.signed_duration_since(snapshot.refreshed_at) >= STALE_AFTER
+        });
+        if let (Some(snapshot), Some(definition)) = (
+            state.snapshot.as_mut(),
+            self.registry.definition(provider_id),
+        ) {
+            snapshot.quotas.retain(|quota| {
+                quota.resets_at.is_none_or(|reset| reset > now)
+                    || !definition
+                        .metrics
+                        .iter()
+                        .any(|metric| metric.expires_quota(&quota.id))
+            });
+        }
+        if provider_id == "antigravity" {
+            if let Ok(cycles) = self.antigravity_quota_cycles.lock() {
+                state.weekly_quota_history = cycles
+                    .iter()
+                    .filter_map(|cycle| {
+                        let end = cycle.ended_at.unwrap_or(cycle.scheduled_reset_at);
+                        (end <= now).then(|| WeeklyQuotaCycle {
+                            ended_at: Some(end),
+                            ..cycle.clone()
+                        })
+                    })
+                    .collect();
+            }
+        }
     }
 
     fn apply_refresh_result(
@@ -507,9 +599,37 @@ impl ProviderService {
                 "The refreshed account state could not be saved.",
             ))
         } else {
-            result.map(|refresh| refresh.snapshot)
+            result
         };
+        if let ("antigravity", Ok(refresh)) = (provider_id, &result) {
+            if let Ok(mut cycles) = self.antigravity_quota_cycles.lock() {
+                if observe_weekly_quotas(&mut cycles, &refresh.snapshot) {
+                    if let Err(error) = self.storage.save_antigravity_quota_history(&cycles) {
+                        crate::app_warn!(
+                            "cache",
+                            "Antigravity quota history could not be saved: {error}"
+                        );
+                    }
+                }
+            }
+        }
         self.update_state(provider_id, |state| {
+            let result = result.map(|refresh| {
+                if provider_id == "codex" {
+                    let subject = refresh.reset_credit_subject;
+                    if state.reset_credit_subject != subject {
+                        state.reset_credit_generation = subject
+                            .as_ref()
+                            .map(|_| self.reset_credit_generation.fetch_add(1, Ordering::Relaxed));
+                        state.reset_credit_subject = subject;
+                    }
+                }
+                refresh.snapshot
+            });
+            if provider_id == "codex" && result.is_err() {
+                state.reset_credit_generation = None;
+                state.reset_credit_subject = None;
+            }
             merge_refresh_result(state, uses_snapshot_cache, result);
             if cache_error {
                 state.error = Some(
@@ -526,6 +646,14 @@ impl ProviderService {
     }
 
     pub fn next_refresh_delay(&self, provider_ids: &[String]) -> Option<Duration> {
+        self.next_refresh_delay_at(provider_ids, Utc::now())
+    }
+
+    fn next_refresh_delay_at(
+        &self,
+        provider_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Option<Duration> {
         provider_ids
             .iter()
             .filter(|provider_id| {
@@ -537,7 +665,7 @@ impl ProviderService {
                     })
             })
             .map(|provider_id| {
-                self.freshness_remaining(provider_id)
+                self.freshness_remaining(provider_id, now)
                     // Background failures keep the ordinary cadence; the service's
                     // shorter retry guard still applies to explicit non-forced calls.
                     .max(self.failure_retry_remaining(provider_id, REFRESH_INTERVAL))
@@ -545,19 +673,39 @@ impl ProviderService {
             .min()
     }
 
-    fn refresh_interval(&self, provider_id: &str, now: chrono::DateTime<Utc>) -> Duration {
-        self.states
-            .read()
-            .ok()
-            .and_then(|states| {
-                states
-                    .get(provider_id)
-                    .map(|state| refresh_interval_for_state(provider_id, state, now))
-            })
-            .unwrap_or(REFRESH_INTERVAL)
+    /// Expiry presentation must wake even while a background refresh is still in flight.
+    pub(crate) fn quota_expiry_schedule(
+        &self,
+        provider_ids: &[String],
+        after: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> (Vec<String>, Option<DateTime<Utc>>) {
+        let Ok(states) = self.states.read() else {
+            return (Vec::new(), None);
+        };
+        let mut due = Vec::new();
+        let mut next = None;
+        for id in provider_ids {
+            let mut expired = false;
+            let (Some(state), Some(definition)) = (states.get(id), self.registry.definition(id))
+            else {
+                continue;
+            };
+            for reset in quota_reset_deadlines(definition, state).filter(|reset| *reset > after) {
+                if reset <= now {
+                    expired = true;
+                } else {
+                    next = Some(next.map_or(reset, |current: DateTime<Utc>| current.min(reset)));
+                }
+            }
+            if expired {
+                due.push(id.clone());
+            }
+        }
+        (due, next)
     }
 
-    fn freshness_remaining(&self, provider_id: &str) -> Duration {
+    fn freshness_remaining(&self, provider_id: &str, now: DateTime<Utc>) -> Duration {
         let last_refresh = self
             .last_live_refresh
             .lock()
@@ -567,22 +715,32 @@ impl ProviderService {
             return Duration::ZERO;
         };
         let elapsed = last_refresh.elapsed();
-        let now = Utc::now();
-        let interval = self.refresh_interval(provider_id, now);
+        let Ok(states) = self.states.read() else {
+            return REFRESH_INTERVAL.saturating_sub(elapsed);
+        };
+        let Some(state) = states.get(provider_id) else {
+            return REFRESH_INTERVAL.saturating_sub(elapsed);
+        };
+        let interval = refresh_interval_for_state(provider_id, state, now);
         let remaining = interval.saturating_sub(elapsed);
         if interval == LOW_CODEX_WEEKLY_REFRESH_INTERVAL && !remaining.is_zero() {
             // A quota that expires before its next accelerated poll cannot
             // schedule that poll; report the same ordinary deadline the gate will use.
             let due_at = now + chrono::Duration::milliseconds(remaining.as_millis() as i64);
-            return self
-                .refresh_interval(provider_id, due_at)
-                .saturating_sub(elapsed);
+            return refresh_interval_for_state(provider_id, state, due_at).saturating_sub(elapsed);
+        }
+        if let Some(reset) = self
+            .registry
+            .definition(provider_id)
+            .and_then(|definition| quota_reset_deadlines(definition, state).min())
+        {
+            return remaining.min((reset - now).to_std().unwrap_or_default());
         }
         remaining
     }
 
     fn is_fresh_this_session(&self, provider_id: &str) -> bool {
-        !self.freshness_remaining(provider_id).is_zero()
+        !self.freshness_remaining(provider_id, Utc::now()).is_zero()
     }
 
     fn is_in_failure_backoff(&self, provider_id: &str) -> bool {
@@ -605,6 +763,28 @@ impl ProviderService {
             update(states.entry(provider_id.to_owned()).or_default());
         }
     }
+}
+
+fn quota_reset_deadlines<'a>(
+    definition: &'a ProviderDefinition,
+    state: &'a ProviderViewState,
+) -> impl Iterator<Item = DateTime<Utc>> + 'a {
+    state
+        .snapshot
+        .as_ref()
+        .filter(|_| state.source == SnapshotSource::Live)
+        .into_iter()
+        .flat_map(move |snapshot| {
+            snapshot.quotas.iter().filter_map(move |quota| {
+                quota.resets_at.filter(|reset| {
+                    *reset > snapshot.refreshed_at
+                        && definition
+                            .metrics
+                            .iter()
+                            .any(|metric| metric.expires_quota(&quota.id))
+                })
+            })
+        })
 }
 
 fn refresh_interval_for_state(
@@ -795,12 +975,6 @@ fn merge_refresh_result(
     state.refreshing = false;
 }
 
-fn update_staleness_from_snapshot_age(state: &mut ProviderViewState) {
-    state.stale = state.snapshot.as_ref().is_some_and(|snapshot| {
-        Utc::now().signed_duration_since(snapshot.refreshed_at) >= STALE_AFTER
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -812,7 +986,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
     use tempfile::tempdir;
 
     use super::{
@@ -820,14 +994,15 @@ mod tests {
     };
     use crate::{
         models::{
-            MetricDefinition, MetricSection, MetricSource, ProviderDefinition, ProviderErrorKind,
-            ProviderSnapshot, ProviderViewState, QuotaFormat, QuotaWindow, SnapshotSource,
-            StatusMetric, StatusTone, UsageHistory,
+            MetricDefinition, MetricSection, MetricSource, MetricValue, MetricValueKind,
+            ProviderDefinition, ProviderErrorKind, ProviderSnapshot, ProviderViewState,
+            QuotaFormat, QuotaWindow, SnapshotSource, StatusMetric, StatusTone, UsageHistory,
+            ValueMetric,
         },
-        policy::{FAILURE_RETRY_BACKOFF, STALE_AFTER},
+        policy::{FAILURE_RETRY_BACKOFF, REFRESH_INTERVAL, STALE_AFTER},
         providers::{
-            antigravity::AntigravityProvider, AccountRefresh, ProviderError, ProviderRefresh,
-            ProviderRegistry, UsageProvider,
+            antigravity::AntigravityProvider, codex::ResetCreditSubject, AccountRefresh,
+            ProviderError, ProviderRefresh, ProviderRegistry, UsageProvider,
         },
         settings::SettingsService,
         storage::Storage,
@@ -896,6 +1071,9 @@ mod tests {
 
     impl UsageProvider for GatedProvider {
         fn definition(&self) -> ProviderDefinition {
+            if self.id == "antigravity" {
+                return crate::providers::antigravity::definition();
+            }
             test_definition(self.id)
         }
 
@@ -989,6 +1167,7 @@ mod tests {
                     provider_id: "codex",
                     identity: self.identity.clone(),
                 }),
+                reset_credit_subject: None,
             })
         }
     }
@@ -1089,6 +1268,82 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_observation_is_bound_to_the_subject_that_produced_the_live_snapshot() {
+        let directory = tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
+        let registry = Arc::new(
+            ProviderRegistry::from_definitions(vec![crate::providers::codex::definition()])
+                .unwrap(),
+        );
+        let service = ProviderService::new(registry, storage);
+        let expiry = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let a = ResetCreditSubject::synthetic("fixture-account-a");
+        let b = ResetCreditSubject::synthetic("fixture-account-b");
+        let publish = |subject, expiries_at| {
+            let mut snapshot = test_snapshot("codex");
+            snapshot.value_metrics.push(ValueMetric {
+                id: "rateLimitResets".into(),
+                label: "Rate Limit Resets".into(),
+                values: vec![MetricValue {
+                    number: 1.0,
+                    kind: MetricValueKind::Count,
+                    label: None,
+                    estimated: false,
+                }],
+                expiries_at,
+            });
+            service.apply_refresh_result(
+                "codex",
+                false,
+                Ok(ProviderRefresh {
+                    snapshot,
+                    cache_identity: None,
+                    account: None,
+                    reset_credit_subject: subject,
+                }),
+            )
+        };
+        let mut first = publish(Some(a.clone()), vec![expiry]);
+        let old = first.reset_credit_generation.unwrap();
+        assert_eq!(service.codex_reset_subject(old, expiry), Some(a.clone()));
+        let serialized = serde_json::to_value(&first).unwrap();
+        first.reset_credit_subject = None;
+        assert_eq!(serialized, serde_json::to_value(&first).unwrap());
+
+        let same = publish(Some(a), vec![]);
+        assert_eq!(same.reset_credit_generation, Some(old));
+        assert_eq!(service.codex_reset_subject(old, expiry), None);
+
+        let switched = publish(Some(b.clone()), vec![expiry]);
+        let new = switched.reset_credit_generation.unwrap();
+        assert_ne!(old, new);
+        assert_eq!(service.codex_reset_subject(old, expiry), None);
+        assert_eq!(service.codex_reset_subject(new, expiry), Some(b));
+
+        let unknown = publish(None, vec![expiry]);
+        assert_eq!(unknown.reset_credit_generation, None);
+        assert_eq!(service.codex_reset_subject(new, expiry), None);
+
+        let restored = publish(
+            Some(ResetCreditSubject::synthetic("fixture-account-b")),
+            vec![expiry],
+        );
+        let restored_generation = restored.reset_credit_generation.unwrap();
+        assert_ne!(new, restored_generation);
+        let failed = service.apply_refresh_result(
+            "codex",
+            true,
+            Err(ProviderError::new(ProviderErrorKind::Network, "offline")),
+        );
+        assert_eq!(failed.snapshot, restored.snapshot);
+        assert_eq!(
+            service.codex_reset_subject(restored_generation, expiry),
+            None
+        );
+    }
+
+    #[test]
     fn antigravity_never_reuses_startup_or_failed_refresh_snapshots() {
         let directory = tempdir().unwrap();
         let storage =
@@ -1134,6 +1389,7 @@ mod tests {
                 snapshot: current.clone(),
                 cache_identity: None,
                 account: None,
+                reset_credit_subject: None,
             }),
         );
         assert_eq!(live.snapshot, Some(current));
@@ -1159,6 +1415,276 @@ mod tests {
         );
         assert_eq!(failed.error_kind, Some(ProviderErrorKind::LocalData));
         assert_eq!(storage.load_snapshot("antigravity").unwrap(), Some(old));
+    }
+
+    fn quota_observation(id: &str, hours: u64, used: f64, reset: DateTime<Utc>) -> QuotaWindow {
+        QuotaWindow {
+            id: id.into(),
+            label: id.into(),
+            used_percent: used,
+            resets_at: Some(reset),
+            period_seconds: hours * 3600,
+            format: QuotaFormat::Percent,
+            used_value: None,
+            limit_value: None,
+            unit: None,
+            estimated: false,
+            source_note: None,
+        }
+    }
+
+    #[test]
+    fn antigravity_weekly_quota_history_survives_early_reset_failure_and_restart() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("tokenledger-omp.db");
+        let registry = Arc::new(
+            ProviderRegistry::from_definitions(vec![
+                crate::providers::antigravity::definition(),
+                test_definition("fallback"),
+            ])
+            .unwrap(),
+        );
+        let service = ProviderService::new(
+            registry.clone(),
+            Arc::new(Storage::open(&database).unwrap()),
+        );
+        let beginning = "2026-01-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let observe = |at, gemini_reset, used, claude_reset| {
+            let mut snapshot = test_snapshot("antigravity");
+            snapshot.refreshed_at = at;
+            snapshot.quotas = vec![
+                quota_observation("geminiWeekly", 168, used, gemini_reset),
+                quota_observation("claudeWeekly", 168, 20.0, claude_reset),
+            ];
+            service.apply_refresh_result(
+                "antigravity",
+                false,
+                Ok(ProviderRefresh {
+                    snapshot,
+                    cache_identity: None,
+                    account: None,
+                    reset_credit_subject: None,
+                }),
+            );
+        };
+        let week = chrono::Duration::weeks(1);
+        let days = chrono::Duration::days;
+        let claude_reset = beginning + week;
+        observe(beginning + days(1), claude_reset, 25.0, claude_reset);
+        let jittered_reset = claude_reset + chrono::Duration::minutes(3);
+        observe(beginning + days(3), jittered_reset, 75.0, claude_reset);
+        let split = beginning + days(4);
+        let next_reset = split + week;
+        observe(split, next_reset, 10.0, claude_reset);
+        // A still-future replay cannot overwrite historical observations. It is
+        // still a fresh quota report, since the source and account are not attested.
+        let late_report = split + chrono::Duration::minutes(1);
+        observe(late_report, jittered_reset, 95.0, claude_reset);
+        let active = service
+            .state_at(late_report)
+            .providers
+            .remove("antigravity")
+            .unwrap();
+        assert_eq!(active.snapshot.unwrap().quotas[0].used_percent, 95.0);
+        assert_eq!(active.weekly_quota_history.len(), 1);
+        let first = &active.weekly_quota_history[0];
+        assert_eq!(first.started_at, beginning);
+        assert_eq!(first.scheduled_reset_at, jittered_reset);
+        assert_eq!(first.ended_at, Some(split));
+        assert_eq!(first.last_observed_at, beginning + days(3));
+        assert_eq!(first.last_observed_used_percent, 75.0);
+
+        let failed = service.apply_refresh_result(
+            "antigravity",
+            false,
+            Err(ProviderError::new(
+                ProviderErrorKind::LocalData,
+                "quota unavailable",
+            )),
+        );
+        assert!(failed.snapshot.is_none());
+        let after_failure = service.state_at(late_report);
+        let after_failure = &after_failure.providers["antigravity"];
+        assert_eq!(
+            after_failure.weekly_quota_history.as_slice(),
+            std::slice::from_ref(first)
+        );
+        assert_eq!(
+            serde_json::to_value(after_failure).unwrap()["weeklyQuotaHistory"][0],
+            serde_json::json!({
+                "quotaId": "geminiWeekly",
+                "startedAt": beginning,
+                "scheduledResetAt": jittered_reset,
+                "endedAt": split,
+                "lastObservedAt": beginning + days(3),
+                "lastObservedUsedPercent": 75.0,
+            })
+        );
+        drop(service);
+
+        let reopened = ProviderService::new(registry, Arc::new(Storage::open(&database).unwrap()));
+        let startup = reopened.state_at(late_report);
+        assert!(startup.providers["antigravity"].snapshot.is_none());
+        assert_eq!(
+            startup.providers["antigravity"]
+                .weekly_quota_history
+                .as_slice(),
+            std::slice::from_ref(first)
+        );
+        let after_reset = reopened.state_at(next_reset);
+        let history = &after_reset.providers["antigravity"].weekly_quota_history;
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].started_at, split);
+        assert_eq!(history[0].ended_at, Some(next_reset));
+        assert_eq!(history[0].last_observed_used_percent, 10.0);
+        assert!(history.contains(first));
+        assert!(history
+            .iter()
+            .any(|cycle| cycle.quota_id == "claudeWeekly" && cycle.ended_at == Some(claude_reset)));
+    }
+
+    #[test]
+    fn antigravity_quota_expiry_removes_only_due_buckets_and_bypasses_ordinary_freshness() {
+        let directory = tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
+        let registry = Arc::new(
+            ProviderRegistry::from_definitions(vec![
+                crate::providers::antigravity::definition(),
+                test_definition("fallback"),
+            ])
+            .unwrap(),
+        );
+        let service = ProviderService::new(registry, storage);
+        let now = Utc::now();
+        let session_reset = now + chrono::Duration::seconds(30);
+        let week_reset = now + chrono::Duration::seconds(60);
+        let mut snapshot = test_snapshot("antigravity");
+        snapshot.refreshed_at = now;
+        snapshot.quotas = vec![
+            quota_observation("geminiPro", 5, 25.0, session_reset),
+            quota_observation("geminiWeekly", 168, 50.0, week_reset),
+            quota_observation("claude", 5, 75.0, session_reset),
+        ];
+        snapshot.quotas[2].resets_at = None;
+        service.update_state("antigravity", |state| {
+            state.snapshot = Some(snapshot);
+            state.source = SnapshotSource::Live;
+        });
+        service
+            .last_live_refresh
+            .lock()
+            .unwrap()
+            .insert("antigravity".into(), Instant::now());
+        let ids = ["antigravity".into()];
+        assert_eq!(
+            service.next_refresh_delay_at(&ids, now),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            service.next_refresh_delay_at(&ids, session_reset),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            service.quota_expiry_schedule(&ids, now, session_reset),
+            (ids.to_vec(), Some(week_reset))
+        );
+        assert_eq!(
+            service.quota_expiry_schedule(&ids, session_reset, session_reset),
+            (Vec::new(), Some(week_reset))
+        );
+
+        let view = service.state_at(session_reset);
+        let snapshot = view.providers["antigravity"].snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.quotas[0].id, "geminiWeekly");
+        assert_eq!(snapshot.quotas[1].id, "claude");
+        assert_eq!(snapshot.quotas.len(), 2);
+        let view = service.state_at(week_reset);
+        let snapshot = view.providers["antigravity"].snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.quotas.len(), 1);
+        assert_eq!(snapshot.quotas[0].id, "claude");
+        assert!(service.freshness_remaining("antigravity", now) < REFRESH_INTERVAL);
+    }
+
+    #[test]
+    fn concurrent_antigravity_expiry_requests_share_one_non_forced_refresh() {
+        let directory = tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let registry = Arc::new(
+            ProviderRegistry::new(vec![
+                Arc::new(GatedProvider {
+                    id: "antigravity",
+                    calls: calls.clone(),
+                    active: Default::default(),
+                    maximum: Default::default(),
+                    gate: gate.clone(),
+                }) as Arc<dyn UsageProvider>,
+                Arc::new(SequenceProvider {
+                    id: "fallback",
+                    calls: Default::default(),
+                    failures_before_success: 0,
+                }),
+            ])
+            .unwrap(),
+        );
+        let service = Arc::new(ProviderService::new(registry, storage));
+        let now = Utc::now();
+        let mut snapshot = test_snapshot("antigravity");
+        snapshot.refreshed_at = now - chrono::Duration::seconds(5);
+        snapshot.quotas = vec![
+            quota_observation("geminiPro", 5, 25.0, now),
+            quota_observation("claude", 5, 50.0, now),
+        ];
+        service.update_state("antigravity", |state| {
+            state.snapshot = Some(snapshot);
+            state.source = SnapshotSource::Live;
+        });
+        service
+            .last_live_refresh
+            .lock()
+            .unwrap()
+            .insert("antigravity".into(), Instant::now());
+
+        use std::future::{poll_fn, Future};
+
+        let (first, second) = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
+                let mut first = std::pin::pin!(service.refresh("antigravity", false));
+                let mut second = std::pin::pin!(service.refresh("antigravity", false));
+                poll_fn(|cx| {
+                    assert!(first.as_mut().poll(cx).is_pending());
+                    assert!(second.as_mut().poll(cx).is_pending());
+                    assert!(service
+                        .provider_state("antigravity")
+                        .snapshot
+                        .unwrap()
+                        .quotas
+                        .is_empty());
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                (first.await, second.await)
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(first.snapshot.unwrap().plan.as_deref(), Some("live-1"));
+        assert_eq!(second.snapshot.unwrap().plan.as_deref(), Some("live-1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            refresh_with_test_timeout(&service, "antigravity", false)
+                .snapshot
+                .unwrap()
+                .plan
+                .as_deref(),
+            Some("live-1")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -557,6 +557,8 @@
             <MetricRenderer
               layout={metric}
               {snapshot}
+              weeklyQuotaHistory={state?.weeklyQuotaHistory}
+              resetCreditGeneration={state?.resetCreditGeneration}
               {settings}
               {now}
               {catalog}
@@ -616,6 +618,8 @@
                   <MetricRenderer
                     layout={metric}
                     {snapshot}
+                    weeklyQuotaHistory={state?.weeklyQuotaHistory}
+                    resetCreditGeneration={state?.resetCreditGeneration}
                     {settings}
                     {now}
                     {catalog}

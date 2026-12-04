@@ -1,17 +1,25 @@
 use std::path::Path;
 
-use crate::models::QuotaWindow;
+use super::mapper::QuotaReport;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CliError {
-    #[cfg_attr(windows, error("a supported Windows agy executable was not found"))]
+    #[cfg_attr(
+        windows,
+        error("agy.exe was not found in a supported Windows installation or app data directory")
+    )]
     #[cfg_attr(
         not(windows),
-        error("automatic agy /usage is only supported on Windows")
+        error("automatic agy /usage is only supported on Windows; use a statusline snapshot")
     )]
     Unavailable,
     #[cfg(windows)]
-    #[error("managed Antigravity policy is present or could not be ruled out")]
+    #[error(
+        "ANTIGRAVITY_CLI_PATH must point to an existing local absolute agy.exe path without links"
+    )]
+    InvalidOverride,
+    #[cfg(windows)]
+    #[error("managed Antigravity policy or gateway is configured, or could not be ruled out")]
     Managed,
     #[cfg(windows)]
     #[error(
@@ -19,19 +27,29 @@ pub(super) enum CliError {
     )]
     Version,
     #[cfg(windows)]
+    #[error(
+        "agy --help could not verify settings flag support; check the official CLI installation"
+    )]
+    Help,
+    #[cfg(windows)]
     #[error("could not prepare or verify the isolated agy profile and workspace")]
     Isolation,
     #[cfg(windows)]
-    #[error("agy /usage did not return valid quotas in the isolated profile")]
+    #[error("agy /usage failed in the isolated profile; check sign-in and quota access in agy")]
     Usage,
     #[cfg(windows)]
-    #[error("all agy /usage quota windows have passed their reset time")]
+    #[error("agy /usage timed out; check the CLI connection and refresh again")]
+    Timeout,
+    #[cfg(windows)]
+    #[error("agy /usage did not return a usable read-only JSON quota report")]
+    InvalidReport,
+    #[error("all timed agy /usage quota windows have passed their reset time")]
     ExpiredWindows,
 }
 
 pub(super) fn is_available(tool_dir: &Path) -> bool {
     #[cfg(windows)]
-    return windows::unmanaged_program_data().is_some() && windows::executable(tool_dir).is_some();
+    return windows::unmanaged_program_data().is_some() && windows::executable(tool_dir).is_ok();
 
     #[cfg(not(windows))]
     {
@@ -40,7 +58,7 @@ pub(super) fn is_available(tool_dir: &Path) -> bool {
     }
 }
 
-pub(super) fn quotas(tool_dir: &Path) -> Result<Vec<QuotaWindow>, CliError> {
+pub(super) fn quotas(tool_dir: &Path) -> Result<QuotaReport, CliError> {
     #[cfg(windows)]
     return windows::quotas(tool_dir);
 
@@ -68,7 +86,6 @@ mod windows {
         time::{Duration, Instant},
     };
 
-    use chrono::Utc;
     use serde::Deserialize;
     use tempfile::TempDir;
     use windows_sys::Win32::{
@@ -83,15 +100,16 @@ mod windows {
 
     use super::{
         super::mapper::{self, QuotaParseError},
-        CliError, QuotaWindow,
+        CliError, QuotaReport,
     };
     use crate::child_process::background_command;
 
-    const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
     const USAGE_TIMEOUT: Duration = Duration::from_secs(10);
     const POLL_INTERVAL: Duration = Duration::from_millis(10);
     const TERMINATION_GRACE: Duration = Duration::from_millis(250);
     const VERSION_LIMIT: u64 = 1024;
+    const HELP_LIMIT: u64 = 128 * 1024;
     const USAGE_LIMIT: u64 = 256 * 1024;
     const SETTINGS_LIMIT: u64 = 4096;
     const USAGE_ARGS: &[&str] = &[
@@ -122,9 +140,9 @@ mod windows {
     ];
     const WORKSPACE_MARKERS: &[&str] = &[".git", ".agents", ".agent", "AGENTS.md", "GEMINI.md"];
 
-    pub(super) fn quotas(tool_dir: &Path) -> Result<Vec<QuotaWindow>, CliError> {
+    pub(super) fn quotas(tool_dir: &Path) -> Result<QuotaReport, CliError> {
         let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
-        let executable = executable(tool_dir).ok_or(CliError::Unavailable)?;
+        let executable = executable(tool_dir)?;
         let profile = Profile::new(&env::temp_dir()).ok_or(CliError::Isolation)?;
         let windows_dir = windows_folder(CSIDL_WINDOWS)
             .filter(|path| local_directory(path))
@@ -135,8 +153,9 @@ mod windows {
         let version = capture(
             version,
             profile.scratch.path(),
-            VERSION_TIMEOUT,
+            STARTUP_TIMEOUT,
             VERSION_LIMIT,
+            None,
         )
         .map_err(|_| CliError::Version)?;
         if !supports_usage(&version) {
@@ -145,20 +164,46 @@ mod windows {
         if !profile.is_isolated() {
             return Err(CliError::Isolation);
         }
+        let explicit_settings = supports_explicit_settings(
+            profile.command(&executable.path, &windows_dir, &program_data),
+            profile.scratch.path(),
+        )
+        .map_err(|_| CliError::Help)?;
         let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
+        if !profile.is_isolated() {
+            return Err(CliError::Isolation);
+        }
 
         // Google documents /usage as an internal command from stable 1.1.11.
         // There is no model, text, login, or real-profile fallback here.
-        let mut usage = profile.command(&executable.path, &windows_dir, &program_data);
-        usage.args(USAGE_ARGS);
-        let output = capture(usage, profile.scratch.path(), USAGE_TIMEOUT, USAGE_LIMIT)
-            .map_err(|_| CliError::Usage)?;
-        mapper::parse_cli_quota_summary(&output, Utc::now()).map_err(map_quota_error)
+        let usage = profile.usage_command(
+            &executable.path,
+            &windows_dir,
+            &program_data,
+            explicit_settings,
+        );
+        let output = capture(
+            usage,
+            profile.scratch.path(),
+            USAGE_TIMEOUT,
+            USAGE_LIMIT,
+            None,
+        )
+        .map_err(map_usage_error)?;
+        mapper::parse_cli_quota_summary(&output).map_err(map_quota_error)
+    }
+
+    fn map_usage_error(error: io::Error) -> CliError {
+        match error.kind() {
+            io::ErrorKind::TimedOut => CliError::Timeout,
+            io::ErrorKind::InvalidData => CliError::InvalidReport,
+            _ => CliError::Usage,
+        }
     }
 
     fn map_quota_error(error: QuotaParseError) -> CliError {
         match error {
-            QuotaParseError::Invalid => CliError::Usage,
+            QuotaParseError::Invalid => CliError::InvalidReport,
             QuotaParseError::Expired => CliError::ExpiredWindows,
         }
     }
@@ -169,7 +214,7 @@ mod windows {
         _image: File,
     }
 
-    pub(super) fn executable(tool_dir: &Path) -> Option<Executable> {
+    pub(super) fn executable(tool_dir: &Path) -> Result<Executable, CliError> {
         let configured = env::var_os("ANTIGRAVITY_CLI_PATH");
         let local_app_data = env::var_os("LOCALAPPDATA");
         select_executable(
@@ -183,15 +228,16 @@ mod windows {
         configured: Option<&Path>,
         local_app_data: Option<&Path>,
         tool_dir: &Path,
-    ) -> Option<Executable> {
+    ) -> Result<Executable, CliError> {
         // The approved locations and explicit override are a provenance contract,
         // not a signature check. Only install the official Google binary there.
         if let Some(path) = configured {
-            return local_executable(path);
+            return local_executable(path).ok_or(CliError::InvalidOverride);
         }
         local_app_data
             .and_then(|root| local_executable(&root.join("agy/bin/agy.exe")))
             .or_else(|| local_executable(&tool_dir.join("agy.exe")))
+            .ok_or(CliError::Unavailable)
     }
 
     fn local_executable(path: &Path) -> Option<Executable> {
@@ -366,6 +412,36 @@ mod windows {
         }
     }
 
+    fn supports_explicit_settings(mut command: Command, scratch: &Path) -> io::Result<bool> {
+        let mut stderr = tempfile::tempfile_in(scratch)?;
+        command.arg("--help");
+        let stdout = capture(command, scratch, STARTUP_TIMEOUT, HELP_LIMIT, Some(&stderr))?;
+        if advertises_settings(&stdout) {
+            return Ok(true);
+        }
+        stderr.rewind()?;
+        Ok(advertises_settings(&read_bounded(stderr, HELP_LIMIT)?))
+    }
+
+    fn advertises_settings(help: &[u8]) -> bool {
+        help.split(|&byte| byte == b'\n').any(|line| {
+            let mut fields = line
+                .split(|byte| byte.is_ascii_whitespace())
+                .filter(|field| !field.is_empty());
+            let flag = match fields.next() {
+                Some([b'-', short, b',', rest @ ..]) if short.is_ascii_alphanumeric() => {
+                    if rest.is_empty() {
+                        fields.next()
+                    } else {
+                        Some(rest)
+                    }
+                }
+                first => first,
+            };
+            flag.is_some_and(|flag| flag == b"--settings" || flag.starts_with(b"--settings="))
+        })
+    }
+
     struct Profile {
         scratch: TempDir,
         home: PathBuf,
@@ -430,6 +506,23 @@ mod windows {
                 .env("BROWSER", self.home.join("no-browser.exe"));
             command
         }
+
+        fn usage_command(
+            &self,
+            executable: &Path,
+            windows_dir: &Path,
+            program_data: &Path,
+            explicit_settings: bool,
+        ) -> Command {
+            let mut command = self.command(executable, windows_dir, program_data);
+            // If help does not advertise the flag, the validated settings file
+            // still lives at the documented location under the disposable home.
+            if explicit_settings {
+                command.arg("--settings").arg(&self.settings);
+            }
+            command.args(USAGE_ARGS);
+            command
+        }
     }
 
     fn isolated_workspace(cwd: &Path) -> bool {
@@ -485,25 +578,33 @@ mod windows {
         scratch: &Path,
         timeout: Duration,
         limit: u64,
+        stderr: Option<&File>,
     ) -> io::Result<Vec<u8>> {
-        // The shared piped-output helper joins readers after the deadline and
-        // does not cap output. A private file lets us poll without waiting for
-        // pipe EOF from inherited handles. Never collect or log raw diagnostics.
+        // Private files avoid waiting for pipe EOF from inherited handles.
+        // Only inspect stderr for the help probe; never expose raw diagnostics.
         let mut stdout = tempfile::tempfile_in(scratch)?;
         command
             .stdin(Stdio::null())
             .stdout(stdout.try_clone()?)
-            .stderr(Stdio::null());
+            .stderr(match stderr {
+                Some(file) => Stdio::from(file.try_clone()?),
+                None => Stdio::null(),
+            });
         let deadline = Instant::now() + timeout;
         let mut child = command.spawn()?;
         drop(command);
-        let status = match wait_for_exit(&mut child, deadline, Some((&stdout, limit))) {
+        let status = match wait_for_exit(&mut child, deadline, [Some(&stdout), stderr], limit) {
             Ok(status) => status,
             Err(error) => {
                 let _ = child.kill();
                 // TerminateProcess is asynchronous. Do not block indefinitely
                 // waiting for process termination (e.g. pending kernel I/O).
-                let _ = wait_for_exit(&mut child, Instant::now() + TERMINATION_GRACE, None);
+                let _ = wait_for_exit(
+                    &mut child,
+                    Instant::now() + TERMINATION_GRACE,
+                    [None; 2],
+                    limit,
+                );
                 return Err(error);
             }
         };
@@ -517,14 +618,15 @@ mod windows {
     fn wait_for_exit(
         child: &mut Child,
         deadline: Instant,
-        output: Option<(&File, u64)>,
+        outputs: [Option<&File>; 2],
+        limit: u64,
     ) -> io::Result<ExitStatus> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "agy timed out"));
             }
-            if let Some((file, limit)) = output {
+            for file in outputs.iter().flatten() {
                 if file.metadata()?.len() > limit {
                     return Err(output_too_large());
                 }
@@ -577,6 +679,25 @@ mod windows {
         }
 
         #[test]
+        fn recognizes_settings_only_in_a_help_flag_declaration() {
+            for help in [
+                "Usage: agy\r\n  --settings string  Settings for this run\r\n",
+                "\t-s, --settings=<path>   Settings file\n",
+                "  -s,--settings <path>\n",
+            ] {
+                assert!(advertises_settings(help.as_bytes()), "{help}");
+            }
+            for help in [
+                "Error: unknown flag --settings",
+                "  --settings-other  Other settings\n",
+                "  --config  Similar to --settings\n",
+                "  -x, --settings-backup  Back up settings\n",
+            ] {
+                assert!(!advertises_settings(help.as_bytes()), "{help}");
+            }
+        }
+
+        #[test]
         fn selects_only_known_locations_or_exclusive_exe_override() {
             let root = tempfile::tempdir().unwrap();
             let local = root.path().join("local");
@@ -594,16 +715,22 @@ mod windows {
                 select_executable(configured, Some(&local), &tools)
                     .map(|executable| executable.path)
             };
-            assert_eq!(choose(None), installer.canonicalize().ok());
+            assert_eq!(choose(None).unwrap(), installer.canonicalize().unwrap());
             assert_eq!(
-                choose(Some(&override_path)),
-                override_path.canonicalize().ok()
+                choose(Some(&override_path)).unwrap(),
+                override_path.canonicalize().unwrap()
             );
             let missing = root.path().join("missing/agy.exe");
-            assert!(choose(Some(&missing)).is_none());
+            assert!(matches!(
+                choose(Some(&missing)),
+                Err(CliError::InvalidOverride)
+            ));
             let unexpected_name = root.path().join("renamed.exe");
             fs::write(&unexpected_name, []).unwrap();
-            assert!(choose(Some(&unexpected_name)).is_none());
+            assert!(matches!(
+                choose(Some(&unexpected_name)),
+                Err(CliError::InvalidOverride)
+            ));
             for path in [
                 "",
                 "agy.exe",
@@ -618,10 +745,18 @@ mod windows {
                 r"C:\agy.exe.",
                 r"C:\agy.exe ",
             ] {
-                assert!(choose(Some(Path::new(path))).is_none(), "{path}");
+                assert!(
+                    matches!(
+                        choose(Some(Path::new(path))),
+                        Err(CliError::InvalidOverride)
+                    ),
+                    "{path}"
+                );
             }
             fs::remove_file(&installer).unwrap();
-            assert_eq!(choose(None), fallback.canonicalize().ok());
+            assert_eq!(choose(None).unwrap(), fallback.canonicalize().unwrap());
+            fs::remove_file(&fallback).unwrap();
+            assert!(matches!(choose(None), Err(CliError::Unavailable)));
         }
 
         #[test]
@@ -649,8 +784,7 @@ mod windows {
             let root = tempfile::tempdir().unwrap();
             let profile = Profile::new(root.path()).unwrap();
             let executable = root.path().join("agy.exe");
-            let mut command = profile.command(&executable, root.path(), root.path());
-            command.args(USAGE_ARGS);
+            let command = profile.usage_command(&executable, root.path(), root.path(), false);
             assert_eq!(command.get_program(), executable.as_os_str());
             assert_eq!(command.get_current_dir(), Some(profile.cwd.as_path()));
             assert_eq!(
@@ -665,6 +799,14 @@ mod windows {
                     "8s",
                 ]
                 .map(OsStr::new)
+            );
+            let explicit = profile.usage_command(&executable, root.path(), root.path(), true);
+            assert_eq!(
+                explicit.get_args().collect::<Vec<_>>(),
+                [OsStr::new("--settings"), profile.settings.as_os_str()]
+                    .into_iter()
+                    .chain(command.get_args())
+                    .collect::<Vec<_>>()
             );
             assert_eq!(command.get_envs().count(), PROFILE_ENV.len() + 5);
             for (key, value) in command.get_envs() {
@@ -684,7 +826,7 @@ mod windows {
         }
 
         #[test]
-        fn workspace_and_profile_are_rechecked_after_version() {
+        fn workspace_and_profile_reject_unsafe_startup_state() {
             let root = tempfile::tempdir().unwrap();
             let profile = Profile::new(root.path()).unwrap();
             for marker in WORKSPACE_MARKERS {
@@ -732,11 +874,19 @@ mod windows {
             );
             assert!(matches!(
                 map_quota_error(QuotaParseError::Invalid),
-                CliError::Usage
+                CliError::InvalidReport
             ));
             assert!(matches!(
                 map_quota_error(QuotaParseError::Expired),
                 CliError::ExpiredWindows
+            ));
+            assert!(matches!(
+                map_usage_error(output_too_large()),
+                CliError::InvalidReport
+            ));
+            assert!(matches!(
+                map_usage_error(io::Error::from(io::ErrorKind::TimedOut)),
+                CliError::Timeout
             ));
         }
     }

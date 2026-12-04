@@ -9,14 +9,24 @@
     title: string;
     credits?: boolean;
     cycles: ResetCycleUsage[];
-    top: number;
-    onEnter: () => void;
-    onLeave: () => void;
+    top?: number;
+    native?: boolean;
+    onEnter?: () => void;
+    onLeave?: () => void;
   }
 
-  let { title, cycles, top, onEnter, onLeave, credits = false }: Props = $props();
+  let {
+    title,
+    cycles,
+    top = 0,
+    native = false,
+    onEnter,
+    onLeave,
+    credits = false,
+  }: Props = $props();
   const detailId = $props.id();
   let selectedCycle = $state<string | null>(null);
+  let modelsPanel = $state<HTMLDivElement>();
   let pointerInside = false;
   const shares = new Intl.NumberFormat(resolvedLanguage(), {
     style: 'percent',
@@ -33,17 +43,16 @@
   }
 
   function dismissModels(event: KeyboardEvent) {
-    if (event.key !== 'Escape') return;
-    if (
-      event.currentTarget instanceof HTMLElement &&
-      event.currentTarget.classList.contains('cycle-model-detail')
-    ) {
-      event.currentTarget
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if (selectedCycle === null || !modelsPanel) return;
+    if (modelsPanel.contains(document.activeElement)) {
+      modelsPanel
         .closest('section')
         ?.querySelector<HTMLButtonElement>('.cycle-token-trigger')
         ?.focus();
     }
     selectedCycle = null;
+    event.preventDefault();
     event.stopPropagation();
   }
 
@@ -78,23 +87,28 @@
   }
 </script>
 
+<!-- A hover disclosure can be open while focus remains on the outer scroll region. -->
+<svelte:window onkeydowncapture={dismissModels} />
+
 <div
   class="cycle-usage-detail"
-  style={`top:${top}px;max-height:calc(100dvh - ${top + 8}px)`}
+  class:detail-card--native={native}
+  style={native ? undefined : `top:${top}px;max-height:calc(100dvh - ${top + 8}px)`}
   role="tooltip"
+  tabindex="-1"
   aria-label={`${title} reset cycle history`}
   onmouseenter={() => {
     pointerInside = true;
-    onEnter();
+    onEnter?.();
   }}
   onmouseleave={(event) => {
     pointerInside = false;
-    if (!event.currentTarget.contains(document.activeElement)) onLeave();
+    if (!event.currentTarget.contains(document.activeElement)) onLeave?.();
   }}
   onfocusin={onEnter}
   onfocusout={(event) => {
     if (!pointerInside && !event.currentTarget.contains(event.relatedTarget as Node | null))
-      onLeave();
+      onLeave?.();
   }}
 >
   <h3>Actual reset cycles</h3>
@@ -136,19 +150,18 @@
             onmouseenter={() => (selectedCycle = cycle.startedAt)}
             onfocus={() => (selectedCycle = cycle.startedAt)}
             onclick={() => (selectedCycle = cycle.startedAt)}
-            onkeydown={dismissModels}
             >{formatMetricValue(cycle.usage.tokens, 'count', 'row', 'tokens')}</button
           >
         </div>
         {#if selectedCycle === cycle.startedAt}
           <div
+            bind:this={modelsPanel}
             id={`${detailId}-${index}`}
             class="cycle-model-detail"
             role="dialog"
             aria-modal="false"
             aria-label="Cycle model usage"
             tabindex="0"
-            onkeydown={dismissModels}
           >
             {#if cycle.modelUsage == null}
               <p>Model usage is unknown for this cycle.</p>
@@ -228,20 +241,23 @@
 <style>
   :global {
     .cycle-usage-detail {
-      position: fixed;
-      right: 8px;
-      z-index: 100;
       box-sizing: border-box;
-      width: min(360px, calc(100vw - 16px));
-      max-height: calc(100vh - 16px);
       padding: 14px;
-      overflow-y: auto;
       border: 1px solid var(--separator);
       border-radius: 12px;
       color: var(--text);
       background: color-mix(in srgb, var(--tray) 97%, transparent);
       box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
       animation: cycle-detail-in 120ms ease-out both;
+    }
+
+    .cycle-usage-detail:not(.detail-card--native) {
+      position: fixed;
+      right: 8px;
+      z-index: 100;
+      width: min(360px, calc(100vw - 16px));
+      max-height: calc(100vh - 16px);
+      overflow-y: auto;
     }
 
     .cycle-usage-detail h3 {
@@ -333,6 +349,10 @@
       border-top: 1px solid var(--separator);
       font-size: 10px;
       line-height: 14px;
+    }
+
+    .cycle-usage-detail.detail-card--native .cycle-model-detail {
+      max-height: 260px;
     }
 
     .cycle-model-detail:focus-visible {

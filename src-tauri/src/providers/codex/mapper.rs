@@ -323,7 +323,7 @@ fn read_credits_remaining(response: &UsageResponse) -> Option<f64> {
     header_number(response, "x-codex-credits-balance")
 }
 
-fn parse_expiry(value: Option<&Value>) -> Option<DateTime<Utc>> {
+pub(super) fn parse_expiry(value: Option<&Value>) -> Option<DateTime<Utc>> {
     if let Some(value) = value.and_then(Value::as_str) {
         return DateTime::parse_from_rfc3339(value)
             .ok()

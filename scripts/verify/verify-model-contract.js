@@ -24,6 +24,7 @@ const contracts = [
   'DailyUsage',
   'UsageHistory',
   'ProviderSnapshot',
+  'WeeklyQuotaCycle',
   'ProviderViewState',
   'UsageViewState',
   'TrayMetricDefinition',
