@@ -63,6 +63,12 @@ pub(super) struct SessionUsageEvent {
 }
 
 impl SessionUsageEvent {
+    pub(super) fn is_astra_63_side_request(&self) -> bool {
+        self.model == "gpt-6.3-astra"
+            && self.entry_kind.as_deref() == Some("model_usage")
+            && matches!(self.purpose.as_deref(), Some("recap" | "title-fork"))
+    }
+
     pub(super) fn has_complete_usage(&self) -> bool {
         !self.incomplete_cache_write
             && self.orchestration.as_ref().is_none_or(|usage| usage.valid)
@@ -388,6 +394,14 @@ pub(super) fn parse_session_usage(
             && ["input", "output", "cacheRead", "cacheWrite"]
                 .into_iter()
                 .all(|key| usage.get(key).and_then(Value::as_u64).is_some());
+        if event.speed.is_none()
+            && event.cost_recovery_allowed
+            && matches!(branch_tier, None | Some(Some(RequestSpeed::Standard)))
+            && speed::standard_astra_side_request(&event, &entry, usage)
+        {
+            event.speed = Some(RequestSpeed::Standard);
+            event.speed_evidence = Some(SpeedEvidence::Codex63PremiumRequests);
+        }
         events.push(event);
     }
     events

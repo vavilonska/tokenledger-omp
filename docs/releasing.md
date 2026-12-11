@@ -1,5 +1,15 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.21 计价修复 / Pricing fixes
+
+- 新增 GPT-6.3 Astra 的 API 美元与购买积分计价，支持 Standard 和 Fast。升级后刷新 Codex，可根据仍在的原始日志恢复符合条件的 OMP 19.4.11 和 19.5.1 摘要和标题请求的速度档位。详见[计价规则](providers/codex.md)。
+- 共享价表将 Gemini 4 Hydrogen 的 tiered xhigh 请求按标准价计入支持用量统计的来源。Antigravity 卡片仍只显示配额。
+
+GPT-6.3 Astra now has separate API and purchased-credit estimates at Standard and Fast speeds.
+Refresh Codex after upgrading to recover eligible OMP 19.4.11 and 19.5.1 recap and title-fork tiers.
+The shared price table recognizes the Hydrogen tiered xhigh alias for sources with usage logs.
+The Antigravity card continues to show quotas only.
+
 ## 0.5.20 计价、配额刷新与详情窗 / Pricing, quota refresh and detail windows
 
 - 对有请求记录的来源，只有 token 与费用证据一致时才恢复缺失的速度档位。API 美元价与购买的 Codex credits 分别按请求日期计价；总量冲突或价格未知时不补猜。`gemini-4-hydrogen-tiered-high` 按 Hydrogen 计价；没有 `-high` 的 `gemini-4-hydrogen-tiered` 不视为同一别名。

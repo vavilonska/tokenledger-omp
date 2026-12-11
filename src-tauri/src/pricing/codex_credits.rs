@@ -61,7 +61,7 @@ pub(super) fn equivalent_usd_at(
         return None;
     }
     let (input, cached, output, fast_multiplier) = match base.as_ref() {
-        "gpt-6.2-astra" => (200.0, 10.0, 1000.0, 2.0),
+        "gpt-6.3-astra" | "gpt-6.2-astra" => (200.0, 10.0, 1000.0, 2.0),
         "gpt-6-astra" => (250.0, 25.0, 1250.0, 2.0),
         "gpt-6.2-sol" | "gpt-6.1-sol" => (50.0, 2.5, 250.0, 2.0),
         "gpt-6.1-terra" => (25.0, 1.25, 125.0, 2.0),

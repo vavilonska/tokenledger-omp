@@ -251,8 +251,9 @@ where
 /// return a readable file positioned at its start, or `Ok(None)` only for a proven missing path.
 /// An untrusted path or a read error must return `Err`.
 /// Unstamped OMP parser caches v1–11 remain recoverable only for a proven legacy path and owner
-/// (matching snapshot or explicitly unscoped). A live cache hit also requires the current parser
-/// schema. Stamped caches carry their own owner proof and are written only after retention.
+/// (matching snapshot or explicitly unscoped). A live hit requires the current parser schema or
+/// explicit compatibility for the cached events. Stamped caches carry their own owner proof
+/// and are written only after retention.
 #[allow(clippy::too_many_arguments)]
 pub fn retain_log_usage_with_normalization<T>(
     storage: &Storage,
@@ -260,6 +261,7 @@ pub fn retain_log_usage_with_normalization<T>(
     identity_key: &str,
     identity_provider: &str,
     schema_version: u8,
+    compatible_cache: impl Fn(u8, &[T]) -> bool,
     oldest_cache_schema: u8,
     paths: &[std::path::PathBuf],
     opener: impl Fn(&Path) -> io::Result<Option<File>>,
@@ -338,6 +340,7 @@ where
                 path,
                 file,
                 schema_version,
+                &compatible_cache,
                 &identity_hash,
                 || legacy(path),
                 &parse,
@@ -388,6 +391,7 @@ fn retain_guarded_log<T>(
     path: &Path,
     mut file: File,
     schema_version: u8,
+    compatible_cache: impl FnOnce(u8, &[T]) -> bool,
     identity_hash: &str,
     legacy: impl FnOnce() -> bool,
     parse: impl FnOnce(&str) -> Vec<T>,
@@ -409,7 +413,8 @@ where
         .as_deref()
         .and_then(|json| serde_json::from_str::<CachedLogEvents<T>>(json).ok())
         .filter(|cached| {
-            cached.schema_version == schema_version
+            (cached.schema_version == schema_version
+                || compatible_cache(cached.schema_version, &cached.events))
                 && cache_owner_matches(cached, identity_hash, legacy)
         });
     let events = if let Some(cached) = cached {
@@ -730,6 +735,7 @@ mod tests {
                 &path,
                 fs::File::open(&path).unwrap(),
                 1,
+                |_, _| false,
                 "stamp",
                 || true,
                 |content| vec![content.to_owned()],

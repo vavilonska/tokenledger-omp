@@ -43,7 +43,7 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
-const SESSION_CACHE_SCHEMA_VERSION: u8 = 13;
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 14;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
 const ANCHOR_CLUSTER_SECONDS: i64 = 5 * 60;
@@ -271,6 +271,15 @@ pub(super) fn scan_sessions_into(
     ))
 }
 
+// The only parser change since 0.5.20 is recovery of missing Astra side-request
+// tiers. Avoid reading every historical journal on first refresh after upgrading.
+fn compatible_session_cache(version: u8, events: &[SessionUsageEvent]) -> bool {
+    (version, SESSION_CACHE_SCHEMA_VERSION) == (13, 14)
+        && !events
+            .iter()
+            .any(|event| event.speed.is_none() && event.is_astra_63_side_request())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn retain_session_events(
     storage: &Storage,
@@ -288,8 +297,8 @@ fn retain_session_events(
         cache_key,
         identity_key,
         "codex",
-        // Reparse extant logs; older compatible caches can still recover observed usage.
         SESSION_CACHE_SCHEMA_VERSION,
+        compatible_session_cache,
         1,
         paths,
         opener,

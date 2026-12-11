@@ -140,7 +140,7 @@ mod bundled_resource_tests {
     }
 
     #[test]
-    fn hydrogen_tiered_high_uses_the_exact_standard_text_alias() {
+    fn hydrogen_tiered_thinking_levels_use_standard_text_rates() {
         let pricing = test_bundled_pricing();
         let tokens = TokenBreakdown {
             input: 300_000,
@@ -148,14 +148,14 @@ mod bundled_resource_tests {
             output: 50_000,
             ..Default::default()
         };
-        let cost = pricing
-            .estimated_cost_dollars("gemini-4-hydrogen-tiered-high", tokens, true)
-            .unwrap();
-        assert!((cost - 0.8325).abs() < 1e-12);
-        assert_eq!(
-            pricing.display_family("gemini-4-hydrogen-tiered-high"),
-            "gemini-4-hydrogen"
-        );
+        for model in [
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+        ] {
+            let cost = pricing.estimated_cost_dollars(model, tokens, true).unwrap();
+            assert!((cost - 0.8325).abs() < 1e-12);
+            assert_eq!(pricing.display_family(model), "gemini-4-hydrogen");
+        }
         for model in [
             "gemini-4-hydrogen-tiered",
             "gemini-4-hydrogen-tiered-low",

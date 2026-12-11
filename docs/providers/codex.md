@@ -89,6 +89,7 @@ Standard list rates per million tokens (GPT-5.6 Sol list rates verified on 2026-
 
 | Model         | Standard API input / cached / output (USD) | Codex input / cached / output (credits) | API Fast | Purchased credit Fast |
 | ------------- | ------------------------------------------ | --------------------------------------- | -------- | --------------------- |
+| GPT-6.3 Astra | 8 / 0.4 / 40                               | 200 / 10 / 1,000                        | 2×       | 2×                    |
 | GPT-6.2 Astra | 8 / 0.4 / 40                               | 200 / 10 / 1,000                        | 2×       | 2×                    |
 | GPT-6.2 Sol   | 2 / 0.1 / 10                               | 50 / 2.5 / 250                          | 2×       | 2×                    |
 | GPT-6 Astra   | 10 / 1 / 50                                | 250 / 25 / 1,250                        | 2×       | 2×                    |
@@ -119,9 +120,15 @@ Batch/Flex discounts, API Fast multipliers, API-only long-context surcharges or 
 Hover a credit value to see its USD equivalent at the fixed display anchor **2,500 credits = $100**
 (1 credit = $0.04). This equivalent is not the API list-price estimate or a subscription invoice.
 At Standard speed and at the list rates in the table, input, cached-input and output prices are
-the same after this display conversion. Credit estimates use purchased-credit/Enterprise PAYG
-Fast rates (2×), not included subscription-limit consumption (2.5×). These are different quantities;
-do not infer subscription usage from the displayed credit estimate.
+the same after this display conversion. The table uses purchased-credit Fast rates.
+Included subscription usage can vary by model and plan.
+
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) supports Standard and Fast.
+Fast doubles the price once. Ultrafast has no published rate for this model.
+Above 272,000 prompt tokens, the API uses $16 input, $0.80 cached input and $60 output per million
+for the full request. [Purchased credits](https://learn.chatgpt.com/docs/pricing#token-rates)
+retain their own rates at both context lengths.
+
 For GPT-6.2 Astra and Sol, Ultrafast uses 3× Standard for API and purchased-credit
 estimates through February 28, 2027 Pacific time, then 6×. Historical requests use their
 own timestamp. Included subscription usage has a separate 6× multiplier throughout.
@@ -150,6 +157,12 @@ agreement with `premiumRequests` if present; only Sol can establish Ultrafast fr
 Producer costs prove speed, not what to charge. Display estimates use their independent rate cards.
 Some retained requests can recover speed from sufficient producer evidence even without the
 source file. Missing, contradictory, or ambiguous evidence stays unknown.
+
+OMP 19.4.11 and 19.5.1 omit the service tier on some completed GPT-6.3 Astra recap and title-fork
+requests. For original Codex Responses records with complete matching token counts and an
+empty price calculation, the explicit zero premium-request counter identifies Standard.
+A missing counter, conflicting tier, or inherited fork copy cannot establish this rate.
+A refresh reuses unaffected 0.5.20 caches and rereads available logs with these missing tiers.
 
 Codex's own legacy log format defaults to Standard when no speed is recorded. OMP and pi do not
 inherit that default. For pi Codex requests, only explicit, valid request speed and matching token

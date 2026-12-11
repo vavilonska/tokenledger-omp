@@ -1,6 +1,6 @@
 {
   "$comment": "TokenLedger OMP pricing supplement. Supplies model prices, speed multipliers and aliases missing from the public catalogs. Rates are USD per million tokens.",
-  "updated_at": "2026-12-04T00:00:00Z",
+  "updated_at": "2026-12-11T20:30:00Z",
   "pricing": {
     "gemini-4-hydrogen": {
       "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/models/gemini-4-hydrogen#pricing.",
@@ -223,6 +223,30 @@
       "cache_write_above_200k_per_million": 5.0,
       "output_above_200k_per_million": 15.0
     },
+    "gpt-6.3-astra": {
+      "$comment": "OpenAI API rates per million tokens. https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "input_per_million": 8.0,
+      "cache_write_per_million": 10.0,
+      "cache_read_per_million": 0.4,
+      "output_per_million": 40.0,
+      "long_context_threshold_tokens": 272000,
+      "input_above_200k_per_million": 16.0,
+      "cache_read_above_200k_per_million": 0.8,
+      "cache_write_above_200k_per_million": 20.0,
+      "output_above_200k_per_million": 60.0
+    },
+    "gpt-6.3-astra-fast": {
+      "$comment": "OpenAI API rates per million tokens. https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "input_per_million": 16.0,
+      "cache_write_per_million": 20.0,
+      "cache_read_per_million": 0.8,
+      "output_per_million": 80.0,
+      "long_context_threshold_tokens": 272000,
+      "input_above_200k_per_million": 32.0,
+      "cache_read_above_200k_per_million": 1.6,
+      "cache_write_above_200k_per_million": 40.0,
+      "output_above_200k_per_million": 120.0
+    },
     "gpt-6.2-astra": {
       "$comment": "OpenAI API rates per million tokens. https://developers.openai.com/api/docs/models/gpt-6.2-astra Ultrafast list multiplier applies from 2027-03-01 Pacific. Earlier requests use the launch rate.",
       "input_per_million": 8.0,
@@ -394,6 +418,7 @@
     "gpt-5.5": 2.5,
     "gpt-6-astra": 2.0,
     "gpt-6-sol": 2.0,
+    "gpt-6.3-astra": 2.0,
     "gpt-6.2-astra": 2.0,
     "gpt-6.2-sol": 2.0,
     "gpt-6.1-sol": 2.0,
@@ -404,7 +429,10 @@
     "gpt-5.6-luna": 2.0
   },
   "alias_rules": [
-    {"pattern": "(?i)^gemini-4-hydrogen-tiered-high$", "canonical": "gemini-4-hydrogen"},
+    {"pattern": "(?i)^gemini-4-hydrogen-tiered-(?:high|xhigh)$", "canonical": "gemini-4-hydrogen"},
+    {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "gpt-6.3-astra-fast"},
+    {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?-fast(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "gpt-6.3-astra-fast"},
+    {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "gpt-6.3-astra"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max|ultra))?-ultrafast$", "canonical": "gpt-6.2-astra-ultrafast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?-ultrafast(?:-(?:low|medium|high|xhigh|max|ultra))?$", "canonical": "gpt-6.2-astra-ultrafast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.2-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max|ultra))?-fast$", "canonical": "gpt-6.2-astra-fast"},

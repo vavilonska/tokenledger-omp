@@ -56,6 +56,8 @@ pub(crate) enum SpeedEvidence {
     Omp18132TerraCost,
     Omp18186LunaCost,
     Omp18222Codex62Cost,
+    #[serde(alias = "omp19411_codex63_premium_requests")]
+    Codex63PremiumRequests,
     HistoricalCodexCost,
 }
 
@@ -109,6 +111,32 @@ pub(super) fn resolve_speed(
     cost.and_then(|cost| historical_speed(model, tokens, cost, usage))
         .map_or((None, None, false), |(speed, evidence)| {
             (Some(speed), Some(evidence), false)
+        })
+}
+
+/// OMP 19.4.11 and 19.5.1 drop serviceTier from ephemeral model_usage, but the
+/// Codex Responses handler records one premium request for served priority or
+/// ultrafast. Only Standard and Fast are offered for Codex 6.3 Astra. The
+/// all-zero cost is an unpriced catalog entry, never a free call or tier proof.
+pub(super) fn standard_astra_side_request(
+    event: &super::SessionUsageEvent,
+    entry: &Value,
+    usage: &Map<String, Value>,
+) -> bool {
+    event.is_astra_63_side_request()
+        && event.inherited_from_fork == Some(false)
+        && matches!(
+            entry.pointer("/runtime/version").and_then(Value::as_str),
+            Some("19.4.11" | "19.5.1")
+        )
+        && entry["api"] == "openai-codex-responses"
+        && entry["stopReason"] == "stop"
+        && usage.get("premiumRequests").and_then(Value::as_u64) == Some(0)
+        && usage.get("totalTokens").and_then(Value::as_u64) == Some(event.total)
+        && event.total > 0
+        && event.has_complete_usage()
+        && event.recorded_cost.as_ref().is_some_and(|cost| {
+            cost.valid && cost.total == Some(0.0) && cost.buckets() == [Some(0.0); 4]
         })
 }
 

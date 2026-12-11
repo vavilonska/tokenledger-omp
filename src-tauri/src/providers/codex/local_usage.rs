@@ -1548,7 +1548,12 @@ pub(crate) fn estimate_token_cost(
     } else {
         (canonical, RequestSpeed::Standard)
     };
-    if pricing.codex_credit_mode || matches!(rate_model, "gpt-6.2-astra" | "gpt-6.2-sol") {
+    if pricing.codex_credit_mode
+        || matches!(
+            rate_model,
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol"
+        )
+    {
         return pricing.estimated_cost_at(canonical, tokens, true, *timestamp);
     }
     let rates = match pricing.resolve(rate_model) {
@@ -2099,6 +2104,58 @@ mod tests {
                 } else {
                     assert_eq!(today.estimated_cost_usd, None, "{previous:?} -> {next:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn astra_63_separates_api_long_context_and_credits_without_ultrafast() {
+        let mut pricing = test_bundled_pricing();
+        let when = Utc.with_ymd_and_hms(2026, 12, 11, 20, 0, 0).unwrap();
+        for credits in [false, true] {
+            pricing.codex_credit_mode = credits;
+            for (cached, api, credit_usd) in
+                [(52_000, 3.0208, 2.1808), (52_001, 5.8416008, 2.1808004)]
+            {
+                let cost = |model, speed| {
+                    super::estimate_token_cost(
+                        &when,
+                        model,
+                        TokenBreakdown {
+                            input: 100_000,
+                            cache_read: cached,
+                            cache_write_5m: 60_000,
+                            cache_write_12h: 60_000,
+                            output: 10_000,
+                            speed,
+                            ..Default::default()
+                        },
+                        &pricing,
+                    )
+                };
+                for (model, speed, factor) in [
+                    ("gpt-6.3-astra", RequestSpeed::Standard, 1.0),
+                    ("openai/gpt-6.3-astra-xhigh", RequestSpeed::Fast, 2.0),
+                    (
+                        "openai-codex/gpt-6.3-astra-2026-12-11-max-fast",
+                        RequestSpeed::Standard,
+                        2.0,
+                    ),
+                    ("gpt-6.3-astra-fast-high", RequestSpeed::Fast, 2.0),
+                ] {
+                    let expected = if credits { credit_usd } else { api };
+                    assert!(
+                        (cost(model, speed).unwrap() - expected * factor).abs() < 1e-10,
+                        "{model}"
+                    );
+                    assert_eq!(pricing.display_family(model), "gpt-6.3-astra");
+                }
+                assert_eq!(cost("gpt-6.3-astra", RequestSpeed::Ultrafast), None);
+                assert_eq!(
+                    cost("gpt-6.3-astra-ultrafast", RequestSpeed::Standard),
+                    None
+                );
+                assert_eq!(cost("gpt-6.3-astra-fast", RequestSpeed::Ultrafast), None);
             }
         }
     }

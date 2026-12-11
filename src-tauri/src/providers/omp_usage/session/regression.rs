@@ -451,6 +451,77 @@ fn luna_inference_rejects_unverified_multipliers_aliases_and_bad_cost_or_tier_ev
     assert_eq!(event.total, 594);
 }
 
+#[test]
+fn codex_63_unpriced_side_requests_need_the_served_premium_counter() {
+    let call = json!({
+        "type":"model_usage", "purpose":"recap", "timestamp":"2026-12-11T20:00:00Z",
+        "runtime":{"version":"19.4.11"}, "api":"openai-codex-responses", "stopReason":"stop",
+        "provider":"openai-codex","model":"gpt-6.3-astra",
+        "usage":{"input":1000,"output":50,"cacheRead":3000,"cacheWrite":0,"totalTokens":4050,
+            "premiumRequests":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+    });
+    let parse = |entry| parse_jsonl(&journal(&[entry])).remove(0);
+    let compatible = super::super::compatible_session_cache;
+    let previous = super::super::SESSION_CACHE_SCHEMA_VERSION - 1;
+    let mut cached = parse(call.clone());
+    assert!(compatible(previous, std::slice::from_ref(&cached)));
+    cached.speed = None;
+    cached.speed_evidence = None;
+    assert!(!compatible(previous, std::slice::from_ref(&cached)));
+    cached.model = "gpt-6.2-astra".into();
+    assert!(compatible(previous, std::slice::from_ref(&cached)));
+    assert!(!compatible(11, &[cached]));
+
+    for (version, purpose) in [
+        ("19.4.11", "recap"),
+        ("19.4.11", "title-fork"),
+        ("19.5.1", "title-fork"),
+    ] {
+        let mut original = call.clone();
+        original["runtime"]["version"] = json!(version);
+        original["purpose"] = json!(purpose);
+        let event = parse(original);
+        assert_eq!(event.speed, Some(RequestSpeed::Standard));
+        assert_eq!(
+            event.speed_evidence,
+            Some(SpeedEvidence::Codex63PremiumRequests)
+        );
+        let retained: SessionUsageEvent =
+            serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
+        assert_eq!(retained.speed, Some(RequestSpeed::Standard));
+    }
+    for (field, value) in [
+        ("/usage/premiumRequests", json!(1)),
+        ("/usage/premiumRequests", Value::Null),
+        ("/usage/cost/input", json!(0.01)),
+        ("/usage/totalTokens", json!(4049)),
+        ("/usage/output", Value::Null),
+        ("/purpose", json!("unknown")),
+        ("/api", json!("openai-responses")),
+        ("/runtime/version", json!("18.22.2")),
+        ("/stopReason", json!("error")),
+    ] {
+        let mut bad = call.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert_eq!(parse(bad).speed, None, "{field}");
+    }
+    let mut explicit = call.clone();
+    explicit["serviceTier"] = json!("priority");
+    assert_eq!(parse(explicit.clone()).speed, Some(RequestSpeed::Fast));
+    explicit["service_tier"] = json!("default");
+    assert_eq!(parse(explicit).speed, None);
+    let mut flex = call.clone();
+    flex["serviceTier"] = json!("flex");
+    assert_eq!(parse(flex).speed, None);
+    let inherited = format!(
+        "{}\n{}",
+        json!({"type":"session", "parentSession":"source",
+        "timestamp":"2026-12-12T00:00:00Z"}),
+        call
+    );
+    assert_eq!(parse_jsonl(&inherited)[0].speed, None);
+}
+
 fn codex_62_probe(model: &str, input: u64, output: u64, cached: u64, costs: [f64; 4]) -> Value {
     let [input_cost, output_cost, cache_read_cost, total] = costs;
     json!({
