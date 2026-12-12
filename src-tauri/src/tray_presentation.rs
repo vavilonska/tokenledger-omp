@@ -12,7 +12,7 @@ use crate::{
     service::UsageViewState,
 };
 
-const TRAY_ID: &str = "tokenledger-omp-tray";
+pub(super) const TRAY_ID: &str = "tokenledger-omp-tray";
 
 #[derive(Debug, Clone, PartialEq)]
 struct TrayMetric {
@@ -55,8 +55,21 @@ pub fn update(
     settings: &AppSettings,
     registry: &ProviderRegistry,
 ) {
+    let updated = try_update(app, state, settings, registry);
+    #[cfg(target_os = "windows")]
+    crate::windows_tray::observe(app, updated);
+    #[cfg(not(target_os = "windows"))]
+    let _ = updated;
+}
+
+pub(super) fn try_update(
+    app: &AppHandle,
+    state: &UsageViewState,
+    settings: &AppSettings,
+    registry: &ProviderRegistry,
+) -> bool {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
+        return false;
     };
     let groups = resolved_groups(state, settings, registry);
     let tooltip = if groups.is_empty() {
@@ -73,8 +86,10 @@ pub fn update(
         )
     };
     #[cfg(not(target_os = "linux"))]
-    if tray.set_tooltip(Some(tooltip)).is_err() {
-        crate::app_warn!("tray", "tray tooltip update failed");
+    let tooltip_result = tray.set_tooltip(Some(tooltip));
+    #[cfg(not(target_os = "linux"))]
+    if let Err(error) = &tooltip_result {
+        crate::app_warn!("tray", "tray tooltip update failed: {error}");
     }
     #[cfg(target_os = "linux")]
     let _ = tooltip;
@@ -84,8 +99,11 @@ pub fn update(
         let icon = primary_gauge(&groups)
             .map(|gauge| tray_icon::render_gauge(gauge.display_fraction, gauge.remaining_fraction))
             .unwrap_or_else(mark_icon);
-        if tray.set_icon(Some(icon)).is_err() {
-            crate::app_warn!("tray", "tray icon update failed");
+        if let Err(error) = tray.set_icon(Some(icon)) {
+            crate::app_warn!("tray", "tray icon update failed: {error}");
+            // Either successful modification proves the shell knows this icon.
+            #[cfg(target_os = "windows")]
+            return tooltip_result.is_ok();
         }
     }
 
@@ -94,6 +112,7 @@ pub fn update(
         &tray,
         mac_menu_bar_presentation(&groups, settings.menu_bar_style),
     );
+    true
 }
 
 #[cfg(any(target_os = "macos", test))]

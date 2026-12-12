@@ -1,5 +1,18 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.22 Windows 启动与托盘恢复 / Windows startup and tray recovery
+
+- 从开始菜单或桌面快捷方式首次启动就显示面板。再次点击会唤回同一窗口。托盘模式下，登录自启仍在后台运行。
+- 从非活动的隔离桌面启动时，程序会在占用单实例锁和 WebView2 数据目录之前退出，避免阻挡正常桌面启动。
+- 如果 Windows 同时拒绝图标和提示文字更新，程序会在五秒后重试，必要时重建托盘图标。仍失败时，本次运行会切换为带任务栏入口的独立窗口。
+
+Windows shortcuts now open the dashboard on first launch and bring it back
+on subsequent launches. Login startup stays quiet in tray mode. A launch on
+an inactive, isolated desktop exits before acquiring the single-instance lock
+or opening WebView2. If Explorer rejects both tray updates, the app retries
+after five seconds, recreates the icon if needed and opens a standalone window
+if registration still fails.
+
 ## 0.5.21 计价修复 / Pricing fixes
 
 - 新增 GPT-6.3 Astra 的 API 美元与购买积分计价，支持 Standard 和 Fast。升级后刷新 Codex，可根据仍在的原始日志恢复符合条件的 OMP 19.4.11 和 19.5.1 摘要和标题请求的速度档位。详见[计价规则](providers/codex.md)。

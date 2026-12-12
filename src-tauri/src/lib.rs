@@ -25,6 +25,10 @@ mod tray_presentation;
 mod updates;
 mod webview_memory;
 mod window;
+#[cfg(target_os = "windows")]
+mod windows_desktop;
+#[cfg(target_os = "windows")]
+mod windows_tray;
 #[cfg(any(target_os = "linux", test))]
 mod xdg_autostart;
 
@@ -38,7 +42,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    App, AppHandle, Manager,
+    AppHandle, Manager,
 };
 #[cfg(not(target_os = "linux"))]
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
@@ -138,24 +142,8 @@ fn localized_tray_menu(
     Ok(menu)
 }
 
-fn install_tray(
-    app: &mut App,
-    language: crate::models::LanguagePreference,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let menu = localized_tray_menu(app.handle(), language)?;
-
-    let icon = app
-        .default_window_icon()
-        .ok_or_else(|| std::io::Error::other("TokenLedger OMP application icon is unavailable"))?
-        .clone();
-    let tray = TrayIconBuilder::with_id("tokenledger-omp-tray")
-        .icon(icon)
-        .menu(&menu);
-    #[cfg(not(target_os = "linux"))]
-    let tray = tray
-        .tooltip("TokenLedger OMP")
-        .show_menu_on_left_click(false);
-    let tray = tray.on_menu_event(|app, event| match event.id.as_ref() {
+fn handle_tray_menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
+    match event.id.as_ref() {
         "open" => {
             app.state::<PopupDismissGuard>().cancel_pending();
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
@@ -171,7 +159,26 @@ fn install_tray(
             app.exit(0);
         }
         _ => {}
-    });
+    }
+}
+
+fn install_tray(
+    app: &AppHandle,
+    language: crate::models::LanguagePreference,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let menu = localized_tray_menu(app, language)?;
+
+    let icon = app
+        .default_window_icon()
+        .ok_or_else(|| std::io::Error::other("TokenLedger OMP application icon is unavailable"))?
+        .clone();
+    let tray = TrayIconBuilder::with_id(tray_presentation::TRAY_ID)
+        .icon(icon)
+        .menu(&menu);
+    #[cfg(not(target_os = "linux"))]
+    let tray = tray
+        .tooltip("TokenLedger OMP")
+        .show_menu_on_left_click(false);
     #[cfg(not(target_os = "linux"))]
     let tray = tray.on_tray_icon_event(|tray, event| {
         tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
@@ -192,7 +199,7 @@ fn install_tray(
 }
 
 pub(crate) fn update_tray_language(app: &AppHandle, language: crate::models::LanguagePreference) {
-    let Some(tray) = app.tray_by_id("tokenledger-omp-tray") else {
+    let Some(tray) = app.tray_by_id(tray_presentation::TRAY_ID) else {
         return;
     };
     let result = localized_tray_menu(app, language).and_then(|menu| tray.set_menu(Some(menu)));
@@ -213,8 +220,8 @@ fn show_standalone_window_fallback(window: &tauri::WebviewWindow) {
     show_main_window(window);
 }
 
-#[cfg(target_os = "linux")]
-fn apply_linux_tray_fallback(app: &AppHandle) {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn apply_tray_fallback(app: &AppHandle) {
     let integration = app.state::<DesktopIntegration>();
     if !integration.disable_tray() {
         return;
@@ -223,7 +230,7 @@ fn apply_linux_tray_fallback(app: &AppHandle) {
         "lifecycle",
         "system tray became unavailable; using standalone window"
     );
-    let _ = app.remove_tray_by_id("tokenledger-omp-tray");
+    let _ = app.remove_tray_by_id(tray_presentation::TRAY_ID);
     app.state::<PopupDismissGuard>().cancel_pending();
 
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
@@ -259,7 +266,7 @@ fn spawn_status_notifier_monitor(app: AppHandle) {
             }
             let fallback_app = monitor_app.clone();
             if monitor_app
-                .run_on_main_thread(move || apply_linux_tray_fallback(&fallback_app))
+                .run_on_main_thread(move || apply_tray_fallback(&fallback_app))
                 .is_err()
             {
                 app_warn!(
@@ -271,7 +278,7 @@ fn spawn_status_notifier_monitor(app: AppHandle) {
         .is_err()
     {
         app_warn!("lifecycle", "system tray monitor could not be started");
-        apply_linux_tray_fallback(&app);
+        apply_tray_fallback(&app);
     }
 }
 
@@ -412,6 +419,16 @@ pub(crate) fn autostart_is_enabled(app: &AppHandle) -> Result<bool, ()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    if !windows_desktop::can_start() {
+        logging::init(logging::default_log_path(), models::LogLevel::Info);
+        app_warn!(
+            "lifecycle",
+            "skipped launch on an inactive Windows desktop before opening WebView2"
+        );
+        return;
+    }
+
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -444,6 +461,8 @@ pub fn run() {
                 desktop_integration.tray_available()
             );
             app.manage(desktop_integration.clone());
+            #[cfg(target_os = "windows")]
+            app.manage(windows_tray::Monitor::default());
 
             let app_data_dir = app.path().app_data_dir()?;
             let database_path = app_data_dir.join("tokenledger-omp.db");
@@ -511,8 +530,11 @@ pub fn run() {
             }
 
             let tray_installed = if desktop_integration.tray_available() {
-                match install_tray(app, settings.get().language) {
+                // Tauri menu listeners are global and survive replacement of the tray icon.
+                app.on_menu_event(handle_tray_menu);
+                match install_tray(app.handle(), settings.get().language) {
                     Ok(()) => {
+                        #[cfg(not(target_os = "windows"))]
                         app_info!("lifecycle", "system tray integration ready");
                         true
                     }
@@ -522,7 +544,7 @@ pub fn run() {
                             "system tray integration failed; using standalone window: {error}"
                         );
                         desktop_integration.disable_tray();
-                        let _ = app.remove_tray_by_id("tokenledger-omp-tray");
+                        let _ = app.remove_tray_by_id(tray_presentation::TRAY_ID);
                         false
                     }
                 }
@@ -557,6 +579,10 @@ pub fn run() {
                 &settings.get(),
                 settings.registry(),
             );
+            #[cfg(target_os = "windows")]
+            if !desktop_integration.is_floating() && windows_desktop::launched_from_shortcut() {
+                window::activate_existing_instance(app.handle());
+            }
             spawn_startup_credential_detection(
                 app.handle().clone(),
                 registry,

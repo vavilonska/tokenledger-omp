@@ -300,13 +300,15 @@ pub fn activate_existing_instance(app: &AppHandle) {
 }
 
 fn position_popup(window: &WebviewWindow) {
-    if cfg!(target_os = "linux") {
-        let _ = window.center();
-    } else {
-        let _ = window
+    // A shortcut can show the panel before the first tray event supplies a position.
+    if cfg!(target_os = "linux")
+        || window
             .as_ref()
             .window()
-            .move_window_constrained(Position::TrayCenter);
+            .move_window_constrained(Position::TrayCenter)
+            .is_err()
+    {
+        let _ = window.center();
     }
 }
 
