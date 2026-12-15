@@ -31,6 +31,12 @@ enum AuthSource {
     Keychain,
 }
 
+pub(super) enum TokenSaveError {
+    SameAccountConflict,
+    AccountChanged,
+    WriteFailed,
+}
+
 impl CodexAuthState {
     pub fn has_local_credentials() -> bool {
         let file_credentials = auth_paths().into_iter().any(|path| {
@@ -146,18 +152,39 @@ impl CodexAuthState {
             .is_some_and(|date| now.signed_duration_since(date.to_utc()).num_days() > 8)
     }
 
+    // A wham request selects its pool with an explicit account header. Token
+    // contents and refresh timestamps are not identifiers for that pool.
+    fn same_request_account(&self, current: &Self) -> bool {
+        self.account_id
+            .as_deref()
+            .zip(current.account_id.as_deref())
+            .is_some_and(|(a, b)| !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()))
+    }
+
+    pub(super) fn request_account_is_current(&self) -> bool {
+        self.reload()
+            .is_ok_and(|current| self.same_request_account(&current))
+    }
+
     pub(super) fn update_and_save_if_current(
         &mut self,
         access_token: String,
         refresh_token: Option<String>,
         id_token: Option<String>,
         now: DateTime<Utc>,
-    ) -> Result<(), CodexError> {
-        let current = self.reload().map_err(|_| CodexError::AccountChanged)?;
+    ) -> Result<(), TokenSaveError> {
+        let current = self.reload().map_err(|_| TokenSaveError::AccountChanged)?;
         if current.document != self.document {
-            return Err(CodexError::AccountChanged);
+            // Reject every competing write. Classify the conflict from this
+            // exact read: a later reload could already have switched back.
+            return Err(if self.same_request_account(&current) {
+                TokenSaveError::SameAccountConflict
+            } else {
+                TokenSaveError::AccountChanged
+            });
         }
         self.update_and_save(access_token, refresh_token, id_token, now)
+            .map_err(|_| TokenSaveError::WriteFailed)
     }
 
     fn update_and_save(
@@ -522,7 +549,7 @@ mod tests {
             )
             .unwrap_err();
 
-        assert!(matches!(error, CodexError::AccountChanged));
+        assert!(matches!(error, super::TokenSaveError::AccountChanged));
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(persisted, replacement);

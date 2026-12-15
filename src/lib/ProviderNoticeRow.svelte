@@ -14,9 +14,9 @@
   role={notice.tone === 'warning' ? 'status' : undefined}
 >
   <span class="provider-notice-icon"><Icon name="warning" size={12} strokeWidth={2} /></span>
-  <span class="provider-notice-copy"
-    ><strong>{notice.title}</strong><small>{notice.message}</small></span
-  >
+  <span class="provider-notice-copy">
+    <strong>{notice.title}</strong><small>{notice.message}</small>
+  </span>
 </div>
 
 <style>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { costReading, costTooltip, creditHistory } from './costDisplay';
+  import { costReading, costTooltip } from './costDisplay';
   import Icon from './Icon.svelte';
   import { formatMetricValue, formatSpendValue, totalSpendRingCenter } from './metricFormat';
   import SelectMenu from './SelectMenu.svelte';
@@ -8,7 +8,7 @@
   import { TOTAL_SPEND_GEOMETRY } from './shareCard';
   import { ringSectorPath, spendRingArcs } from './spendRing';
   import { emptySpendMessage, projectSpend, type SpendProjection } from './totalSpend';
-  import { providerFamily } from './providerIconPaths';
+  import { providerFamily, supportsCodexCredits } from './providerIconPaths';
   import type { AppSettings, UsageHistory } from './types';
 
   interface Props {
@@ -20,21 +20,24 @@
   }
   let { providers, settings, catalog, onChange, onShare }: Props = $props();
   const providerDisplayName = (id: string) => catalog.displayName(id, settings.providerNames);
-  const credits = $derived(
-    settings.costDisplay === 'codexCredits' && settings.totalSpendMetric !== 'tokens',
-  );
-  const displayedProviders = $derived(
-    credits
-      ? providers
-          .filter((provider) => provider.usage.creditUsage != null)
-          .map((provider) => ({ ...provider, usage: creditHistory(provider.usage) }))
-      : providers,
-  );
   const projection = $derived(
-    projectSpend(displayedProviders, settings.totalSpendPeriod, settings.totalSpendMetric),
+    projectSpend(
+      providers,
+      settings.totalSpendPeriod,
+      settings.totalSpendMetric,
+      settings.costDisplay,
+    ),
   );
+  const credits = $derived(projection.credits);
   const providerNames = $derived(
-    displayedProviders.map((provider) => providerDisplayName(provider.id)),
+    (credits ? providers.filter(({ id }) => supportsCodexCredits(id)) : providers).map(({ id }) =>
+      providerDisplayName(id),
+    ),
+  );
+  const included = $derived(
+    providerNames.length
+      ? `Only includes ${providerNames.join(' and ')}`
+      : 'Credit estimate unavailable',
   );
   const ringSegments = $derived(spendRingArcs(projection.slices));
   const periodIndex = $derived(
@@ -68,10 +71,8 @@
     if (value === null) return undefined;
     if (credits)
       return [
-        costTooltip(value, true),
-        projection.estimateComplete
-          ? undefined
-          : 'Partial estimate: some usage has unknown model pricing or request speed',
+        costTooltip(value, true, settings.totalSpendMetric === 'costPerMillion'),
+        projection.estimateComplete ? undefined : 'Credit data or pricing is incomplete.',
       ]
         .filter(Boolean)
         .join('\n');
@@ -114,20 +115,27 @@
     <button
       type="button"
       class:active={settings.costDisplay !== 'codexCredits'}
-      onclick={() => patch({ costDisplay: 'apiUsd' })}>API USD</button
+      onclick={() => patch({ costDisplay: 'apiUsd' })}
     >
+      API USD
+    </button>
     <button
       type="button"
       class:active={settings.costDisplay === 'codexCredits'}
-      onclick={() => patch({ costDisplay: 'codexCredits' })}>Codex credits</button
+      onclick={() => patch({ costDisplay: 'codexCredits' })}
     >
+      Codex credits
+    </button>
   </div>
   {#if settings.totalSpendMetric !== 'tokens' && !projection.estimateComplete}
     <small
       class="cost-basis-note"
-      data-tooltip="Some usage has unknown model pricing or request speed"
-      >{credits ? 'Partial credit estimate' : 'Partial cost estimate'}</small
+      data-tooltip={credits
+        ? 'Credit data or pricing is incomplete.'
+        : 'Some usage has unknown model pricing or request speed'}
     >
+      {credits ? 'Partial credit estimate' : 'Partial cost estimate'}
+    </small>
     {#if settings.totalSpendMetric === 'costPerMillion'}
       <small class="cost-basis-note">Average covers fully priced providers only</small>
     {/if}
@@ -147,10 +155,12 @@
       />
       <span
         class="icon-button icon-button--plain total-card__info"
-        data-tooltip={`Only includes ${providerNames.join(' and ')}.`}
-        aria-label={`Only includes ${providerNames.join(' and ')}`}
-        role="img"><Icon name="about" size={13} strokeWidth={1.9} /></span
+        data-tooltip={`${included}.`}
+        aria-label={included}
+        role="img"
       >
+        <Icon name="about" size={13} strokeWidth={1.9} />
+      </span>
     </div>
     <button
       class="icon-button icon-button--plain total-card__share"
@@ -158,8 +168,9 @@
       aria-label={`Share ${metricTitle()} Screenshot`}
       data-tooltip="Share Screenshot"
       onclick={share}
-      ><Icon name={shareCopied ? 'check' : 'share'} size={14} strokeWidth={1.8} /></button
     >
+      <Icon name={shareCopied ? 'check' : 'share'} size={14} strokeWidth={1.8} />
+    </button>
   </div>
   <div class="total-card">
     <div class="period-switcher" aria-label="Total Spend period">
@@ -173,8 +184,9 @@
           class:active={settings.totalSpendPeriod === option[0]}
           type="button"
           onclick={() => patch({ totalSpendPeriod: option[0] as AppSettings['totalSpendPeriod'] })}
-          >{option[1]}</button
         >
+          {option[1]}
+        </button>
       {/each}
     </div>
     {#if projection.centerValue === null}
@@ -201,23 +213,27 @@
             {/each}
           </svg>
           <div class="spend-ring__label" data-tooltip={centerTooltip(projection.centerValue)}>
-            <strong>{ringCenter(projection.centerValue).primary}</strong><span
-              >{ringCenter(projection.centerValue).unit}</span
-            >
+            <strong>{ringCenter(projection.centerValue).primary}</strong><span>
+              {ringCenter(projection.centerValue).unit}
+            </span>
           </div>
         </div>
         <div class="spend-legend">
           {#each projection.slices as provider (provider.id)}
-            <span
-              ><i
+            <span>
+              <i
                 style={`background: var(--provider-${providerFamily(provider.id)}, var(--provider))`}
-              ></i>{providerDisplayName(provider.id)}</span
-            ><strong data-tooltip={credits ? costTooltip(provider.value, true) : undefined}
-              >{display(provider.value)}{settings.totalSpendMetric !== 'tokens' &&
+              ></i>{providerDisplayName(provider.id)}
+            </span><strong
+              data-tooltip={credits
+                ? costTooltip(provider.value, true, settings.totalSpendMetric === 'costPerMillion')
+                : undefined}
+            >
+              {display(provider.value)}{settings.totalSpendMetric !== 'tokens' &&
               !provider.period.estimateComplete
                 ? ' partial'
-                : ''}</strong
-            >
+                : ''}
+            </strong>
           {/each}
         </div>
       </div>

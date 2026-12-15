@@ -1,17 +1,26 @@
 mod cli;
+pub(super) mod local_usage;
 mod mapper;
-mod statusline;
+mod native_usage;
+pub(super) mod statusline;
 
-use std::path::PathBuf;
+pub(super) use native_usage::file_receipt;
+
+use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Utc};
 
 use crate::{
     models::{
         MetricDefinition, MetricSection, ProviderDefinition, ProviderErrorKind, ProviderSnapshot,
-        UsageHistory,
+        UsageHistory, UsagePeriodSelection,
     },
-    providers::{ProviderError, UsageProvider},
+    pricing::PricingStore,
+    providers::{
+        log_usage::{scan_or_cached_usage, LogCacheError},
+        CacheIdentity, ProviderError, UsageProvider,
+    },
+    storage::Storage,
 };
 
 pub(crate) use mapper::observe_weekly_quotas;
@@ -23,7 +32,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         display_name: "Antigravity".into(),
         short_name: "A".into(),
         fallback_enabled: false,
-        local_usage_source_note: None,
+        local_usage_source_note: Some(local_usage::SOURCE_NOTE.into()),
         links: vec![],
         metrics: vec![
             MetricDefinition::quota(
@@ -36,7 +45,7 @@ pub(crate) fn definition() -> ProviderDefinition {
                 true,
                 "S",
             )
-            .with_quota_reset(),
+            .with_quota_reset(Some(UsagePeriodSelection::SessionCycle)),
             MetricDefinition::quota(
                 "antigravity.geminiWeekly",
                 "Weekly",
@@ -47,7 +56,7 @@ pub(crate) fn definition() -> ProviderDefinition {
                 true,
                 "W",
             )
-            .with_quota_reset(),
+            .with_quota_reset(Some(UsagePeriodSelection::WeeklyCycle)),
             MetricDefinition::quota(
                 "antigravity.claude",
                 "Claude",
@@ -58,7 +67,7 @@ pub(crate) fn definition() -> ProviderDefinition {
                 false,
                 "C",
             )
-            .with_quota_reset(),
+            .with_quota_reset(None),
             MetricDefinition::quota(
                 "antigravity.claudeWeekly",
                 "Claude Weekly",
@@ -69,7 +78,43 @@ pub(crate) fn definition() -> ProviderDefinition {
                 false,
                 "CW",
             )
-            .with_quota_reset(),
+            .with_quota_reset(None),
+            MetricDefinition::trend("antigravity.trend"),
+            MetricDefinition::usage(
+                "antigravity.sessionCycle",
+                "5h API Value",
+                UsagePeriodSelection::SessionCycle,
+                MetricSection::OnDemand,
+                "5$",
+            ),
+            MetricDefinition::usage(
+                "antigravity.weeklyCycle",
+                "Weekly API Value",
+                UsagePeriodSelection::WeeklyCycle,
+                MetricSection::OnDemand,
+                "W$",
+            ),
+            MetricDefinition::usage(
+                "antigravity.today",
+                "Today",
+                UsagePeriodSelection::Today,
+                MetricSection::OnDemand,
+                "T",
+            ),
+            MetricDefinition::usage(
+                "antigravity.yesterday",
+                "Yesterday",
+                UsagePeriodSelection::Yesterday,
+                MetricSection::OnDemand,
+                "Y",
+            ),
+            MetricDefinition::usage(
+                "antigravity.last30",
+                "Last 30 Days",
+                UsagePeriodSelection::Last30Days,
+                MetricSection::OnDemand,
+                "M",
+            ),
         ],
     }
 }
@@ -77,15 +122,101 @@ pub(crate) fn definition() -> ProviderDefinition {
 pub struct AntigravityProvider {
     snapshot_path: PathBuf,
     tool_directory: PathBuf,
+    storage: Arc<Storage>,
+    pricing: Arc<PricingStore>,
 }
 
 impl AntigravityProvider {
-    pub fn new(snapshot_path: PathBuf, tool_directory: PathBuf) -> Self {
+    pub fn new(
+        snapshot_path: PathBuf,
+        tool_directory: PathBuf,
+        storage: Arc<Storage>,
+        pricing: Arc<PricingStore>,
+    ) -> Self {
         Self {
             snapshot_path,
             tool_directory,
+            storage,
+            pricing,
         }
     }
+
+    fn finish_refresh(
+        &self,
+        quotas: Result<(Option<String>, QuotaReport, DateTime<Utc>), QuotaError>,
+        now: impl FnOnce() -> DateTime<Utc>,
+        collect: impl FnOnce(&Storage) -> Result<local_usage::Observations, LogCacheError>,
+    ) -> Result<ProviderSnapshot, ProviderError> {
+        let (plan, report, observed_at, quota_error) = match quotas {
+            Ok((plan, report, at)) => (plan, report, at, None),
+            Err(error) => (None, QuotaReport::default(), now(), Some(error)),
+        };
+        let mut warnings = Vec::new();
+        let mut scan_failed = false;
+        let mut usage = scan_or_cached_usage(
+            &self.storage,
+            "antigravity",
+            CacheIdentity::Unscoped,
+            "Antigravity",
+            || {
+                collect(&self.storage)
+                    .and_then(|events| {
+                        local_usage::update_usage(
+                            &self.storage,
+                            events,
+                            observed_at,
+                            &self.pricing.current(),
+                            &report.windows,
+                            report.shared_argon,
+                        )
+                    })
+                    .inspect_err(|_| scan_failed = true)
+            },
+            &mut warnings,
+        );
+        if scan_failed {
+            // A cached open cycle could refer to a different identity or reset.
+            usage.session_cycle = None;
+            usage.weekly_cycle = None;
+            retain_weekly_history(&mut usage, observed_at);
+            usage.observed_reset_windows =
+                Some(local_usage::current_windows(&report.windows, observed_at));
+        }
+        if let Some(error) = quota_error {
+            if usage.daily.is_empty() && usage.weekly_cycles.is_empty() {
+                return Err(ProviderError::from_display(
+                    ProviderErrorKind::LocalData,
+                    error,
+                ));
+            }
+            warnings.push(error.to_string());
+        }
+        Ok(ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            plan,
+            quotas: report.windows,
+            value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage,
+            warnings,
+            refreshed_at: observed_at,
+        })
+    }
+}
+
+pub(crate) fn retain_weekly_history(usage: &mut UsageHistory, now: DateTime<Utc>) {
+    usage.weekly_cycles.retain_mut(|cycle| {
+        if cycle.ended_at.is_none() {
+            if cycle.scheduled_reset_at > now {
+                return false;
+            }
+            cycle.ended_at = Some(cycle.scheduled_reset_at);
+        }
+        let percent = cycle.usage.quota_used_percent;
+        local_usage::apply_quota(&mut cycle.usage, percent);
+        true
+    });
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +283,13 @@ impl UsageProvider for AntigravityProvider {
     }
 
     fn has_local_credentials(&self) -> bool {
-        statusline::is_available(&self.snapshot_path) || cli::is_available(&self.tool_directory)
+        statusline::is_available(&self.snapshot_path)
+            || native_usage::is_available()
+            || self
+                .storage
+                .has_usage_events("antigravity", "", 1)
+                .unwrap_or(false)
+            || cli::is_available(&self.tool_directory)
     }
 
     fn uses_snapshot_cache(&self) -> bool {
@@ -160,23 +297,12 @@ impl UsageProvider for AntigravityProvider {
     }
 
     fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
-        let (plan, report, observed_at) = select_quota_source(
+        let quotas = select_quota_source(
             statusline::quotas(&self.snapshot_path),
             || cli::quotas(&self.tool_directory),
             Utc::now,
-        )
-        .map_err(|error| ProviderError::from_display(ProviderErrorKind::LocalData, error))?;
-        Ok(ProviderSnapshot {
-            provider_id: "antigravity".into(),
-            plan,
-            quotas: report.windows,
-            value_metrics: Vec::new(),
-            status_metrics: Vec::new(),
-            notices: Vec::new(),
-            usage: UsageHistory::default(),
-            warnings: Vec::new(),
-            refreshed_at: observed_at,
-        })
+        );
+        self.finish_refresh(quotas, Utc::now, local_usage::collect)
     }
 }
 
@@ -316,5 +442,97 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Statusline snapshot:"));
         assert!(message.contains("Official agy CLI:"));
+    }
+
+    #[test]
+    fn enabled_refresh_keeps_local_facts_but_never_restores_missing_quota_or_plan() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let storage = Arc::new(Storage::open(&home.join("usage.db")).unwrap());
+        let provider = AntigravityProvider::new(
+            home.join("statusline.json"),
+            home.join("tools"),
+            storage.clone(),
+            Arc::new(PricingStore::new_without_refresh_for_test(home.join("pricing")).unwrap()),
+        );
+        let pi = home.join("pi");
+        let collect = |storage: &Storage| {
+            let (pi, incomplete) = crate::providers::pi_usage::antigravity_events_in(storage, &pi)?;
+            Ok(local_usage::Observations {
+                native: native_usage::scan_home(storage, Some(&home))?,
+                pi,
+                incomplete,
+            })
+        };
+        let unavailable = || {
+            select_quota_source(
+                Err(statusline::SnapshotError::Stale),
+                || Err(cli::CliError::Unavailable),
+                now,
+            )
+        };
+        let error = provider
+            .finish_refresh(unavailable(), now, collect)
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::LocalData);
+        let path = home.join(".gemini/antigravity/brain/deadbeef-abcd-1234-abcd-000000000001/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":1,
+                "created_at":now(), "model":"gemini-4-carbon",
+                "input_tokens":100, "cache_read_tokens":50, "output_tokens":20
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&pi).unwrap();
+        let pi_path = pi.join("session.jsonl");
+        std::fs::write(&pi_path, serde_json::json!({
+            "type":"message","id":"synthetic-request","timestamp":now(),
+            "message":{"role":"assistant","provider":"google-antigravity","model":"gemini-4-neon",
+                "usage":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":10,
+                         "cost":{"total":999}}}
+        }).to_string()).unwrap();
+        let live = select_quota_source(
+            Ok(statusline_report(
+                r#"{
+            "gemini-5h":{"remaining_fraction":0.5,"reset_time":"2026-11-30T13:00:00Z"},
+            "gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2026-12-02T12:00:00Z"}
+        }"#,
+            )),
+            || panic!("current statusline must win"),
+            now,
+        );
+        let prior = provider.finish_refresh(live, now, collect).unwrap();
+        assert_eq!(prior.plan.as_deref(), Some("Pro"));
+        let week = prior.usage.weekly_cycle.as_ref().unwrap();
+        assert_eq!(week.tokens, 180);
+        assert!((week.estimated_cost_usd.unwrap() - 0.000435).abs() < 1e-12);
+        assert!((week.estimated_limit_usd.unwrap() - 0.00174).abs() < 1e-12);
+        storage.save_snapshot(&prior).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(pi_path).unwrap();
+        let partial = provider
+            .finish_refresh(unavailable(), now, collect)
+            .unwrap();
+        assert!(partial.quotas.is_empty() && partial.plan.is_none());
+        assert!(partial
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Official agy CLI")));
+        assert_eq!(partial.usage.today.unwrap().tokens, 180);
+        assert!(partial.usage.weekly_cycle.is_none() && partial.usage.session_cycle.is_none());
+        assert!(partial.usage.weekly_cycles.is_empty());
+        let cached = provider
+            .finish_refresh(unavailable(), now, |_| {
+                Err(serde_json::from_str::<u8>("bad").unwrap_err().into())
+            })
+            .unwrap();
+        assert!(cached.quotas.is_empty() && cached.plan.is_none());
+        assert!(cached.usage.weekly_cycle.is_none() && cached.usage.session_cycle.is_none());
+        assert!(cached.usage.weekly_cycles.is_empty());
+        assert!(!cached.usage.observed_reset_windows.unwrap().weekly);
     }
 }

@@ -128,6 +128,22 @@ pub enum QuotaFormat {
     Count,
 }
 
+/// Independent subscription estimate. Amounts here are credits, never API dollars.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionEstimate {
+    pub local_credits: Option<f64>,
+    pub shared_used_percent: Option<f64>,
+    pub suspected_external_pp: Option<f64>,
+    pub denominator_percent: Option<f64>,
+    pub weekly_credits: Option<f64>,
+    pub pricing_complete: bool,
+    pub coverage_complete: bool,
+    pub hidden_reason: Option<String>,
+    pub algorithm_version: String,
+    pub cutoff_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsagePeriod {
@@ -137,6 +153,8 @@ pub struct UsagePeriod {
     pub estimated_limit_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_estimate: Option<SubscriptionEstimate>,
     #[serde(default = "default_true")]
     pub cost_estimated: bool,
     pub estimate_complete: bool,
@@ -216,6 +234,14 @@ pub struct DailyUsage {
     pub estimate_complete: bool,
 }
 
+/// Reset anchors for device-local estimates; not proof of account ownership.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedResetWindows {
+    pub session: bool,
+    pub weekly: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageHistory {
@@ -232,6 +258,8 @@ pub struct UsageHistory {
     pub weekly_cycle: Option<UsagePeriod>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weekly_cycles: Vec<ResetCycleUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_reset_windows: Option<ObservedResetWindows>,
     pub daily: Vec<DailyUsage>,
     pub unknown_models: Vec<String>,
 }
@@ -295,6 +323,8 @@ pub struct ProviderViewState {
     pub reset_credit_generation: Option<u64>,
     #[serde(skip)]
     pub(crate) reset_credit_subject: Option<ResetCreditSubject>,
+    #[serde(skip)]
+    pub(crate) paused_until: Option<DateTime<Utc>>,
     /// Completed quota observations only; never used to restore live quota.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weekly_quota_history: Vec<WeeklyQuotaCycle>,
@@ -312,6 +342,7 @@ impl Default for ProviderViewState {
             snapshot: None,
             reset_credit_generation: None,
             reset_credit_subject: None,
+            paused_until: None,
             weekly_quota_history: Vec::new(),
             source: SnapshotSource::None,
             refreshing: false,
@@ -404,7 +435,10 @@ pub struct TrayMetricDefinition {
 
 /// This metric's reset retires its current quota reading and makes refresh due.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct QuotaResetPolicy {}
+#[serde(rename_all = "camelCase")]
+pub struct QuotaResetPolicy {
+    pub usage_period: Option<UsagePeriodSelection>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -450,8 +484,8 @@ impl MetricDefinition {
         }
     }
 
-    pub fn with_quota_reset(mut self) -> Self {
-        self.quota_reset = Some(QuotaResetPolicy {});
+    pub fn with_quota_reset(mut self, usage_period: Option<UsagePeriodSelection>) -> Self {
+        self.quota_reset = Some(QuotaResetPolicy { usage_period });
         self
     }
 

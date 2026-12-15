@@ -12,7 +12,9 @@ use speed::{historical_codex_speed, resolve_speed, RecordedCost, SpeedEvidence};
 #[cfg(test)]
 mod regression;
 
-use super::super::log_usage::parse_log_timestamp;
+use super::activity::{timestamp as parse_timestamp, JournalActivity};
+
+use crate::providers::codex::observations::Evidence;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SessionUsageEvent {
@@ -29,6 +31,28 @@ pub(super) struct SessionUsageEvent {
     #[serde(default)]
     pub(super) anonymous_occurrence: u64,
     pub(super) timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_link: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) dedup_conflict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pricing_conflict: bool,
+    // Unlike metering and identity conflicts, a disagreement on inferred
+    // speed only vetoes pricing while that level of proof is authoritative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    speed_dispute: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) time_unverified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict_end_ms: Option<i64>,
+    // Provenance is not part of the durable event key. Only a single
+    // identified source may revise the billing evidence for its own row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) multiple_sources: bool,
     pub(super) model: String,
     pub(super) input: u64,
     pub(super) output: u64,
@@ -40,6 +64,8 @@ pub(super) struct SessionUsageEvent {
     pub(super) cache_write_12h: u64,
     #[serde(default)]
     pub(super) incomplete_cache_write: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invalid_token_field: bool,
     pub(super) total: u64,
     #[serde(default)]
     pub(super) cache_usage: Option<(u64, u64)>,
@@ -54,7 +80,16 @@ pub(super) struct SessionUsageEvent {
     pub(super) recorded_cost: Option<RecordedCost>,
     #[serde(default)]
     pub(super) speed_evidence: Option<SpeedEvidence>,
-    /// Replay requires proof from the raw journal: legacy `speed: null` can hide a tier conflict.
+    // Invalid or mutually exclusive tier metadata is positive evidence
+    // against a price. A missing tier, in contrast, can be supplemented.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tier_blocked: bool,
+    // A producer's rejected speed proof (including premiumRequests) is
+    // not the same as an absent hint when two originals are reconciled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inference_blocked: bool,
+    /// Replay requires positive permission from the raw journal. Neither an absent
+    /// `cost_recovery_blocked` nor a legacy `speed: null` rules out a tier conflict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cost_recovery_allowed: bool,
     /// Original independent orchestration buckets; input/output/cache_read above already include them.
@@ -63,14 +98,122 @@ pub(super) struct SessionUsageEvent {
 }
 
 impl SessionUsageEvent {
+    pub(super) fn is_memory(&self) -> bool {
+        self.entry_kind.as_deref() == Some("model_usage")
+            && self.purpose.as_deref() == Some("memory")
+    }
+
+    pub(super) fn interval(&self) -> (i64, i64) {
+        let at = self.timestamp.timestamp_millis();
+        (
+            self.started_ms.unwrap_or(at),
+            self.conflict_end_ms.unwrap_or(at),
+        )
+    }
+
+    fn speed_priority(&self) -> u8 {
+        match self.speed_evidence {
+            Some(SpeedEvidence::ExplicitTier) => 2,
+            Some(SpeedEvidence::AssistantBranch) => 1,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn has_pricing_conflict(&self) -> bool {
+        self.pricing_conflict || self.speed_dispute
+    }
+
+    pub(super) fn has_dedup_conflict(&self) -> bool {
+        // Only permanent contradictions belong in quota_vetoes. An unpriced
+        // request already blocks extrapolation and counts as real activity.
+        // A later tier can settle inference; an original can supersede forks.
+        self.dedup_conflict
+            || (self.inherited_from_fork == Some(false)
+                && (self.pricing_conflict
+                    || (self.speed_dispute
+                        && self.speed_evidence == Some(SpeedEvidence::ExplicitTier))))
+    }
+
+    fn merged_speed_dispute(&self, other: &Self) -> bool {
+        use std::cmp::Ordering;
+        if self.is_memory() && other.is_memory() {
+            return false;
+        }
+        // Reduce only peers at the strongest observed level. In particular,
+        // resolving a counter disagreement must not erase an explicit split.
+        match self.speed_priority().cmp(&other.speed_priority()) {
+            Ordering::Greater => self.speed_dispute,
+            Ordering::Less => other.speed_dispute,
+            Ordering::Equal => {
+                self.speed_dispute
+                    || other.speed_dispute
+                    || match (self.speed, other.speed) {
+                        (Some(a), Some(b)) => a != b,
+                        (Some(_), None) => other.inference_blocked,
+                        (None, Some(_)) => self.inference_blocked,
+                        (None, None) => false,
+                    }
+            }
+        }
+    }
+
+    fn disagrees_on_price(&self, other: &Self) -> bool {
+        self.model != other.model
+            || self.timestamp != other.timestamp
+            || self.total != other.total
+            || self.token_buckets() != other.token_buckets()
+            || self.cache_write_1h != other.cache_write_1h
+            || self.cache_write_12h != other.cache_write_12h
+            || self.has_complete_usage() != other.has_complete_usage()
+            || ((self.tier_blocked || other.tier_blocked)
+                && !(self.is_memory() && other.is_memory()))
+            || (self.entry_kind.is_some()
+                && other.entry_kind.is_some()
+                && self.is_memory() != other.is_memory())
+    }
+
+    // Equal-authority copies choose a whole observation, independently of
+    // traversal order. A contradictory amount is never priced from this choice.
+    fn display_rank(&self) -> impl Ord + '_ {
+        (
+            self.total,
+            self.token_buckets(),
+            self.cache_write_1h,
+            self.cache_write_12h,
+            self.has_complete_usage(),
+            self.speed_priority(),
+            self.speed.map(|speed| speed as u8),
+            self.inference_blocked,
+            self.timestamp,
+            &self.model,
+        )
+    }
+
+    pub(super) fn has_tokens(&self) -> bool {
+        self.total != 0
+            || self.token_buckets() != [0; 4]
+            || self.cache_write_1h != 0
+            || self.cache_write_12h != 0
+    }
+
     pub(super) fn is_astra_63_side_request(&self) -> bool {
-        self.model == "gpt-6.3-astra"
-            && self.entry_kind.as_deref() == Some("model_usage")
-            && matches!(self.purpose.as_deref(), Some("recap" | "title-fork"))
+        self.model == "gpt-6.3-astra" && self.entry_kind.as_deref() == Some("model_usage")
+    }
+
+    pub(super) fn needs_astra_source(&self) -> bool {
+        self.is_astra_63_side_request()
+            && match (self.speed, self.speed_evidence) {
+                (Some(_), Some(SpeedEvidence::ExplicitTier)) => false,
+                (Some(RequestSpeed::Standard), Some(SpeedEvidence::Codex63PremiumRequests)) => {
+                    self.inherited_from_fork != Some(false)
+                }
+                _ => true,
+            }
     }
 
     pub(super) fn has_complete_usage(&self) -> bool {
         !self.incomplete_cache_write
+            && !self.invalid_token_field
             && self.orchestration.as_ref().is_none_or(|usage| usage.valid)
             && checked_bucket_total(self.token_buckets()) == Some(self.total)
     }
@@ -82,6 +225,7 @@ impl SessionUsageEvent {
     pub(super) fn recover_retained_speed(&mut self) {
         if self.speed.is_some()
             || !self.cost_recovery_allowed
+            || self.inference_blocked
             || self.inherited_from_fork != Some(false)
             || self.cache_usage.is_none()
             || !self.has_complete_usage()
@@ -116,10 +260,34 @@ fn is_image_usage(entry_kind: Option<&str>, purpose: Option<&str>, model: &str) 
         || model == super::OMP_CODEX_IMAGE_MODEL
 }
 
+pub(super) fn stamp_sources(path: &std::path::Path, events: &mut [SessionUsageEvent]) {
+    use sha2::{Digest, Sha256};
+    if events.is_empty() {
+        return;
+    }
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let source = [
+        u64::from_le_bytes(digest[..8].try_into().unwrap()),
+        u64::from_le_bytes(digest[8..16].try_into().unwrap()),
+    ];
+    // Two rows with the same durable identity are not a single-file revision.
+    let mut seen = std::collections::HashSet::new();
+    for event in events {
+        event.source = Some(source);
+        if let Some(key) = super::request_key(
+            event.response_id.as_deref(),
+            event.id.as_deref(),
+            event.timestamp,
+            &event.model,
+        ) {
+            event.multiple_sources |= !seen.insert(key);
+        }
+    }
+}
+
 /// Select the whole authoritative fact, never splice one copy's cost into another's tokens.
 /// Original requests outrank legacy facts, which in turn outrank proven inherited copies.
-/// Equal-provenance copies cannot replace retained facts from another session; rereading the
-/// same source still applies parser corrections, including explicitly unknown tiers.
+/// A matching session is not proof that two copies came from one file.
 pub(super) fn merge_session_event(
     existing: &SessionUsageEvent,
     incoming: &SessionUsageEvent,
@@ -129,14 +297,80 @@ pub(super) fn merge_session_event(
         None => 1,
         Some(true) => 0,
     };
-    if authority(existing) > authority(incoming)
-        || (authority(existing) == authority(incoming)
-            && existing.session_id != incoming.session_id)
+    let equal_authority = authority(existing) == authority(incoming);
+    let distinct = existing.multiple_sources
+        || incoming.multiple_sources
+        || existing.session_id != incoming.session_id
+        || existing
+            .source
+            .zip(incoming.source)
+            .is_some_and(|(a, b)| a != b);
+    // An unstamped legacy copy cannot prove a same-file correction.
+    let independent = distinct
+        || ((existing.response_id.is_some() || existing.id.is_some())
+            && (existing.source.is_none() || incoming.source.is_none()));
+    // Billing disputes are local to one provenance level. Keep the winning
+    // level's dispute on promotion, never the superseded copies' dispute.
+    let peer_conflict = equal_authority
+        && (existing.pricing_conflict
+            || incoming.pricing_conflict
+            || (independent && existing.disagrees_on_price(incoming)));
+    let mut selected = if authority(existing) > authority(incoming)
+        || (equal_authority
+            && (independent || peer_conflict)
+            && existing.display_rank() > incoming.display_rank())
     {
         existing.clone()
     } else {
         incoming.clone()
+    };
+    // An inherited row carries a different session namespace; it cannot
+    // authenticate a completion for the parent or contradict its digest.
+    let links_disagree = existing.inherited_from_fork != Some(true)
+        && incoming.inherited_from_fork != Some(true)
+        && existing
+            .request_link
+            .as_deref()
+            .zip(incoming.request_link.as_deref())
+            .is_some_and(|(a, b)| a != b);
+    let starts_disagree = existing
+        .started_ms
+        .zip(incoming.started_ms)
+        .is_some_and(|(a, b)| a != b);
+    let (a, b) = existing.interval();
+    let (c, d) = incoming.interval();
+    let at = selected.timestamp.timestamp_millis();
+    selected.started_ms = (a.min(c) < at).then_some(a.min(c));
+    selected.conflict_end_ms = (b.max(d) > at).then_some(b.max(d));
+    selected.multiple_sources |= equal_authority && distinct;
+    if equal_authority && independent {
+        selected.speed_dispute = existing.merged_speed_dispute(incoming);
+        selected.multiple_sources |= selected.speed_dispute;
     }
+    selected.pricing_conflict |= peer_conflict;
+    selected.dedup_conflict = existing.dedup_conflict
+        || incoming.dedup_conflict
+        || existing.timestamp != incoming.timestamp
+        || existing.model != incoming.model
+        || starts_disagree
+        || links_disagree;
+    if selected.dedup_conflict || (equal_authority && independent) {
+        selected.time_unverified |= existing.time_unverified || incoming.time_unverified;
+    }
+    if selected.has_dedup_conflict() || selected.inherited_from_fork != Some(false) {
+        selected.request_link = None;
+    } else if selected.request_link.is_none() {
+        selected.request_link = [existing, incoming]
+            .into_iter()
+            .find(|event| {
+                event.request_link.is_some()
+                    && event.session_id == selected.session_id
+                    && event.inherited_from_fork == Some(false)
+                    && event.started_ms == selected.started_ms
+            })
+            .and_then(|event| event.request_link.clone());
+    }
+    selected
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,13 +430,19 @@ impl OrchestrationUsage {
 
 #[cfg(test)]
 pub(super) fn parse_jsonl(content: &str) -> Vec<SessionUsageEvent> {
-    parse_session_usage(content, false)
+    parse_session_usage(content, None, &mut Evidence::default())
+        .unwrap()
+        .0
 }
 
 pub(super) fn parse_session_usage(
     content: &str,
-    exclude_image_usage: bool,
-) -> Vec<SessionUsageEvent> {
+    mut images: Option<&mut Vec<(String, i64, i64)>>,
+    evidence: &mut Evidence,
+) -> Result<(Vec<SessionUsageEvent>, bool, bool), serde_json::Error> {
+    let previous_pending = evidence.activity.len();
+    let mut activity = JournalActivity::default();
+    let mut complete = true;
     let mut events = Vec::new();
     let mut has_header = false;
     let mut session_id = None;
@@ -212,12 +452,21 @@ pub(super) fn parse_session_usage(
     let mut branch_tiers = HashMap::<String, Option<Option<RequestSpeed>>>::new();
 
     for line in content.lines() {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(entry) = crate::providers::log_usage::parse_usage_json(line) else {
             // A damaged entry or an in-progress append must not hide later complete entries.
+            if !line.trim().is_empty() {
+                activity.invalid();
+            }
             continue;
         };
         let entry_type = entry.get("type").and_then(Value::as_str);
         if entry_type == Some("session") {
+            if has_header {
+                evidence
+                    .links
+                    .extend(activity.pending_link(session_id.as_deref()));
+                complete &= std::mem::take(&mut activity).finish(&mut evidence.activity);
+            }
             has_header = true;
             session_id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
             parent_session = entry.get("parentSession").and_then(Value::as_str).is_some();
@@ -255,6 +504,15 @@ pub(super) fn parse_session_usage(
             branch_tiers.insert(id.to_owned(), branch_tier);
         }
 
+        // Conflicting duplicate fields are non-string sentinels, including
+        // on the envelope. A damaged envelope cannot establish silence.
+        if (entry.get("type").is_some() && entry_type.is_none())
+            || (entry_type == Some("message") && entry["message"]["role"].as_str().is_none())
+        {
+            activity.invalid();
+            continue;
+        }
+        let span = activity.observe(&entry);
         let message = match entry_type {
             Some("message") => match entry.get("message") {
                 Some(message)
@@ -276,19 +534,34 @@ pub(super) fn parse_session_usage(
             .unwrap_or_default()
             .trim();
         let purpose = entry.get("purpose").and_then(Value::as_str);
-        if exclude_image_usage && is_image_usage(entry_type, purpose, model) {
-            continue;
+        if let Some(images) = images.as_deref_mut() {
+            if is_image_usage(entry_type, purpose, model) {
+                if let Some((timestamp, start)) = span {
+                    let key = super::session_key(
+                        message.get("responseId").and_then(Value::as_str),
+                        entry.get("id").and_then(Value::as_str),
+                        session_id.as_deref(),
+                        timestamp,
+                        model,
+                        0,
+                    )?;
+                    let end = timestamp.timestamp_millis();
+                    images.push((key, start.unwrap_or(end), end));
+                }
+                continue;
+            }
         }
         let Some(usage) = message.get("usage").and_then(Value::as_object) else {
             continue;
         };
-        let Some(timestamp) = entry
-            .get("timestamp")
-            .and_then(parse_timestamp)
-            .or_else(|| message.get("timestamp").and_then(parse_timestamp))
-        else {
+        let Some((timestamp, started_ms)) = span else {
             continue;
         };
+        // Omitted legacy fields default to zero. A present, invalid bucket
+        // must not certify itself via a total derived from that same fallback.
+        let invalid_token_field = ["input", "output", "cacheRead", "totalTokens"]
+            .iter()
+            .any(|key| usage.get(*key).is_some_and(|v| v.as_u64().is_none()));
         let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
         let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
         let cache_read = usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
@@ -359,6 +632,15 @@ pub(super) fn parse_session_usage(
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
             timestamp,
+            started_ms,
+            request_link: activity.take_closed_link(session_id.as_deref()),
+            dedup_conflict: false,
+            pricing_conflict: false,
+            speed_dispute: false,
+            time_unverified: !activity.time_verified(),
+            conflict_end_ms: None,
+            source: None,
+            multiple_sources: false,
             model: model.to_owned(),
             input,
             output,
@@ -367,12 +649,15 @@ pub(super) fn parse_session_usage(
             cache_write_1h,
             cache_write_12h,
             incomplete_cache_write,
+            invalid_token_field,
             total,
             speed: None,
             entry_kind: entry_type.map(str::to_owned),
             purpose: purpose.map(str::to_owned),
             recorded_cost: usage.get("cost").and_then(RecordedCost::from_value),
             speed_evidence: None,
+            tier_blocked: false,
+            inference_blocked: false,
             cost_recovery_allowed: false,
             orchestration,
         };
@@ -390,6 +675,7 @@ pub(super) fn parse_session_usage(
         );
         event.speed = speed;
         event.speed_evidence = speed_evidence;
+        event.tier_blocked = tier_blocks_recovery;
         event.cost_recovery_allowed = !tier_blocks_recovery
             && ["input", "output", "cacheRead", "cacheWrite"]
                 .into_iter()
@@ -402,9 +688,27 @@ pub(super) fn parse_session_usage(
             event.speed = Some(RequestSpeed::Standard);
             event.speed_evidence = Some(SpeedEvidence::Codex63PremiumRequests);
         }
+        event.inference_blocked = event.speed.is_none()
+            && !tier_blocks_recovery
+            && (usage.contains_key("cost")
+                && !event
+                    .recorded_cost
+                    .as_ref()
+                    .is_some_and(RecordedCost::zeroed)
+                || (matches!(model, "gpt-6.2-astra" | "gpt-6.2-sol")
+                    || event.is_astra_63_side_request())
+                    && usage.contains_key("premiumRequests"));
         events.push(event);
     }
-    events
+    evidence
+        .links
+        .extend(activity.pending_link(session_id.as_deref()));
+    complete &= activity.finish(&mut evidence.activity);
+    Ok((
+        events,
+        complete,
+        evidence.activity.len() == previous_pending,
+    ))
 }
 
 pub(super) fn normalize_anonymous_occurrences(events: &mut [SessionUsageEvent]) {
@@ -418,14 +722,6 @@ pub(super) fn normalize_anonymous_occurrences(events: &mut [SessionUsageEvent]) 
             .or_insert(0_u64);
         *occurrence += 1;
         event.anonymous_occurrence = *occurrence;
-    }
-}
-
-fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
-    if let Some(raw) = value.as_str() {
-        parse_log_timestamp(raw)
-    } else {
-        DateTime::from_timestamp_millis(value.as_i64()?)
     }
 }
 

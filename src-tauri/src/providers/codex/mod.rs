@@ -2,11 +2,16 @@ pub mod auth;
 pub mod client;
 pub mod local_usage;
 pub mod mapper;
+pub(crate) mod observations;
 pub mod reset_claim;
+
+// macOS candidate discovery also reads the user's Keychain.
+#[cfg(all(test, not(target_os = "macos")))]
+mod receipt_loss_tests;
 
 use std::{fmt, sync::Arc};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use thiserror::Error;
 
@@ -76,6 +81,16 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::OnDemand,
                 false,
                 "SW",
+            ),
+            MetricDefinition::quota(
+                "codex.creditLimit",
+                "Credit Limit",
+                "creditLimit",
+                false,
+                true,
+                MetricSection::OnDemand,
+                false,
+                "CL",
             ),
             MetricDefinition::trend("codex.trend"),
             MetricDefinition::usage(
@@ -184,6 +199,13 @@ pub struct CodexProvider {
     client: CodexClient,
 }
 
+enum ReceiptEffect {
+    Unproven,
+    Missing(DateTime<Utc>),
+    // The scan committed either a valid wham point or an explicit gap.
+    Journaled,
+}
+
 impl CodexProvider {
     pub fn new(storage: Arc<Storage>, pricing: Arc<PricingStore>) -> Result<Self, CodexError> {
         let account_identity = CodexAuthState::observed_account_identity()
@@ -200,39 +222,97 @@ impl CodexProvider {
     }
 
     pub fn refresh(&self) -> Result<ProviderSnapshot, CodexError> {
-        self.refresh_with_identity().map(|(snapshot, _)| snapshot)
+        self.refresh_with_identity(Utc::now)
+            .map(|(snapshot, _)| snapshot)
     }
 
     fn refresh_with_identity(
         &self,
+        clock: impl Fn() -> DateTime<Utc>,
     ) -> Result<(ProviderSnapshot, Option<ResetCreditSubject>), CodexError> {
-        let now = Utc::now();
+        let now = clock();
         let candidates = CodexAuthState::load_candidates()?;
         crate::app_debug!(
             "auth:codex",
             "credential candidates loaded ({})",
             candidates.len()
         );
-        let mut last_auth_error = None;
-        for mut auth in candidates {
+        let mut candidates = candidates.into_iter().peekable();
+        let mut deferred: Vec<(ResetCreditSubject, DateTime<Utc>)> = Vec::new();
+        while let Some(mut auth) = candidates.next() {
             let subject = ResetCreditSubject::from_auth(&auth);
-            match self.refresh_candidate(
-                &mut auth,
-                now,
-                subject.as_ref().map(ResetCreditSubject::identity_key),
-            ) {
-                // Reloads and token rotation in refresh_candidate preserve this identity.
-                Ok(snapshot) => return Ok((snapshot, subject)),
-                Err(
-                    error @ (CodexError::SessionExpired
+            let identity = subject.as_ref().map(ResetCreditSubject::identity_key);
+            let mut receipt = ReceiptEffect::Unproven;
+            let result = self.refresh_candidate(&mut auth, now, identity, &clock, &mut receipt);
+            // Check at the failure, not after another candidate might have
+            // restored the old account. A witnessed switch stays untrusted.
+            if matches!(receipt, ReceiptEffect::Unproven)
+                && !matches!(result, Ok(_) | Err(CodexError::AccountChanged))
+                && auth.request_account_is_current()
+            {
+                receipt = ReceiptEffect::Missing(clock());
+            }
+            let new_loss = match receipt {
+                ReceiptEffect::Missing(at)
+                    if !deferred
+                        .iter()
+                        .any(|(prior, _)| Some(prior) == subject.as_ref()) =>
+                {
+                    Some(at)
+                }
+                _ => None,
+            };
+            if matches!(
+                result,
+                Err(CodexError::SessionExpired
                     | CodexError::TokenConflict
                     | CodexError::TokenRevoked
-                    | CodexError::TokenExpired),
-                ) => last_auth_error = Some(error),
-                Err(error) => return Err(error),
+                    | CodexError::TokenExpired)
+            ) && candidates.peek().is_some()
+            {
+                if let (Some(subject), Some(at)) = (subject, new_loss) {
+                    deferred.push((subject, at));
+                }
+                continue;
             }
+
+            // Coalesce proven failures by pool. Merely starting a retry with
+            // the same credentials proves nothing about its final receipt.
+            if let (Some(id), Some(at)) = (identity, new_loss) {
+                self.record_wham_loss(id, at);
+            }
+            for (prior, at) in deferred {
+                if !matches!(receipt, ReceiptEffect::Journaled) || Some(&prior) != subject.as_ref()
+                {
+                    self.record_wham_loss(prior.identity_key(), at);
+                }
+            }
+            return result.map(|snapshot| (snapshot, subject));
         }
-        Err(last_auth_error.unwrap_or(CodexError::NotLoggedIn))
+        Err(CodexError::NotLoggedIn)
+    }
+
+    fn record_wham_loss(&self, id: &str, at: DateTime<Utc>) {
+        if self
+            .storage
+            .codex_refresh(|db| {
+                // Only a prior successful receipt establishes a baseline for
+                // this pool. A failed first request must not create an owner.
+                let known = db
+                    .prepare(
+                        "SELECT 1 FROM quota_coverage WHERE identity_key=?1
+                     AND source='wham' AND through_ms IS NOT NULL",
+                    )?
+                    .exists([id])?;
+                if known {
+                    observations::wham_loss(db, id, at.timestamp_millis())?;
+                }
+                Ok(())
+            })
+            .is_err()
+        {
+            crate::app_warn!("plugin:codex", "could not persist missing usage receipt");
+        }
     }
 
     fn ensure_candidate_identity(
@@ -256,8 +336,10 @@ impl CodexProvider {
     fn refresh_candidate(
         &self,
         auth: &mut CodexAuthState,
-        now: chrono::DateTime<Utc>,
+        now: DateTime<Utc>,
         account_identity: Option<&str>,
+        clock: &impl Fn() -> DateTime<Utc>,
+        receipt: &mut ReceiptEffect,
     ) -> Result<ProviderSnapshot, CodexError> {
         let mut warnings = Vec::new();
 
@@ -268,7 +350,7 @@ impl CodexProvider {
             }
         }
         if auth.needs_refresh(now) {
-            self.refresh_access_token(auth, now, &mut warnings)?;
+            self.refresh_access_token(auth, receipt, now, &mut warnings)?;
             Self::ensure_candidate_identity(auth, account_identity)?;
         }
 
@@ -279,13 +361,13 @@ impl CodexProvider {
             response.status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
-            self.refresh_access_token(auth, now, &mut warnings)?;
+            self.refresh_access_token(auth, receipt, now, &mut warnings)?;
             Self::ensure_candidate_identity(auth, account_identity)?;
             response = self
                 .client
                 .fetch_usage(&auth.access_token, auth.account_id.as_deref())?;
         }
-        let observed_at = Utc::now();
+        let observed_at = clock();
         let reset_credits = if response.status.is_success() {
             self.client
                 .fetch_reset_credits(&auth.access_token, auth.account_id.as_deref())
@@ -296,6 +378,7 @@ impl CodexProvider {
         let mapped = map_usage(&response, reset_credits.as_ref(), observed_at)?;
         // Reject a switched credential source before the scan persists quota evidence.
         Self::ensure_candidate_source_current(auth, account_identity)?;
+        let live = mapper::observed_week(&response, observed_at, auth.account_id.as_deref());
         let pricing = self.pricing.current();
         let usage = scan_or_cached_usage(
             &self.storage,
@@ -305,14 +388,22 @@ impl CodexProvider {
                 .unwrap_or(crate::providers::CacheIdentity::Unresolved),
             "Codex",
             || {
-                scan_local_usage(
+                let scan = scan_local_usage(
                     &self.storage,
                     observed_at,
                     &pricing,
                     &mapped.quotas,
                     auth.account_id.as_deref(),
                     account_identity,
-                )
+                    &live,
+                );
+                if scan.is_ok() {
+                    *receipt = ReceiptEffect::Journaled;
+                } else if auth.request_account_is_current() {
+                    // A rolled-back scan did not commit its receipt either.
+                    *receipt = ReceiptEffect::Missing(observed_at);
+                }
+                scan
             },
             &mut warnings,
         );
@@ -333,6 +424,7 @@ impl CodexProvider {
     fn refresh_access_token(
         &self,
         auth: &mut CodexAuthState,
+        receipt: &mut ReceiptEffect,
         now: chrono::DateTime<Utc>,
         warnings: &mut Vec<String>,
     ) -> Result<(), CodexError> {
@@ -348,8 +440,13 @@ impl CodexProvider {
             refreshed.id_token,
             now,
         ) {
-            if matches!(error, CodexError::AccountChanged) {
-                return Err(error);
+            match error {
+                auth::TokenSaveError::SameAccountConflict => {
+                    *receipt = ReceiptEffect::Missing(now);
+                    return Err(CodexError::AccountChanged);
+                }
+                auth::TokenSaveError::AccountChanged => return Err(CodexError::AccountChanged),
+                auth::TokenSaveError::WriteFailed => {}
             }
             crate::app_error!(
                 "auth:codex",
@@ -468,8 +565,9 @@ impl crate::providers::UsageProvider for CodexProvider {
     fn refresh_for_service(
         &self,
     ) -> Result<crate::providers::ProviderRefresh, crate::providers::ProviderError> {
-        let (snapshot, reset_credit_subject) =
-            self.refresh_with_identity().map_err(provider_error)?;
+        let (snapshot, reset_credit_subject) = self
+            .refresh_with_identity(Utc::now)
+            .map_err(provider_error)?;
         let identity = reset_credit_subject
             .as_ref()
             .map(|subject| subject.0.clone());
@@ -482,6 +580,7 @@ impl crate::providers::UsageProvider for CodexProvider {
                 identity,
             }),
             reset_credit_subject,
+            paused_until: None,
         })
     }
 }

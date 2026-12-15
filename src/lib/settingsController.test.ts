@@ -78,14 +78,37 @@ describe('SettingsController', () => {
 
     expect(controller.state?.settings.theme).toBe('dark');
     await vi.waitFor(() => expect(mocks.saveAppSettings).toHaveBeenCalledTimes(1));
-    expect(mocks.saveAppSettings).toHaveBeenCalledWith(expect.any(Object), 0, 0);
+    expect(mocks.saveAppSettings).toHaveBeenCalledWith(expect.any(Object), 0, 0, false);
     resolvers[0](settingsView('light', 1));
     await vi.waitFor(() => expect(mocks.saveAppSettings).toHaveBeenCalledTimes(2));
-    expect(mocks.saveAppSettings).toHaveBeenLastCalledWith(expect.any(Object), 1, 0);
+    expect(mocks.saveAppSettings).toHaveBeenLastCalledWith(expect.any(Object), 1, 0, false);
     resolvers[1](settingsView('dark', 2));
     await Promise.all([firstSave, secondSave]);
     expect(controller.state?.settings.theme).toBe('dark');
     expect(controller.state?.settingsRevision).toBe(2);
+  });
+
+  it('captures toggle intent when queued but takes both revisions from the last response', async () => {
+    const controller = new SettingsController(vi.fn());
+    const initial = settingsView('system', 3, 5);
+    controller.setState(initial);
+    // The system entry disappeared again before the first save returned.
+    mocks.saveAppSettings
+      .mockResolvedValueOnce(settingsView('system', 4, 6))
+      .mockResolvedValueOnce(settingsView('dark', 5, 7))
+      .mockResolvedValueOnce(settingsView('dark', 6, 7));
+
+    const enable = controller.save({ ...initial.settings, launchAtLogin: true });
+    const theme = controller.save({ ...controller.state!.settings, theme: 'dark' });
+    const disable = controller.save({ ...controller.state!.settings, launchAtLogin: false });
+    await Promise.all([enable, theme, disable]);
+
+    expect(mocks.saveAppSettings.mock.calls).toEqual([
+      [expect.objectContaining({ launchAtLogin: true }), 3, 5, true],
+      [expect.objectContaining({ theme: 'dark', launchAtLogin: true }), 4, 6, false],
+      [expect.objectContaining({ launchAtLogin: false }), 5, 7, true],
+    ]);
+    expect(controller.state).toEqual(settingsView('dark', 6, 7));
   });
 
   it('reloads persisted state after the latest save fails', async () => {
@@ -230,7 +253,7 @@ describe('SettingsController', () => {
     const controller = new SettingsController(onError);
     controller.setState(settingsView());
 
-    const save = controller.save(settingsView('light').settings);
+    const save = controller.save({ ...settingsView('light').settings, launchAtLogin: true });
     const reset = controller.runMutation(mutation);
 
     await expect(reset).rejects.toThrow('Settings changed before this operation could start.');
@@ -238,6 +261,7 @@ describe('SettingsController', () => {
     expect(mutation).not.toHaveBeenCalled();
     expect(mocks.getAppSettings).toHaveBeenCalledTimes(1);
     expect(controller.state?.settings.theme).toBe('dark');
+    expect(controller.state?.settings.launchAtLogin).toBe(false);
     expect(onError).toHaveBeenCalledWith('Settings changed.');
   });
 });

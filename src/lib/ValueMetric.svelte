@@ -102,8 +102,10 @@
           class="value-estimate"
           data-tooltip="Estimated locally, so it may differ from billed usage."
           aria-label="Estimated value"
-          role="img"><Icon name="about" size={11} strokeWidth={1.9} /></span
+          role="img"
         >
+          <Icon name="about" size={11} strokeWidth={1.9} />
+        </span>
       {/if}
     </button>
   {:else}
@@ -114,8 +116,10 @@
           class="value-estimate"
           data-tooltip="Estimated locally, so it may differ from billed usage."
           aria-label="Estimated value"
-          role="img"><Icon name="about" size={11} strokeWidth={1.9} /></span
+          role="img"
         >
+          <Icon name="about" size={11} strokeWidth={1.9} />
+        </span>
       {/if}
     </span>
   {/if}

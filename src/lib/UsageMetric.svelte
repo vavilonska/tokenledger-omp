@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { costReading, costTooltip } from './costDisplay';
+  import { costReading, costTooltip, subscriptionTooltip, usageReading } from './costDisplay';
   import Icon from './Icon.svelte';
   import CycleUsageDetail from './CycleUsageDetail.svelte';
   import { createDetailPopover } from './detailPopover.svelte';
   import type { DetailContent } from './detailPopoverProtocol';
-  import { formatMetricNumber, formatMetricValue } from './metricFormat';
+  import { formatMetricNumber, formatMetricValue, formatObservedPercent } from './metricFormat';
   import ModelUsageDetail from './ModelUsageDetail.svelte';
   import type { ResetCycleUsage, UsagePeriod } from './types';
 
@@ -13,10 +13,22 @@
     period: UsagePeriod | null;
     cycles?: ResetCycleUsage[];
     credits?: boolean;
+    allowLegacyQuota?: boolean;
+    localOnly?: boolean;
+    emptyCycleNote?: string;
   }
-  let { label, period, cycles = [], credits = false }: Props = $props();
+  let {
+    label,
+    period,
+    cycles = [],
+    credits = false,
+    allowLegacyQuota = false,
+    localOnly = false,
+    emptyCycleNote,
+  }: Props = $props();
+  const showLimit = $derived(allowLegacyQuota || localOnly);
   const detailContent = $derived.by((): DetailContent | null => {
-    if (cycles.length) return { kind: 'cycle', title: label, cycles, credits };
+    if (cycles.length) return { kind: 'cycle', title: label, cycles, credits, localOnly };
     if (period?.modelBreakdown?.models.length) {
       return {
         kind: 'model',
@@ -37,19 +49,32 @@
     hoverDelay: 400,
   });
 
-  function reading(value: UsagePeriod | null) {
-    if (!value) return credits ? 'Credit estimate unavailable' : 'No data';
-    const tokens = formatMetricValue(value.tokens, 'count', 'row', 'tokens');
-    if (value.estimatedCostUsd === null) return tokens;
-    if (value.estimateComplete && value.estimatedLimitUsd != null) {
-      const limit = costReading(value.estimatedLimitUsd, credits);
-      const used = costReading(value.estimatedCostUsd, credits);
-      return `~${limit} quota · ${used}`;
-    }
-    return `${costReading(value.estimatedCostUsd, credits)}${value.estimateComplete ? '' : ' partial'} · ${tokens}`;
-  }
+  const limitUsd = $derived(
+    showLimit && !period?.subscriptionEstimate ? period?.estimatedLimitUsd : null,
+  );
   function valueTooltip(value: UsagePeriod | null) {
     if (!value) return undefined;
+    if (value.subscriptionEstimate) return subscriptionTooltip(value, credits);
+    if (localOnly) {
+      const limit = value.estimateComplete ? value.estimatedLimitUsd : null;
+      return [
+        costTooltip(value.estimatedCostUsd),
+        formatMetricValue(value.tokens, 'count', 'full', 'tokens'),
+        value.quotaUsedPercent == null
+          ? 'Quota observation unavailable'
+          : `Server quota used: ${formatObservedPercent(value.quotaUsedPercent)}`,
+        limit != null
+          ? `Estimated quota: ${costReading(limit, false, true)}`
+          : value.estimateComplete
+            ? 'Quota estimate unavailable'
+            : 'Incomplete pricing; no quota estimate.',
+        limit != null
+          ? 'Based on local requests. Other devices or account switches can skew the estimate.'
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
     if (!value.estimateComplete)
       return [
         costTooltip(value.estimatedCostUsd, credits),
@@ -61,18 +86,13 @@
     if (credits)
       return [
         costTooltip(value.estimatedCostUsd, true),
-        value.estimatedLimitUsd == null
-          ? undefined
-          : `Estimated quota: ${costTooltip(value.estimatedLimitUsd, true)}`,
-        value.estimateComplete
-          ? undefined
-          : 'Partial estimate: some usage has unknown model pricing or request speed',
+        limitUsd == null ? undefined : `Estimated quota: ${costTooltip(limitUsd, true)}`,
       ]
         .filter(Boolean)
         .join('\n');
     if (value.modelBreakdown?.models.length) return undefined;
     const note =
-      value.estimatedLimitUsd != null
+      limitUsd != null
         ? `Inferred from ${value.quotaUsedPercent?.toFixed(1) ?? 'the reported'}% used; model mix affects this estimate`
         : value.estimatedCostUsd !== null && value.costEstimated
           ? 'Estimated locally, so it may be off'
@@ -84,9 +104,9 @@
       value.estimatedCostUsd === null
         ? undefined
         : formatMetricNumber(value.estimatedCostUsd, 'dollars', 'full'),
-      value.estimatedLimitUsd == null
+      limitUsd == null
         ? undefined
-        : `Estimated quota: ${formatMetricNumber(value.estimatedLimitUsd, 'dollars', 'full')}`,
+        : `Estimated quota: ${formatMetricNumber(limitUsd, 'dollars', 'full')}`,
       formatMetricValue(value.tokens, 'count', 'full', 'tokens'),
     ].filter(Boolean);
     return [...figures, note].filter(Boolean).join('\n');
@@ -97,27 +117,40 @@
   }
 </script>
 
-<div class="usage-row" class:usage-row--cycle={period?.estimatedLimitUsd != null}>
-  <span
-    >{label}{#if period?.unknownModels?.length}<i
+<div
+  class="usage-row"
+  class:usage-row--cycle={limitUsd != null || period?.subscriptionEstimate != null}
+  class:usage-row--subscription={period?.subscriptionEstimate != null}
+>
+  <span>
+    {label}{#if emptyCycleNote}<i
+        class="usage-label-warning"
+        data-tooltip={emptyCycleNote}
+        aria-label={emptyCycleNote}
+      >
+        <Icon name="warning" size={10} strokeWidth={2.2} />
+      </i>{:else if period?.unknownModels?.length}<i
         class="usage-label-warning"
         data-tooltip={unknownModelTooltip(period.unknownModels)}
         aria-label="This period used a model with unknown pricing"
-        ><Icon name="warning" size={10} strokeWidth={2.2} /></i
-      >{/if}</span
-  >
+      >
+        <Icon name="warning" size={10} strokeWidth={2.2} />
+      </i>{/if}
+  </span>
   <button
     type="button"
     class:usage-reading-interactive={detailContent !== null}
-    data-tooltip={valueTooltip(period)}
+    data-tooltip={detail.inline ? undefined : valueTooltip(period)}
     disabled={!detailContent}
     aria-expanded={detailContent ? detail.expanded : undefined}
     onmouseenter={detail.preview}
     onmouseleave={detail.triggerLeave}
     onfocus={detail.preview}
     onblur={detail.triggerBlur}
-    onclick={detail.press}>{reading(period)}</button
+    onclick={detail.press}
   >
+    {usageReading(period, credits, showLimit)}
+  </button>
 </div>
 
 {#if detail.inline && cycles.length}
@@ -125,6 +158,7 @@
     title={label}
     {cycles}
     {credits}
+    {localOnly}
     top={detail.top}
     onEnter={detail.panelEnter}
     onLeave={detail.panelLeave}
@@ -183,6 +217,13 @@
 
     .usage-row--cycle > button {
       font-size: 11px;
+    }
+
+    .usage-row--subscription > button {
+      min-width: 0;
+      white-space: normal;
+      text-wrap: balance;
+      overflow-wrap: anywhere;
     }
 
     .usage-reading-interactive {

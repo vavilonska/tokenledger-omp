@@ -1,10 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { observedUsage } from './costDisplay';
   import { resolvedLanguage } from './localization';
-  import { formatMetricNumber } from './metricFormat';
+  import { formatMetricNumber, formatObservedPercent } from './metricFormat';
   import type { ResetCycleUsage } from './types';
 
-  let { cycles }: { cycles: ResetCycleUsage[] } = $props();
+  let { cycles, localOnly = false }: { cycles: ResetCycleUsage[]; localOnly?: boolean } = $props();
   const ordered = $derived(
     [...cycles].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)),
   );
@@ -21,7 +22,7 @@
     }
   });
   const quotaMax = $derived(
-    Math.max(100, ...visible.map((cycle) => cycle.usage.quotaUsedPercent ?? 0)),
+    Math.max(100, ...visible.map((cycle) => observedUsage(cycle.usage) ?? 0)),
   );
   const tokenMax = $derived(Math.max(1, ...visible.map((cycle) => cycle.usage.tokens)));
   const metrics = ['quota', 'tokens'] as const;
@@ -34,7 +35,8 @@
   function value(cycle: ResetCycleUsage, metric: Metric) {
     if (metric === 'tokens')
       return `${formatMetricNumber(cycle.usage.tokens, 'count', 'full')} tokens`;
-    return cycle.usage.quotaUsedPercent == null ? 'Unknown' : `${cycle.usage.quotaUsedPercent}%`;
+    const shared = observedUsage(cycle.usage);
+    return shared == null ? 'Unknown' : formatObservedPercent(shared);
   }
 
   function fullRange(cycle: ResetCycleUsage) {
@@ -59,7 +61,7 @@
   }
 
   function height(cycle: ResetCycleUsage, metric: Metric) {
-    const amount = metric === 'quota' ? cycle.usage.quotaUsedPercent : cycle.usage.tokens;
+    const amount = metric === 'quota' ? observedUsage(cycle.usage) : cycle.usage.tokens;
     return amount == null
       ? 0
       : (Math.max(0, amount) / (metric === 'quota' ? quotaMax : tokenMax)) * 100;
@@ -97,15 +99,13 @@
         <strong>{label(metric)}</strong>
         <div class="chart-plot">
           <div class="chart-scale" aria-hidden="true">
-            <span
-              >{metric === 'quota'
-                ? `${quotaMax}%`
-                : formatMetricNumber(tokenMax, 'count', 'row')}</span
-            ><span>0</span>
+            <span>
+              {metric === 'quota' ? `${quotaMax}%` : formatMetricNumber(tokenMax, 'count', 'row')}
+            </span><span>0</span>
           </div>
           <div class="chart-bars" style={`--columns:${visible.length}`}>
             {#each visible as cycle (cycle.startedAt)}
-              {@const unknown = metric === 'quota' && cycle.usage.quotaUsedPercent == null}
+              {@const unknown = metric === 'quota' && observedUsage(cycle.usage) == null}
               <button
                 type="button"
                 class:chart-selected={selected?.startedAt === cycle.startedAt}
@@ -119,10 +119,10 @@
                 onfocus={() => select(cycle)}
                 onclick={() => select(cycle)}
                 onkeydown={(event) => navigate(event, cycle, metric)}
-                ><span class="chart-bar" style={`height:${height(cycle, metric)}%`}
-                ></span>{#if unknown}<span class="chart-missing" aria-hidden="true">?</span
-                  >{/if}</button
               >
+                <span class="chart-bar" style={`height:${height(cycle, metric)}%`}
+                ></span>{#if unknown}<span class="chart-missing" aria-hidden="true">?</span>{/if}
+              </button>
             {/each}
           </div>
         </div>
@@ -130,33 +130,35 @@
     {/each}
     <div class="chart-axis" style={`--columns:${visible.length}`} aria-hidden="true">
       {#each visible as cycle (cycle.startedAt)}
-        <span class:axis-selected={selected?.startedAt === cycle.startedAt}
-          >{date(cycle.startedAt)}{#if !cycle.endedAt}<small>Current</small>{/if}</span
-        >
+        <span class:axis-selected={selected?.startedAt === cycle.startedAt}>
+          {date(cycle.startedAt)}{#if !cycle.endedAt}<small>Current</small>{/if}
+        </span>
       {/each}
     </div>
     {#if selected}
       <div class="chart-reading" role="status" aria-live="polite" aria-label="Selected cycle">
         <div>
-          <span>Started</span><time datetime={selected.startedAt}
-            >{date(selected.startedAt, true)}</time
-          >
+          <span>Started</span><time datetime={selected.startedAt}>
+            {date(selected.startedAt, true)}
+          </time>
         </div>
         <div>
-          <span>Ended</span>{#if selected.endedAt}<time datetime={selected.endedAt}
-              >{date(selected.endedAt, true)}</time
-            >{:else}<b>Current</b>{/if}
+          <span>Ended</span>{#if selected.endedAt}<time datetime={selected.endedAt}>
+              {date(selected.endedAt, true)}
+            </time>{:else}<b>Current</b>{/if}
         </div>
         <div><span>Observed quota consumption (%)</span><b>{value(selected, 'quota')}</b></div>
         <div>
-          <span>Cycle token usage</span><b
-            >{formatMetricNumber(selected.usage.tokens, 'count', 'full')}</b
-          >
+          <span>Cycle token usage</span><b>
+            {formatMetricNumber(selected.usage.tokens, 'count', 'full')}
+          </b>
         </div>
       </div>
     {/if}
     <p class="chart-note">
-      Server-observed percentage; tokens cover the whole cycle. Current cycle is in progress.
+      {localOnly
+        ? 'The server reports quota usage and reset times. Tokens cover only requests observed on this device.'
+        : 'Shared usage is reported by the server. Token counts come from local logs.'}
     </p>
   </div>
 {/if}

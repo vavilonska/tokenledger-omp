@@ -1,4 +1,4 @@
-import type { AppSettings } from './types';
+import type { AppSettings, QuotaWindow } from './types';
 
 export type MetricNumberKind = 'percent' | 'dollars' | 'count';
 export type MetricNumberStyle = 'tray' | 'row' | 'full';
@@ -27,6 +27,20 @@ const wholeDollarFormatter = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 0,
   maximumFractionDigits: 0,
 });
+
+export function creditLimitReading(quota: QuotaWindow): string | null {
+  return quota.id === 'creditLimit' &&
+    quota.unit === 'credits' &&
+    quota.usedValue != null &&
+    quota.limitValue != null
+    ? `${quota.usedValue} / ${quota.limitValue} credits used`
+    : null;
+}
+
+export function formatObservedPercent(value: number) {
+  // A small positive observation must not look like a reported zero.
+  return `${Number(value.toPrecision(6))}%`;
+}
 
 export function formatMetricNumber(
   value: number,

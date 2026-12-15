@@ -4,8 +4,36 @@ export type LanguagePreference = AppSettings['language'];
 
 const zhHans: Record<string, string> = {
   'Partial credit estimate': 'credit 为部分估算',
+  'Partial cost estimate': '费用为部分估算',
+  'Some usage has unknown model pricing or request speed': '部分用量的模型价格或请求速度未知',
+  'Average covers fully priced providers only': '均价仅包含计价完整的服务',
+  'No cost data for this period': '此期间暂无费用数据',
+  'No cost-per-token data for this period': '此期间暂无每百万 token 费用数据',
+  'No token data for this period': '此期间暂无 token 数据',
   '5h Credits': '5 小时 credit',
   'Weekly Credits': '每周 credit',
+  'Weekly plan equiv.': '每周订阅等值',
+  'Subscription equivalent': '订阅等值美元',
+  'Credit pricing': 'credit 计价',
+  '2,500 credits = $100': '2,500 credit = 100 美元',
+  'Shared usage': '共享已用',
+  'Suspected non-local usage': '疑似非本机用量',
+  'Estimation denominator': '估算分母',
+  'Quota hidden': '未显示估算额度',
+  Cutoff: '统计截止',
+  'API subtotal at cutoff': '截止时的 API 正价小计',
+  'Credit data or pricing is incomplete.': 'credit 数据或计价不完整。',
+  'Credit pricing is incomplete.': 'credit 计价不完整。',
+  'Local activity coverage is incomplete.': '本机活动记录覆盖不完整。',
+  'Not enough observations since the reset.': '重置后观测不足。',
+  'Local and shared usage changes overlap.': '本机活动与共享用量变化重叠。',
+  'Quota observations conflict.': '额度观测值冲突。',
+  'Waiting for the next quota observation.': '等待下一次额度观测。',
+  'The estimation denominator is below 5%.': '估算分母低于 5%。',
+  'No positive local credit usage.': '没有可用于估算的本机 credit 消耗。',
+  'Unconfirmed change in shared usage.': '共享用量变化尚未确认。',
+  'The exhaustion cutoff is uncertain.': '额度耗尽的截止时间不确定。',
+  'Insufficient evidence.': '证据不足。',
   'Cost Display': '计价显示',
   'API USD': 'API 正价',
   'Codex credits': 'Codex credit',
@@ -231,6 +259,10 @@ const zhHans: Record<string, string> = {
   'Weekly API Value': '每周 API 正价',
   'Extra Usage': '额外用量',
   'Rate Limit Resets': '限额重置次数',
+  'Credit Limit': '个人积分上限',
+  'Live usage paused': '实时用量查询已暂停',
+  'Showing the last successful limits': '显示上次成功查询的额度',
+  'Ready to retry': '可以重试',
   Credits: '余额',
   credits: '余额',
   available: '可用',
@@ -250,6 +282,26 @@ const zhHans: Record<string, string> = {
   'From your Claude usage history (estimated)': '来自 Claude 用量历史（估算）',
   'From your Cursor usage export': '来自 Cursor 用量导出',
   'From your Grok logs (estimated)': '来自 Grok 日志（估算）',
+  'Observed Antigravity usage · API list price estimate':
+    '本机观测的 Antigravity 用量 · API 正价估算',
+  'Locally observed Gemini usage · not account or billing totals':
+    '本机观测的 Gemini 用量 · 非账号或账单总额',
+  'No local usage was observed in this window.': '未观测到这个周期内的本机用量。',
+  'An observed reset time is required for this window.': '需要观测到重置时间才能确定该周期。',
+  'Quota observation unavailable': '无额度观测值',
+  'API list price estimate': 'API 正价估算',
+  'Quota estimate unavailable': '暂无额度估算',
+  'Incomplete pricing; no quota estimate.': '计价不完整，不推算额度。',
+  'Based on local requests. Other devices or account switches can skew the estimate.':
+    '仅依据本机观测到的请求。多设备使用或切换账号可能导致估算偏差。',
+  'Estimated quota = local API value ÷ server-reported share used. Usage cannot be separated by device or account. No estimate for 0% used, zero cost or partial pricing. Missing historical percentages stay unknown.':
+    '估算额度 = 本机观测请求的 API 正价 ÷ 服务器报告的已用比例。无法区分多设备或切换账号前后的用量。已用 0%、金额为零或计价不完整时不推算；历史缺失的百分比不补填。',
+  'The server reports quota usage and reset times. Tokens cover only requests observed on this device.':
+    '额度用量和重置时间由服务器报告；Token 仅来自本机观测到的请求。',
+  'Partial estimate: some usage has unknown model pricing or request speed':
+    '部分用量的模型价格或请求速度未知，仅估算已知部分。',
+  'Partial estimate: some usage has unknown model pricing or request speed. Shares use tokens.':
+    '部分用量的模型价格或请求速度未知，仅估算已知部分。占比按 Token 计算。',
   'Actual reset cycles': '实际重置周期',
   'Reset cycle charts': '重置周期图',
   'Selected cycle': '选中周期',
@@ -263,8 +315,8 @@ const zhHans: Record<string, string> = {
   'Originally scheduled reset': '原定重置时间',
   'Quota observations, not token usage or billing totals.':
     '此处是额度观测，不是 Token 用量或账单金额。',
-  'Server-observed percentage; tokens cover the whole cycle. Current cycle is in progress.':
-    '百分比来自服务器观测；Token 为完整周期用量。当前周期尚未结束。',
+  'Shared usage is reported by the server. Token counts come from local logs.':
+    '共享已用比例来自服务器；Token 数来自本机日志。',
   'Cycle model usage': '周期模型用量',
   'Show cycle model usage': '显示周期模型用量',
   Model: '模型',
@@ -365,14 +417,23 @@ function translateValue(value: string): string {
   const normalized = value.replace(/\s+/g, ' ').trim();
   const normalizedExact = zhHans[normalized];
   if (normalizedExact) return normalizedExact;
+  if (value.includes('\n')) return value.split('\n').map(translateValue).join('\n');
   if (value.includes(' · ')) return value.split(' · ').map(translateValue).join(' · ');
 
   const replacements: Array<[RegExp, (...parts: string[]) => string]> = [
+    [
+      /^(Shared usage|Suspected non-local usage|Estimation denominator|Quota hidden|Cutoff|API subtotal at cutoff): (.+)$/,
+      (label, value) => `${translateValue(label)}：${translateValue(value)}`,
+    ],
+    [/^(.+) pp$/, (amount) => `${amount} 个百分点`],
+    [/^(.+) shared$/, (amount) => `共享已用 ${translateValue(amount)}`],
+    [/^(.+) local$/, (amount) => `本机小计 ${translateValue(amount)}`],
     [
       /^(Observed quota consumption \(%\)|Cycle token usage): (.+)$/,
       (label, amount) => `${translateValue(label)}：${translateValue(amount)}`,
     ],
     [/^(.+) – Current$/, (start) => `${start} – 当前`],
+    [/^(.+) – now$/, (start) => `${start} – 现在`],
     [/^Next update in (\d+)m$/, (amount) => `${amount} 分钟后更新`],
     [/^Next update in (\d+)s$/, (amount) => `${amount} 秒后更新`],
     [/^Last updated (\d+)m ago$/, (amount) => `${amount} 分钟前更新`],
@@ -400,15 +461,16 @@ function translateValue(value: string): string {
     [/^Show (.+)$/, (name) => `显示 ${translateValue(name)}`],
     [/^Drag (.+) to reorder$/, (name) => `拖动 ${name} 进行排序`],
     [/^Configure (.+)$/, (name) => `配置 ${name}`],
+    [/^Retrying in about (\d+) minutes?$/, (minutes) => `约 ${minutes} 分钟后重试`],
     [/^Retrying (.+)$/, (name) => `正在重试 ${name}`],
     [/^Retry (.+)$/, (name) => `重试 ${name}`],
     [/^Reset (.+)$/, (name) => `重置 ${name}`],
     [/^Name for (.+)$/, (name) => `${name} 的名称`],
     [/^(.+) provider$/, (name) => `${name} 服务`],
-    [/^(.+) usage$/, (name) => `${name} 用量`],
     [/^(\d+) metrics$/, (amount) => `${amount} 个指标`],
     [/^(.+) options$/, (name) => `${translateValue(name)}选项`],
     [/^(.+) model usage$/, (name) => `${translateValue(name)}模型用量`],
+    [/^(.+) usage$/, (name) => `${name} 用量`],
     [/^(.+) reset cycle history$/, (name) => `${translateValue(name)}重置周期历史`],
     [/^(.+) quota history$/, (name) => `${translateValue(name)}额度历史`],
     [/^(.+) details$/, (name) => `${translateValue(name)}详情`],
@@ -420,6 +482,8 @@ function translateValue(value: string): string {
     [/^(.+): (\d+) available$/, (name, amount) => `${translateValue(name)}：${amount} 个可用`],
     [/^~(.+) quota$/, (amount) => `额度约 ${amount}`],
     [/^(.+) quota$/, (name) => `${translateValue(name)}额度`],
+    [/^(.+) credits used$/, (amount) => `已用 ${amount} 积分`],
+    [/^(.+) partial$/, (amount) => `${amount}（部分）`],
     [/^(.+) used$/, (amount) => `已用 ${translateValue(amount)}`],
     [/^(.+)% observed$/, (amount) => `已观测 ${amount}%`],
     [/^(.+) tokens$/, (amount) => `${amount} token`],
@@ -432,6 +496,7 @@ function translateValue(value: string): string {
     [/^(.+)% (left|used)$/, (amount, state) => `${state === 'left' ? '剩余' : '已用'} ${amount}%`],
     [/^~(.+)% spare$/, (amount) => `预计剩余约 ${amount}%`],
     [/^Estimated quota: (.+)$/, (amount) => `估算额度：${amount}`],
+    [/^Server quota used: (.+)%$/, (amount) => `服务器报告已用额度：${amount}%`],
     [
       /^Inferred from (.+)% used; model mix affects this estimate$/,
       (amount) => `根据已用 ${amount}% 推算；模型组合会影响估算结果`,

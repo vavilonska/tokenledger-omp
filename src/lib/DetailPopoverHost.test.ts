@@ -68,6 +68,51 @@ afterEach(() => {
 });
 
 describe('native detail host', () => {
+  it('keeps fractional observed quota separate from local tokens in both languages', async () => {
+    await mountHost();
+    const detail = {
+      id: 30,
+      appearance: { language: 'zh-CN' },
+      focus: false,
+      content: {
+        kind: 'cycle',
+        title: 'Weekly API Value',
+        localOnly: true,
+        credits: false,
+        cycles: [
+          {
+            ...currentCycle,
+            usage: { ...currentCycle.usage, quotaUsedPercent: 0.25, estimatedLimitUsd: 800 },
+          },
+          {
+            ...currentCycle,
+            startedAt: '2025-12-25T00:00:00Z',
+            endedAt: currentCycle.startedAt,
+            scheduledResetAt: currentCycle.startedAt,
+          },
+        ],
+      },
+    } satisfies DetailPresentation;
+    await send(detail);
+    const card = await screen.findByRole('tooltip', { name: '每周 API 正价重置周期历史' });
+    expect(card).toHaveTextContent('额度约 $800.00');
+    expect(card).toHaveTextContent('已观测 0.25%');
+    expect(card).toHaveTextContent('无法区分多设备或切换账号');
+    expect(card).toHaveTextContent('暂无额度估算');
+    expect(card).toHaveTextContent('无额度观测值');
+    const chart = within(card).getByRole('group', { name: '观测额度消耗（%）' });
+    const [past, current] = within(chart).getAllByRole('button');
+    expect(current).toHaveAccessibleName(/：0\.25%$/);
+    expect(past).toHaveAccessibleName(/：未知$/);
+    await fireEvent.click(past);
+    expect(within(card).getByRole('status')).toHaveTextContent('未知');
+    await send({ ...detail, appearance: { language: 'en' } });
+    expect(card).toHaveTextContent('~$800.00 quota');
+    expect(card).toHaveTextContent('local API value ÷ server-reported share used');
+    expect(card).toHaveTextContent('requests observed on this device');
+    expect(card).toHaveTextContent('Quota observation unavailable');
+  });
+
   it('renders the first presentation sent during readiness and sizes to the card, not the viewport', async () => {
     let notifyResize: (() => void) | undefined;
     vi.stubGlobal(

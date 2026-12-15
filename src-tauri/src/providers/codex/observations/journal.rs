@@ -1,0 +1,600 @@
+use super::*;
+use crate::storage::StorageError;
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    coverage::initialize(db)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS quota_observations (
+           identity_key TEXT NOT NULL, pool TEXT NOT NULL DEFAULT 'main' CHECK(pool='main'),
+           reset_ms INTEGER NOT NULL, period_seconds INTEGER NOT NULL DEFAULT 604800 CHECK(period_seconds=604800),
+           source TEXT NOT NULL, event_ms INTEGER NOT NULL, received_ms INTEGER NOT NULL,
+           used_percent REAL NOT NULL CHECK(used_percent BETWEEN 0 AND 100),
+           precision_ms INTEGER NOT NULL, quality TEXT NOT NULL, epoch INTEGER NOT NULL,
+           PRIMARY KEY(identity_key, reset_ms, source, event_ms, used_percent)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS quota_time ON quota_observations(identity_key,reset_ms,event_ms);
+         CREATE INDEX IF NOT EXISTS quota_source_time ON quota_observations(identity_key,source,event_ms);
+         CREATE INDEX IF NOT EXISTS quota_generation_time ON quota_observations(identity_key,event_ms,reset_ms);
+         CREATE INDEX IF NOT EXISTS quota_exhausted ON quota_observations(identity_key,reset_ms,event_ms) WHERE used_percent=100;
+         CREATE TABLE IF NOT EXISTS quota_legacy_cutoff(
+            identity_key TEXT NOT NULL,reset_ms INTEGER NOT NULL,cutoff_ms INTEGER NOT NULL,
+            PRIMARY KEY(identity_key,reset_ms)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS quota_coverage (
+           identity_key TEXT NOT NULL, source TEXT NOT NULL, through_ms INTEGER,
+           checked_ms INTEGER NOT NULL, complete INTEGER NOT NULL, epoch INTEGER NOT NULL,
+           PRIMARY KEY(identity_key,source)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS quota_windows (
+           identity_key TEXT NOT NULL, reset_ms INTEGER NOT NULL, source TEXT NOT NULL,
+           first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, first_used REAL NOT NULL,
+           last_used REAL NOT NULL, exhausted_ms INTEGER,
+           PRIMARY KEY(identity_key,reset_ms,source)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS quota_steps (
+           identity_key TEXT NOT NULL, reset_ms INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL,
+           high REAL NOT NULL, shadow_pp REAL NOT NULL, issue TEXT,
+           PRIMARY KEY(identity_key,reset_ms,b)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS quota_revisions ON quota_steps(identity_key,reset_ms,issue,b)
+           WHERE issue IS NOT NULL OR shadow_pp>0;
+         CREATE TABLE IF NOT EXISTS quota_rollout_blocks (
+           identity_key TEXT NOT NULL, day_ms INTEGER NOT NULL, digest BLOB NOT NULL,
+           PRIMARY KEY(identity_key,day_ms)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS quota_inputs (
+           identity_key TEXT NOT NULL, block_ms INTEGER NOT NULL, digest BLOB NOT NULL, end_ms INTEGER NOT NULL,
+           PRIMARY KEY(identity_key,block_ms)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS quota_vetoes (
+           identity_key TEXT NOT NULL, source TEXT NOT NULL, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+           PRIMARY KEY(identity_key,last_ms,first_ms,source)
+         ) WITHOUT ROWID;
+         CREATE VIEW IF NOT EXISTS quota_plateaus AS
+         WITH samples AS (
+           SELECT q.*, lag(event_ms) OVER (PARTITION BY identity_key,reset_ms,source ORDER BY event_ms,used_percent) AS prior_ms,
+             EXISTS(SELECT 1 FROM quota_observations p WHERE p.identity_key=q.identity_key AND p.event_ms=q.event_ms
+               AND (p.reset_ms<>q.reset_ms OR abs(p.used_percent-q.used_percent)>1e-9
+                  OR (p.used_percent<>q.used_percent AND (p.used_percent IN (0,100) OR q.used_percent IN (0,100))))) AS conflict
+           FROM quota_observations q
+         ), breaks AS (
+           SELECT *, CASE WHEN abs(lag(used_percent) OVER w-used_percent)<=1e-9 AND lag(epoch) OVER w=epoch
+             AND (lag(used_percent) OVER w=used_percent OR
+                  (lag(used_percent) OVER w NOT IN (0,100) AND used_percent NOT IN (0,100)))
+             AND NOT conflict AND NOT lag(conflict) OVER w AND event_ms-prior_ms <=
+             CASE WHEN source='omp_history' THEN 3900000 ELSE 330000 END
+             AND NOT EXISTS(SELECT 1 FROM quota_observations other WHERE other.identity_key=s.identity_key
+               AND other.event_ms>s.prior_ms AND other.event_ms<s.event_ms
+               AND (other.reset_ms<>s.reset_ms OR abs(other.used_percent-s.used_percent)>1e-9
+                  OR (other.used_percent<>s.used_percent AND (other.used_percent IN (0,100) OR s.used_percent IN (0,100)))))
+             THEN 0 ELSE 1 END AS split
+           FROM samples s WINDOW w AS (PARTITION BY identity_key,reset_ms,source ORDER BY event_ms,used_percent)
+         ), numbered AS (
+           SELECT *, sum(split) OVER (PARTITION BY identity_key,reset_ms,source ORDER BY event_ms,used_percent) AS segment FROM breaks
+         ) SELECT identity_key,reset_ms,source,used_percent,min(event_ms) AS first_seen,max(event_ms) AS last_seen,
+           count(*) AS sample_count, max(conflict) AS conflict FROM numbered GROUP BY identity_key,reset_ms,source,segment;",
+    )
+}
+
+type Dirty = BTreeMap<i64, i64>;
+fn mark(dirty: &mut Dirty, reset: i64, at: i64) {
+    dirty
+        .entry(reset)
+        .and_modify(|t| *t = (*t).min(at))
+        .or_insert(at);
+}
+
+// The file cache may replay an entire archive after a restart. Skip unchanged
+// days before attempting per-point SQL; hash the actual times, not the bucket.
+fn changed_rollouts(db: &Connection, id: &str, points: &[Point]) -> rusqlite::Result<Vec<Point>> {
+    let mut changed = Vec::new();
+    let mut receipt = db.prepare(
+        "INSERT INTO quota_rollout_blocks VALUES(?1,?2,?3)
+         ON CONFLICT(identity_key,day_ms) DO UPDATE SET digest=excluded.digest
+         WHERE digest<>excluded.digest",
+    )?;
+    for block in points.chunk_by(|a, b| a.at_ms / 86_400_000 == b.at_ms / 86_400_000) {
+        let mut hash = Sha256::new();
+        for p in block {
+            hash.update(p.at_ms.to_le_bytes());
+            hash.update(p.reset_ms.to_le_bytes());
+            hash.update(p.percent.to_le_bytes());
+        }
+        if receipt.execute(params![
+            id,
+            block[0].at_ms / 86_400_000 * 86_400_000,
+            hash.finalize().as_slice()
+        ])? != 0
+        {
+            changed.extend_from_slice(block);
+        }
+    }
+    Ok(changed)
+}
+
+// Only a successful full scan advances the local clock. Received times of
+// replayed points never advance a source's event cursor or establish freshness.
+fn ingest(
+    db: &Connection,
+    id: &str,
+    source: &str,
+    now: i64,
+    points: &[Point],
+    complete: bool,
+    dirty: &mut Dirty,
+) -> rusqlite::Result<()> {
+    let epoch: i64 = db.query_row(
+        "INSERT INTO quota_coverage VALUES(?1,?2,?3,?4,?5,0)
+         ON CONFLICT(identity_key,source) DO UPDATE SET
+          epoch=epoch+(NOT excluded.complete OR NOT complete),
+          through_ms=CASE WHEN excluded.complete THEN excluded.checked_ms ELSE through_ms END,
+          checked_ms=excluded.checked_ms,complete=excluded.complete RETURNING epoch",
+        params![id, source, complete.then_some(now), now, complete],
+        |row| row.get(0),
+    )?;
+    if points.is_empty() {
+        return Ok(());
+    }
+    let mut insert = db.prepare(
+        "INSERT INTO quota_observations(identity_key,reset_ms,source,event_ms,received_ms,used_percent,precision_ms,quality,epoch)
+         VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8) ON CONFLICT DO NOTHING")?;
+    let mut index = db.prepare(
+        "INSERT INTO quota_windows VALUES(?1,?2,?3,?4,?4,?5,?5,?6)
+         ON CONFLICT(identity_key,reset_ms,source) DO UPDATE SET
+           first_ms=min(first_ms,excluded.first_ms),last_ms=max(last_ms,excluded.last_ms),
+           first_used=CASE WHEN excluded.first_ms<first_ms THEN excluded.first_used ELSE first_used END,
+           last_used=CASE WHEN excluded.last_ms>last_ms THEN excluded.last_used ELSE last_used END,
+           exhausted_ms=coalesce(min(exhausted_ms,excluded.exhausted_ms),exhausted_ms,excluded.exhausted_ms)")?;
+    let quality = if source == "wham" {
+        "live-receipt"
+    } else {
+        "attributed-log"
+    };
+    for &p in points {
+        if !p.valid(now)
+            || insert.execute(params![
+                id, p.reset_ms, source, p.at_ms, now, p.percent, quality, epoch
+            ])? == 0
+        {
+            continue;
+        }
+        index.execute(params![
+            id,
+            p.reset_ms,
+            source,
+            p.at_ms,
+            p.percent,
+            (p.percent == 100.0).then_some(p.at_ms)
+        ])?;
+        mark(dirty, p.reset_ms, p.at_ms);
+    }
+    Ok(())
+}
+
+// This is an input-change index, not a quota time grid. Compare the same
+// deduplicated event stream used for pricing, including late and removed facts.
+fn changes(
+    db: &Connection,
+    id: &str,
+    ranges: &mut [(i64, i64)],
+    since: i64,
+) -> rusqlite::Result<Vec<(i64, i64)>> {
+    const BLOCK: i64 = 3_600_000;
+    ranges.sort_unstable();
+    let mut previous = db
+        .prepare("SELECT block_ms,digest,end_ms FROM quota_inputs WHERE identity_key=?1 AND block_ms>=?2")?
+        .query_map(params![id,since.div_euclid(BLOCK)*BLOCK], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?),
+            ))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let mut changed = Vec::new();
+    for chunk in ranges.chunk_by(|a, b| a.0.div_euclid(BLOCK) == b.0.div_euclid(BLOCK)) {
+        let start = chunk[0].0.div_euclid(BLOCK) * BLOCK;
+        let mut hash = Sha256::new();
+        let mut end = start;
+        for &(a, b) in chunk {
+            hash.update(a.to_le_bytes());
+            hash.update(b.to_le_bytes());
+            end = end.max(b);
+        }
+        let digest = hash.finalize();
+        let old = previous.remove(&start);
+        if old
+            .as_ref()
+            .is_some_and(|(bytes, _)| bytes.as_slice() == digest.as_slice())
+        {
+            continue;
+        }
+        changed.push((start, end.max(old.map_or(start, |(_, e)| e))));
+        db.execute(
+            "INSERT OR REPLACE INTO quota_inputs VALUES(?1,?2,?3,?4)",
+            params![id, start, digest.as_slice(), end],
+        )?;
+    }
+    for (start, (_, end)) in previous {
+        changed.push((start, end));
+        db.execute(
+            "DELETE FROM quota_inputs WHERE identity_key=?1 AND block_ms=?2",
+            params![id, start],
+        )?;
+    }
+    Ok(changed)
+}
+
+// A contradictory copy can have the exact same activity timestamps as
+// the accepted original. Journal the change in proof independently of the
+// activity digest; only the intersecting guards need their steps replayed.
+fn vetoes(
+    db: &Connection,
+    id: &str,
+    scan: &Scan<'_>,
+    floor: i64,
+    changed: &mut Vec<(i64, i64)>,
+) -> rusqlite::Result<Activity> {
+    for (source, log) in [
+        ("codex_jsonl", scan.codex),
+        ("omp_history", scan.omp),
+        ("pi", scan.pi),
+    ] {
+        if log.conflicts.is_empty() {
+            continue;
+        }
+        let mut save = db.prepare(
+            "INSERT INTO quota_vetoes(identity_key,source,first_ms,last_ms)
+            VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+        )?;
+        for &(a, b) in &log.conflicts {
+            if a > 0 && a <= b && b <= scan.now && save.execute(params![id, source, a, b])? != 0 {
+                changed.push((a, b));
+            }
+        }
+    }
+    let spans=db.prepare("SELECT first_ms,last_ms FROM quota_vetoes WHERE identity_key=?1 AND last_ms>=?2 ORDER BY first_ms")?
+        .query_map(params![id,floor-GUARD], |r|Ok((r.get(0)?,r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Activity::new(spans))
+}
+
+fn replay(
+    db: &Connection,
+    id: &str,
+    window: &Window,
+    from: i64,
+    gate: &Gate,
+) -> rusqlite::Result<()> {
+    let reset = window.reset;
+    // Resume with the high-water state immediately before the dirty suffix.
+    let seed = db.query_row("SELECT b,high FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND b<?3 ORDER BY b DESC LIMIT 1",
+        params![id, reset, from], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?))).optional()?;
+    let mut stmt = db.prepare(
+        "SELECT event_ms,used_percent,source FROM quota_observations WHERE identity_key=?1 AND reset_ms=?2 AND event_ms>=?3
+         ORDER BY event_ms")?;
+    let mut rows = stmt.query(params![id, reset, seed.map_or(0, |s| s.0)])?;
+    let mut points: Vec<Reading> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let at = row.get(0)?;
+        let value: f64 = row.get(1)?;
+        let sources = match row.get_ref(2)?.as_str().unwrap_or_default() {
+            "wham" => 1,
+            "omp_history" => 2,
+            _ => 4,
+        };
+        if let Some(last) = points.last_mut().filter(|r| r.at == at) {
+            last.conflict |= !equal_percent(last.value, value);
+            if sources == 1 {
+                last.value = value;
+            }
+            last.sources |= sources;
+        } else {
+            points.push(Reading {
+                at,
+                value,
+                sources,
+                conflict: false,
+            });
+        }
+    }
+    db.execute(
+        "DELETE FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND b>=?3",
+        params![id, reset, from],
+    )?;
+    let mut save = db.prepare("INSERT INTO quota_steps VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    let mut servers = points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.sources & 1 != 0);
+    let Some((mut start, first)) = servers.next() else {
+        return Ok(());
+    };
+    let mut high = seed.map_or(first.value, |s| s.1);
+    for (end, last) in servers {
+        let result = gate.evaluate(&points[start..=end], high, window.exhausted);
+        high = result.high;
+        if last.at >= from {
+            save.execute(params![
+                id,
+                reset,
+                points[start].at,
+                last.at,
+                high,
+                result.candidate,
+                result.issue
+            ])?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+struct Window {
+    reset: i64,
+    first: i64,
+    last: i64,
+    initial: f64,
+    used: f64,
+    exhausted: Option<i64>,
+    server: bool,
+    confirmed: bool,
+    conflicted: bool,
+}
+
+fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window>> {
+    // A log can establish a historical boundary or earlier exhaustion, never
+    // replace the server endpoints used for attribution.
+    let mut stmt = db.prepare(
+        "SELECT w.reset_ms,w.first_ms,w.last_ms,w.first_used,w.last_used,min(o.exhausted_ms),w.source='wham',
+         min(CASE WHEN o.source<>'codex_jsonl' THEN o.first_ms END)<max(CASE WHEN o.source<>'codex_jsonl' THEN o.last_ms END),
+         EXISTS(SELECT 1 FROM quota_windows other WHERE other.identity_key=w.identity_key AND other.reset_ms<>w.reset_ms
+           AND other.reset_ms>w.first_ms AND other.reset_ms<=w.last_ms+604800000
+           AND other.first_ms<=w.last_ms AND other.last_ms>=w.first_ms AND EXISTS(
+             SELECT 1 FROM quota_observations p WHERE p.identity_key=w.identity_key AND p.reset_ms=other.reset_ms
+               AND p.event_ms BETWEEN w.first_ms AND w.last_ms))
+         FROM quota_windows w JOIN quota_windows o USING(identity_key,reset_ms)
+         WHERE w.identity_key=?1 AND w.reset_ms>=?2 AND (w.source='wham' OR (w.source='omp_history' AND NOT EXISTS(
+         SELECT 1 FROM quota_windows s WHERE s.identity_key=w.identity_key AND s.reset_ms=w.reset_ms AND s.source='wham')))
+         GROUP BY w.reset_ms ORDER BY w.first_ms,w.reset_ms")?;
+    let rows = stmt.query_map(params![id, floor + WEEK], |r| {
+        Ok(Window {
+            reset: r.get(0)?,
+            first: r.get(1)?,
+            last: r.get(2)?,
+            initial: r.get(3)?,
+            used: r.get(4)?,
+            exhausted: r.get(5)?,
+            server: r.get(6)?,
+            confirmed: r.get(7)?,
+            conflicted: r.get(8)?,
+        })
+    })?;
+    let mut windows = rows.collect::<Result<Vec<_>, _>>()?;
+    // A late lower reading can disprove an old 100% timestamp. The raw
+    // observation remains, but only the final uncontested plateau can cap C.
+    let mut trusted=db.prepare(
+        "SELECT min(p.event_ms) FROM quota_observations p WHERE p.identity_key=?1 AND p.reset_ms=?2 AND p.used_percent=100
+         AND NOT EXISTS(SELECT 1 FROM quota_observations q WHERE q.identity_key=p.identity_key AND q.reset_ms=p.reset_ms
+             AND q.event_ms>=p.event_ms AND q.used_percent<100)")?;
+    for w in &mut windows {
+        if let Some(raw) = w.exhausted {
+            w.exhausted = trusted.query_row(params![id, w.reset], |r| r.get(0))?;
+            w.conflicted |= w.exhausted != Some(raw);
+        }
+    }
+    // Resolve by event order, not by deadline order. In A -> B -> A the
+    // returning A cannot extend an earlier cycle or erase a confirmed B.
+    let mut prior=db.prepare(
+        "SELECT event_ms,used_percent FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms=?2 AND source=?3 AND event_ms<?4 ORDER BY event_ms DESC LIMIT 1")?;
+    let mut accepted: Vec<Window> = Vec::new();
+    for mut w in windows {
+        let start = w.reset - WEEK;
+        if let Some(prev) = accepted.last_mut().filter(|p| start < p.reset) {
+            let before = prior
+                .query_row(
+                    params![
+                        id,
+                        prev.reset,
+                        if prev.server { "wham" } else { "omp_history" },
+                        w.first
+                    ],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
+                )
+                .optional()?;
+            let confirmed = w.confirmed
+                && before.is_some_and(|(at, p)| {
+                    at < start
+                        && (w.initial == 0.0 || (w.initial < p && !equal_percent(w.initial, p)))
+                });
+            if !confirmed {
+                // An auxiliary boundary may be too weak to create a new
+                // cycle and still be strong enough to disprove continuity.
+                prev.conflicted = true;
+                if w.server && !prev.server && prev.last >= start {
+                    accepted.pop();
+                    w.conflicted = true;
+                } else {
+                    continue;
+                }
+            } else if prev.last >= w.first {
+                let (at, percent) = before.expect("confirmed predecessor");
+                prev.last = at;
+                prev.used = percent;
+                prev.exhausted = prev.exhausted.filter(|t| *t < start);
+                prev.conflicted = true;
+                w.conflicted = true;
+            }
+        }
+        accepted.push(w);
+    }
+    Ok(accepted)
+}
+
+fn assess(
+    db: &Connection,
+    id: &str,
+    w: &Window,
+    covered: bool,
+    disputed: bool,
+) -> rusqlite::Result<Assessment> {
+    let (total,issue): (f64,Option<String>) = db.query_row(
+        "SELECT coalesce(sum(shadow_pp),0),coalesce(min(nullif(issue,'incompleteCoverage')),min(issue))
+         FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND (issue IS NOT NULL OR shadow_pp>0)",
+        params![id,w.reset], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let reason = if w.conflicted || disputed {
+        Some("conflict")
+    } else if !w.server {
+        Some("incompleteCoverage")
+    } else if w.initial != 0.0 {
+        Some("coldStart")
+    } else if w.exhausted.is_some() && w.used < 100.0 {
+        Some("exhaustionBoundary")
+    } else if let Some(issue) = issue {
+        Some(match issue.as_str() {
+            "mixed" => "mixed",
+            "pending" => "pending",
+            "exhaustionBoundary" => "exhaustionBoundary",
+            "incompleteCoverage" => "incompleteCoverage",
+            _ => "conflict",
+        })
+    } else if !covered {
+        Some("incompleteCoverage")
+    } else if SHADOW && total > 0.0 {
+        Some("shadow")
+    } else {
+        None
+    };
+    Ok(Assessment {
+        cutoff: w.exhausted.map_or(w.last, |t| t.min(w.last)),
+        external: reason.is_none().then_some(total),
+        reason,
+    })
+}
+
+#[cfg(test)]
+pub(in crate::providers::codex) fn observe(
+    db: &Connection,
+    id: &str,
+    scan: Scan<'_>,
+) -> Result<Timeline, StorageError> {
+    observe_from(db, id, scan, None)
+}
+
+pub(in crate::providers::codex) fn observe_from(
+    db: &Connection,
+    id: &str,
+    scan: Scan<'_>,
+    from: Option<DateTime<Utc>>,
+) -> Result<Timeline, StorageError> {
+    let mut timeline = Timeline::default();
+    if id.is_empty() {
+        return Ok(timeline);
+    }
+    let gaps = coverage::track(db, id, &scan)?;
+    let mut dirty = Dirty::new();
+    let fresh =
+        scan.live.len() == 1 && scan.live[0].at_ms == scan.now && scan.live[0].valid(scan.now);
+    ingest(db, id, "wham", scan.now, scan.live, fresh, &mut dirty)?;
+    let mut ranges = Vec::with_capacity(
+        scan.codex.activity.len() + scan.omp.activity.len() + scan.pi.activity.len(),
+    );
+    for (source, evidence) in [
+        ("codex_jsonl", scan.codex),
+        ("omp_history", scan.omp),
+        ("pi", scan.pi),
+    ] {
+        let complete = coverage::complete(evidence, scan.now);
+        let native;
+        let points = if source == "codex_jsonl" && evidence.points.iter().all(|p| p.valid(scan.now))
+        {
+            native = changed_rollouts(db, id, &evidence.points)?;
+            &native
+        } else {
+            &evidence.points
+        };
+        ingest(db, id, source, scan.now, points, complete, &mut dirty)?;
+        ranges.extend_from_slice(&evidence.activity);
+    }
+    // Failure does not erase previously certified time. The retained
+    // watermark bounds that prefix; gaps can still revoke any part of it.
+    let through = db.query_row("SELECT CASE WHEN count(through_ms)=4 THEN min(through_ms) END FROM quota_coverage WHERE identity_key=?1",[id],|r|r.get::<_,Option<i64>>(0))?;
+    let floor = from.map_or(0, |t| t.timestamp_millis());
+    let all = windows(db, id, floor)?;
+    // The metering ledger can cover years. Only wham generations can have
+    // derived intervals, so pre-baseline activity never enters this index.
+    let since = all
+        .iter()
+        .filter(|w| w.server)
+        .map(|w| w.first - GUARD)
+        .min()
+        .unwrap_or(scan.now - GUARD);
+    ranges.retain(|&(_, end)| end >= since);
+    let mut changes = changes(db, id, &mut ranges, since)?;
+    let gate = Gate {
+        conflicts: vetoes(db, id, &scan, floor, &mut changes)?,
+        activity: Activity::new(ranges),
+        through,
+        gaps,
+    };
+    for w in &all {
+        let start = w.reset - WEEK;
+        if let Some(anchor) = anchor(w.reset, w.used, w.exhausted) {
+            timeline.anchors.push(anchor);
+        }
+        if w.server {
+            if let Some(at) = gate.gaps.changed_from.filter(|&at| at - GUARD <= w.last) {
+                mark(&mut dirty, w.reset, at - GUARD);
+            }
+            for &(a, b) in &changes {
+                if a - GUARD <= w.last && b.saturating_add(GUARD) >= w.first {
+                    mark(&mut dirty, w.reset, a - GUARD);
+                }
+            }
+            if let Some(t) = through {
+                let mature: Option<i64> = db.query_row("SELECT min(b) FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND issue='pending' AND b<=?3",params![id,w.reset,t-GUARD],|r|r.get(0))?;
+                if let Some(b) = mature {
+                    mark(&mut dirty, w.reset, b);
+                }
+            }
+            // A tentative successor may have paused this generation. Restore
+            // its complete prefix when the new boundary becomes provable.
+            if !w.conflicted && w.first < w.last && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2)",
+                params![id,w.reset],|r|r.get::<_,bool>(0))? {
+                mark(&mut dirty,w.reset,w.first);
+            }
+            if w.conflicted {
+                db.execute(
+                    "DELETE FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2",
+                    params![id, w.reset],
+                )?;
+            } else if let Some(&at) = dirty.get(&w.reset) {
+                replay(db, id, w, at, &gate)?;
+            }
+            if fresh
+                && scan.live[0].reset_ms == w.reset
+                && w.last == scan.now
+                && all.last().is_some_and(|latest| latest.reset == w.reset)
+            {
+                timeline.current_reset = Some(w.reset);
+            }
+        }
+        let cutoff = w.exhausted.unwrap_or(w.last);
+        let covered = through.is_some_and(|t| t >= w.last)
+            && !gate.gaps.overlaps(start, w.last)
+            && !gate.activity.crosses(cutoff)
+            && !scan
+                .pi
+                .activity
+                .iter()
+                .any(|&(a, b)| a <= w.last && b >= start);
+        timeline.estimates.insert(
+            w.reset,
+            assess(db, id, w, covered, gate.conflicts.overlaps(start, w.last))?,
+        );
+    }
+    Ok(timeline)
+}

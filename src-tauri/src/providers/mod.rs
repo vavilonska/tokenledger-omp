@@ -33,6 +33,10 @@ pub fn provider_family(provider_id: &str) -> &str {
         .unwrap_or(provider_id)
 }
 
+pub(crate) fn supports_codex_credits(provider_id: &str) -> bool {
+    provider_family(provider_id) == "codex"
+}
+
 pub fn is_claude_account_provider_id(provider_id: &str) -> bool {
     provider_id.strip_prefix("claude@").is_some_and(|suffix| {
         suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -65,6 +69,8 @@ pub enum CacheIdentity<'a> {
     Unscoped,
     Resolved(&'a str),
     Unresolved,
+    /// No proven binding; even a previously unscoped snapshot is ineligible.
+    Unavailable,
 }
 
 pub struct AccountRefresh {
@@ -75,6 +81,8 @@ pub struct AccountRefresh {
 
 pub struct ProviderRefresh {
     pub snapshot: ProviderSnapshot,
+    /// A cached view is not a live success and must not replace the persisted snapshot.
+    pub(crate) paused_until: Option<chrono::DateTime<chrono::Utc>>,
     pub cache_identity: Option<String>,
     pub account: Option<AccountRefresh>,
     pub(crate) reset_credit_subject: Option<codex::ResetCreditSubject>,
@@ -84,7 +92,7 @@ impl<'a> CacheIdentity<'a> {
     pub fn resolved_value(self) -> Option<&'a str> {
         match self {
             Self::Resolved(value) => Some(value),
-            Self::Unscoped | Self::Unresolved => None,
+            Self::Unscoped | Self::Unresolved | Self::Unavailable => None,
         }
     }
 }
@@ -94,6 +102,7 @@ impl<'a> CacheIdentity<'a> {
 pub struct ProviderError {
     kind: ProviderErrorKind,
     message: String,
+    discard_snapshot: bool,
 }
 
 impl ProviderError {
@@ -101,6 +110,7 @@ impl ProviderError {
         Self {
             kind,
             message: message.into(),
+            discard_snapshot: false,
         }
     }
 
@@ -110,6 +120,15 @@ impl ProviderError {
 
     pub fn kind(&self) -> ProviderErrorKind {
         self.kind
+    }
+
+    pub(crate) fn without_snapshot(mut self) -> Self {
+        self.discard_snapshot = true;
+        self
+    }
+
+    pub(crate) fn discards_snapshot(&self) -> bool {
+        self.discard_snapshot
     }
 }
 
@@ -122,10 +141,28 @@ pub trait UsageProvider: Send + Sync {
         let snapshot = self.refresh()?;
         Ok(ProviderRefresh {
             snapshot,
+            paused_until: None,
             cache_identity: self.cache_identity().resolved_value().map(str::to_owned),
             account: None,
             reset_credit_subject: None,
         })
+    }
+
+    /// Scheduled reads may reuse a recent success after verifying its credential binding.
+    fn refresh_when_due(&self) -> Result<ProviderRefresh, ProviderError> {
+        self.refresh_for_service()
+    }
+
+    /// Called on a blocking worker before returning a previously paused view.
+    fn can_reuse_paused_view(&self) -> bool {
+        false
+    }
+
+    /// Only validated results accepted by the service can seed in-memory success caches.
+    fn accept_refresh(&self, _refresh: &ProviderRefresh) {}
+
+    fn joins_active_refresh(&self) -> bool {
+        false
     }
 
     /// Whether successful snapshots can be reused after startup or a failed refresh.

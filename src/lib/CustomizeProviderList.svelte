@@ -80,31 +80,33 @@
           aria-label={`Move ${providerDisplayName(provider.id)}`}
           aria-describedby="reorder-instructions"
           aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-          ><Icon name="grip-lines" size={16} strokeWidth={2} /></span
         >
-        <button class="provider-list-main" type="button" onclick={() => onOpen(provider.id)}
-          ><ProviderIcon providerId={provider.id} /><span
-            ><b>{providerDisplayName(provider.id)}</b><small
-              >{provider.metrics.length} metrics</small
-            ></span
-          ></button
-        >
-        <label class="switch"
-          ><input
+          <Icon name="grip-lines" size={16} strokeWidth={2} />
+        </span>
+        <button class="provider-list-main" type="button" onclick={() => onOpen(provider.id)}>
+          <ProviderIcon providerId={provider.id} /><span>
+            <b>{providerDisplayName(provider.id)}</b><small>
+              {provider.metrics.length} metrics
+            </small>
+          </span>
+        </button>
+        <label class="switch">
+          <input
             aria-label={`Enable ${provider.id}`}
             type="checkbox"
             checked={provider.enabled}
             onchange={(event) =>
               updateProvider({ ...provider, enabled: event.currentTarget.checked })}
-          /><span></span></label
-        >
+          /><span></span>
+        </label>
         <button
           class="chevron"
           type="button"
           aria-label={`Customize ${provider.id}`}
           onclick={() => onOpen(provider.id)}
-          ><Icon name="chevron-right" size={13} strokeWidth={2.2} /></button
         >
+          <Icon name="chevron-right" size={13} strokeWidth={2.2} />
+        </button>
       </div>
     {/each}
   </div>

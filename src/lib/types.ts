@@ -43,11 +43,25 @@ export interface ProviderNotice {
   tone: 'info' | 'warning';
 }
 
+export interface SubscriptionEstimate {
+  localCredits: number | null;
+  sharedUsedPercent: number | null;
+  suspectedExternalPp: number | null;
+  denominatorPercent: number | null;
+  weeklyCredits: number | null;
+  pricingComplete: boolean;
+  coverageComplete: boolean;
+  hiddenReason: string | null;
+  algorithmVersion: string;
+  cutoffMs: number;
+}
+
 export interface UsagePeriod {
   tokens: number;
   estimatedCostUsd: number | null;
   estimatedLimitUsd?: number | null;
   quotaUsedPercent?: number | null;
+  subscriptionEstimate?: SubscriptionEstimate | null;
   costEstimated: boolean;
   estimateComplete: boolean;
   modelBreakdown?: ModelUsageBreakdown | null;
@@ -99,6 +113,11 @@ export interface DailyUsage {
   estimateComplete: boolean;
 }
 
+export interface ObservedResetWindows {
+  session: boolean;
+  weekly: boolean;
+}
+
 export interface UsageHistory {
   creditUsage?: UsageHistory | null;
   today: UsagePeriod | null;
@@ -107,6 +126,7 @@ export interface UsageHistory {
   sessionCycle?: UsagePeriod | null;
   weeklyCycle?: UsagePeriod | null;
   weeklyCycles?: ResetCycleUsage[];
+  observedResetWindows?: ObservedResetWindows | null;
   daily: DailyUsage[];
   unknownModels: string[];
 }
@@ -179,6 +199,10 @@ export interface TrayMetricDefinition {
   suffix: string | null;
 }
 
+export interface QuotaResetPolicy {
+  usagePeriod: Extract<MetricSource, { kind: 'usage' }>['period'] | null;
+}
+
 export interface MetricDefinition {
   id: string;
   label: string;
@@ -188,7 +212,7 @@ export interface MetricDefinition {
   defaultSection: MetricSection;
   defaultPinned: boolean;
   tray: TrayMetricDefinition | null;
-  quotaReset?: Record<string, never> | null;
+  quotaReset?: QuotaResetPolicy | null;
 }
 
 export interface ProviderLink {

@@ -64,6 +64,20 @@ export class ProviderCatalogIndex {
     );
   }
 
+  usageWindowExpired(snapshot: ProviderSnapshot, period: string, now: number) {
+    if (period !== 'sessionCycle' && period !== 'weeklyCycle') return false;
+    const resets = this.resetQuotas.get(snapshot.providerId);
+    if (!resets) return false;
+    return snapshot.quotas.some((quota) => {
+      const id = resets.get(quota.id);
+      return (
+        id !== undefined &&
+        this.metric(id)?.quotaReset?.usagePeriod === period &&
+        isQuotaResetElapsed(quota.resetsAt, now)
+      );
+    });
+  }
+
   displayName(id: string, providerNames?: Record<string, string>) {
     const customName = providerNames?.[id]?.trim();
     if (customName) return customName;
@@ -86,11 +100,15 @@ export class ProviderCatalogIndex {
   }
 }
 
-export function usageSourceNote(catalog: ProviderCatalogIndex, snapshot: ProviderSnapshot) {
+export function usageSourceNote(
+  catalog: ProviderCatalogIndex,
+  snapshot: ProviderSnapshot,
+  usage = snapshot.usage,
+) {
   return (
-    snapshot.usage.last30Days?.modelBreakdown?.sourceNote ??
-    snapshot.usage.today?.modelBreakdown?.sourceNote ??
-    snapshot.usage.yesterday?.modelBreakdown?.sourceNote ??
+    usage.last30Days?.modelBreakdown?.sourceNote ??
+    usage.today?.modelBreakdown?.sourceNote ??
+    usage.yesterday?.modelBreakdown?.sourceNote ??
     catalog.localUsageSourceNote(snapshot.providerId)
   );
 }

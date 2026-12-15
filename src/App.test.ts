@@ -400,7 +400,7 @@ describe('TokenLedger OMP dashboard', () => {
     expect(screen.getAllByRole('progressbar')).toHaveLength(6);
     expect(
       within(screen.getByRole('region', { name: 'Total Spend' })).getByRole('img', {
-        name: 'Only includes Claude and Codex',
+        name: 'Only includes Claude and Codex and Antigravity',
       }),
     ).toBeInTheDocument();
   });
@@ -412,6 +412,24 @@ describe('TokenLedger OMP dashboard', () => {
     const initial = structuredClone(antigravityState);
     const reset = new Date(clock + 1_000).toISOString();
     for (const quota of initial.snapshot!.quotas) quota.resetsAt = reset;
+    const week = {
+      tokens: 3000,
+      estimatedCostUsd: 1.3,
+      estimatedLimitUsd: 10,
+      quotaUsedPercent: 13,
+      costEstimated: true,
+      estimateComplete: true,
+    };
+    initial.snapshot!.usage.observedResetWindows = { session: true, weekly: true };
+    initial.snapshot!.usage.weeklyCycle = week;
+    initial.snapshot!.usage.weeklyCycles = [
+      {
+        startedAt: new Date(clock - 7 * 86_400_000 + 1_000).toISOString(),
+        scheduledResetAt: reset,
+        endedAt: null,
+        usage: week,
+      },
+    ];
     const initialUsage = { providers: { antigravity: initial } };
     const settings: SettingsViewState = {
       ...settingsState,
@@ -423,7 +441,7 @@ describe('TokenLedger OMP dashboard', () => {
             enabled: true,
             detected: true,
             expanded: false,
-            metrics: ['geminiPro', 'geminiWeekly'].map((id) => ({
+            metrics: ['geminiPro', 'geminiWeekly', 'sessionCycle', 'weeklyCycle'].map((id) => ({
               id: `antigravity.${id}`,
               enabled: true,
               section: 'alwaysVisible',
@@ -451,6 +469,8 @@ describe('TokenLedger OMP dashboard', () => {
         '13',
       );
       expect(requests()).toEqual([]);
+      expect(screen.getByText('~$10.00 quota · $1.30')).toBeVisible();
+      expect(screen.getByLabelText('No local usage was observed in this window.')).toBeVisible();
 
       await vi.advanceTimersByTimeAsync(1_000);
       const expiredSession = screen.getByRole('region', { name: 'Session quota' });
@@ -458,6 +478,10 @@ describe('TokenLedger OMP dashboard', () => {
       expect(within(expiredSession).getByText('No data')).toBeVisible();
       expect(within(expiredWeekly).getByText('No data')).toBeVisible();
       expect(within(expiredWeekly).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+      expect(screen.queryByText('~$10.00 quota · $1.30')).not.toBeInTheDocument();
+      expect(
+        screen.getAllByLabelText('An observed reset time is required for this window.'),
+      ).toHaveLength(2);
       expect(requests()).toEqual([
         ['refresh_provider_usage', { providerId: 'antigravity', force: false }],
       ]);
@@ -466,6 +490,17 @@ describe('TokenLedger OMP dashboard', () => {
         providers: {
           antigravity: {
             ...initial,
+            snapshot: {
+              ...initial.snapshot!,
+              quotas: [],
+              plan: null,
+              usage: {
+                ...initial.snapshot!.usage,
+                weeklyCycle: null,
+                observedResetWindows: { session: false, weekly: false },
+                weeklyCycles: [{ ...initial.snapshot!.usage.weeklyCycles![0], endedAt: reset }],
+              },
+            },
             weeklyQuotaHistory: [
               {
                 quotaId: 'geminiWeekly',
@@ -482,6 +517,16 @@ describe('TokenLedger OMP dashboard', () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect(within(expiredWeekly).getByText('No data')).toBeVisible();
       expect(requests()).toHaveLength(1);
+      const weekly = within(screen.getByRole('group', { name: 'Weekly API Value options' }));
+      await fireEvent.focus(weekly.getByRole('button', { name: 'No data' }));
+      await vi.advanceTimersByTimeAsync(400);
+      const localHistory = screen.getByRole('tooltip', {
+        name: 'Weekly API Value reset cycle history',
+      });
+      expect(localHistory).toHaveTextContent('~$10.00 quota');
+      expect(localHistory).toHaveTextContent('Tokens cover only requests observed on this device.');
+      expect(localHistory).not.toHaveTextContent('Current');
+      await fireEvent.blur(weekly.getByRole('button', { name: 'No data' }));
       expect(
         screen.queryByRole('button', { name: 'Session quota history' }),
       ).not.toBeInTheDocument();
@@ -565,6 +610,7 @@ describe('TokenLedger OMP dashboard', () => {
       expect(mocks.invoke).toHaveBeenCalledWith('save_app_settings', {
         expectedSettingsRevision: 0,
         expectedAccountRevision: 0,
+        launchAtLoginChanged: false,
         settings: expect.objectContaining({ providerNames: { claude: 'Personal' } }),
       }),
     );
@@ -654,6 +700,7 @@ describe('TokenLedger OMP dashboard', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('save_app_settings', {
       expectedSettingsRevision: 0,
       expectedAccountRevision: 0,
+      launchAtLoginChanged: false,
       settings: expect.objectContaining({ providerNames: { [providerId]: 'Client' } }),
     });
   });
@@ -722,6 +769,7 @@ describe('TokenLedger OMP dashboard', () => {
     expect(screen.queryByText('$3.84 · 2.1M tokens')).not.toBeInTheDocument();
     await fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
     expect(screen.getByText('$3.84 · 2.1M tokens')).toBeInTheDocument();
+    expect(screen.getByText('25.5125 / 200 credits used')).toBeVisible();
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith('save_app_settings', expect.any(Object)),
     );
@@ -932,7 +980,10 @@ describe('TokenLedger OMP dashboard', () => {
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith(
         'save_app_settings',
-        expect.objectContaining({ settings: expect.objectContaining({ logLevel: 'debug' }) }),
+        expect.objectContaining({
+          launchAtLoginChanged: false,
+          settings: expect.objectContaining({ logLevel: 'debug' }),
+        }),
       ),
     );
 

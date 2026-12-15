@@ -244,28 +244,26 @@ fn resolved_groups(
                 .filter(|metric| metric.pinned)
                 .filter_map(|metric| {
                     let metric_definition = registry.metric(&metric.id)?;
-                    let mut resolved = if snapshot.usage.credit_usage.is_some()
+                    let mut resolved = if crate::providers::supports_codex_credits(&snapshot.provider_id)
                         && settings.cost_display == crate::models::CostDisplay::CodexCredits
                         && matches!(metric_definition.source, MetricSource::Usage { .. })
                     {
                         let MetricSource::Usage { period } = metric_definition.source else {
                             unreachable!()
                         };
-                        let mut credit_snapshot = snapshot.clone();
-                        credit_snapshot.usage = snapshot
-                            .usage
-                            .credit_usage
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_default();
-                        let period = usage_period(&credit_snapshot, period)?;
-                        let usd = period.estimated_cost_usd?;
+                        let data = usage_period(snapshot.usage.credit_usage.as_deref()?, period)?;
+                        let usd = data.estimated_cost_usd?;
                         let credits = usd * crate::pricing::codex_credits::CREDITS_PER_USD;
+                        let label = match period {
+                            UsagePeriodSelection::WeeklyCycle => "Weekly subscription subtotal",
+                            UsagePeriodSelection::SessionCycle => "5h",
+                            _ => &metric_definition.label,
+                        };
+                        let partial = if data.estimate_complete { "" } else { " · partial" };
                         TrayMetric {
                             value: format!("{credits:.1} cr"),
                             detail: format!(
-                                "{} {credits:.2} credits ≈ ${usd:.2} · 2,500 credits = $100",
-                                metric_definition.label
+                                "{label} {credits:.2} credits ≈ ${usd:.2} · 2,500 credits = $100{partial}"
                             ),
                             gauge: None,
                         }
@@ -362,19 +360,29 @@ fn tray_metric(
         }
         MetricSource::Status { source_id } => status_metric(snapshot, source_id),
         MetricSource::Usage { period } => {
-            usage_metric(&definition.label, usage_period(snapshot, *period))
+            let label = if *period == UsagePeriodSelection::WeeklyCycle
+                && crate::providers::supports_codex_credits(&snapshot.provider_id)
+            {
+                "Weekly API subtotal"
+            } else {
+                &definition.label
+            };
+            usage_metric(label, usage_period(&snapshot.usage, *period))
         }
         MetricSource::Trend => None,
     }
 }
 
-fn usage_period(snapshot: &ProviderSnapshot, period: UsagePeriodSelection) -> Option<&UsagePeriod> {
+fn usage_period(
+    history: &crate::models::UsageHistory,
+    period: UsagePeriodSelection,
+) -> Option<&UsagePeriod> {
     match period {
-        UsagePeriodSelection::Today => snapshot.usage.today.as_ref(),
-        UsagePeriodSelection::Yesterday => snapshot.usage.yesterday.as_ref(),
-        UsagePeriodSelection::Last30Days => snapshot.usage.last_30_days.as_ref(),
-        UsagePeriodSelection::SessionCycle => snapshot.usage.session_cycle.as_ref(),
-        UsagePeriodSelection::WeeklyCycle => snapshot.usage.weekly_cycle.as_ref(),
+        UsagePeriodSelection::Today => history.today.as_ref(),
+        UsagePeriodSelection::Yesterday => history.yesterday.as_ref(),
+        UsagePeriodSelection::Last30Days => history.last_30_days.as_ref(),
+        UsagePeriodSelection::SessionCycle => history.session_cycle.as_ref(),
+        UsagePeriodSelection::WeeklyCycle => history.weekly_cycle.as_ref(),
     }
 }
 
@@ -451,7 +459,12 @@ fn usage_metric(label: &str, period: Option<&UsagePeriod>) -> Option<TrayMetric>
         .estimated_cost_usd
         .map(|value| format!("${value:.2}"))
         .unwrap_or_else(|| format_tokens(period.tokens));
-    let detail = format!("{label} {value}");
+    let partial = if period.estimate_complete {
+        ""
+    } else {
+        " · partial"
+    };
+    let detail = format!("{label} {value}{partial}");
     Some(TrayMetric {
         value,
         detail,
@@ -669,6 +682,37 @@ mod tests {
         assert!(super::tray_metric(metric, &snapshot, used).is_none());
         snapshot.quotas[0].resets_at = None;
         assert!(super::tray_metric(metric, &snapshot, used).is_some());
+    }
+
+    #[test]
+    fn credit_pin_never_falls_back_to_an_old_api_snapshot() {
+        let catalog = ProviderRegistry::from_definitions(vec![codex::definition()]).unwrap();
+        let mut settings = default_settings(&catalog, &HashSet::from(["codex".to_owned()]));
+        for metric in &mut settings.providers[0].metrics {
+            metric.pinned = metric.id == "codex.weeklyCycle";
+        }
+        let snapshot = ProviderSnapshot {
+            provider_id: "codex".into(), plan: None, quotas: vec![], value_metrics: vec![],
+            status_metrics: vec![], notices: vec![], warnings: vec![], refreshed_at: Utc::now(),
+            usage: serde_json::from_value(serde_json::json!({
+                "weeklyCycle": {"tokens": 20, "estimatedCostUsd": 99.0, "estimatedLimitUsd": 120.0,"estimateComplete":true},
+                "daily":[], "unknownModels":[]
+            })).unwrap(),
+        };
+        let mut state = UsageViewState::default();
+        state.providers.insert(
+            "codex".into(),
+            ProviderViewState {
+                snapshot: Some(snapshot),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolved_groups(&state, &settings, &catalog)[0].metrics[0].value,
+            "$99.00"
+        );
+        settings.cost_display = crate::models::CostDisplay::CodexCredits;
+        assert!(resolved_groups(&state, &settings, &catalog).is_empty());
     }
 
     #[test]

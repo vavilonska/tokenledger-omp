@@ -179,11 +179,12 @@
                 aria-label={`Move ${metricDefinition(metric.id)?.label ?? metric.id}`}
                 aria-describedby="reorder-instructions"
                 aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                ><Icon name="grip-lines" size={16} strokeWidth={2} /></span
               >
-              <span class="customize-metric-name"
-                >{metricDefinition(metric.id)?.label ?? metric.id}</span
-              >
+                <Icon name="grip-lines" size={16} strokeWidth={2} />
+              </span>
+              <span class="customize-metric-name">
+                {metricDefinition(metric.id)?.label ?? metric.id}
+              </span>
               <span class="customize-metric-pin-slot">
                 {#if metricDefinition(metric.id)?.pinnable}<button
                     class:pinned={metric.pinned}
@@ -191,15 +192,16 @@
                     type="button"
                     aria-label={`${metric.pinned ? 'Unpin' : 'Pin'} ${metricDefinition(metric.id)?.label}`}
                     onclick={(event) => togglePin(metric, event.currentTarget)}
-                    ><Icon
+                  >
+                    <Icon
                       name={metric.pinned ? 'star-filled' : 'star'}
                       size={15}
                       strokeWidth={1.7}
-                    /></button
-                  >{/if}
+                    />
+                  </button>{/if}
               </span>
-              <label class="switch"
-                ><input
+              <label class="switch">
+                <input
                   aria-label={`Show ${metricDefinition(metric.id)?.label ?? metric.id}`}
                   type="checkbox"
                   checked={metric.enabled}
@@ -208,8 +210,8 @@
                       ...metric,
                       enabled: event.currentTarget.checked,
                     })}
-                /><span></span></label
-              >
+                /><span></span>
+              </label>
             </div>
           {/each}
         </div>

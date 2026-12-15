@@ -388,14 +388,6 @@ pub(crate) fn set_autostart(app: &AppHandle, enabled: bool) -> Result<(), String
     #[cfg(not(target_os = "linux"))]
     {
         let manager = app.autolaunch();
-        // The OS registration can already be absent while saved preferences still say enabled.
-        if !enabled
-            && !manager
-                .is_enabled()
-                .map_err(|_| "Launch at login status could not be read.".to_owned())?
-        {
-            return Ok(());
-        }
         let result = if enabled {
             manager.enable()
         } else {
@@ -480,6 +472,8 @@ pub fn run() {
                 Arc::new(AntigravityProvider::new(
                     app_data_dir.join("antigravity/statusline.json"),
                     app_data_dir.join("tools/antigravity"),
+                    storage.clone(),
+                    pricing.clone(),
                 )) as Arc<dyn UsageProvider>,
                 Arc::new(CopilotProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(DevinProvider::new()?) as Arc<dyn UsageProvider>,
@@ -488,7 +482,7 @@ pub fn run() {
                 Arc::new(OpenCodeProvider::new(storage.clone(), pricing.clone()))
                     as Arc<dyn UsageProvider>,
                 Arc::new(OpenRouterProvider::new()?) as Arc<dyn UsageProvider>,
-                Arc::new(ZaiProvider::new()?) as Arc<dyn UsageProvider>,
+                Arc::new(ZaiProvider::new()) as Arc<dyn UsageProvider>,
                 Arc::new(KimiProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(MiniMaxProvider::new()?) as Arc<dyn UsageProvider>,
             ]);

@@ -970,7 +970,9 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{
-        models::{MetricSection, ProviderDefinition, ProviderSnapshot, ThemePreference},
+        models::{
+            AppSettings, MetricSection, ProviderDefinition, ProviderSnapshot, ThemePreference,
+        },
         providers::{
             antigravity, claude, codex, cursor, openrouter, CredentialProbeResults,
             CredentialProbeStatus, ProviderError, ProviderRegistry, UsageProvider,
@@ -1766,7 +1768,11 @@ mod tests {
         codex.metrics.retain(|metric| {
             !matches!(
                 metric.id.as_str(),
-                "codex.spark" | "codex.sparkWeekly" | "codex.credits" | "codex.rateLimitResets"
+                "codex.spark"
+                    | "codex.sparkWeekly"
+                    | "codex.creditLimit"
+                    | "codex.credits"
+                    | "codex.rateLimitResets"
             )
         });
 
@@ -1787,6 +1793,7 @@ mod tests {
         for id in [
             "codex.spark",
             "codex.sparkWeekly",
+            "codex.creditLimit",
             "codex.credits",
             "codex.rateLimitResets",
         ] {
@@ -1794,6 +1801,57 @@ mod tests {
             assert!(metric.enabled);
             assert_eq!(metric.section, MetricSection::OnDemand);
             assert!(!metric.pinned);
+        }
+    }
+
+    #[test]
+    fn saved_quota_only_layout_acquires_local_usage_without_reenabling_a_hidden_card() {
+        let registry = catalog();
+        let detected = HashSet::from(["antigravity".to_owned()]);
+        let mut saved = default_settings(&registry, &detected);
+        let card = saved
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        card.enabled = false;
+        card.metrics.retain(|m| {
+            matches!(
+                m.id.as_str(),
+                "antigravity.geminiPro"
+                    | "antigravity.geminiWeekly"
+                    | "antigravity.claude"
+                    | "antigravity.claudeWeekly"
+            )
+        });
+        card.metrics.swap(0, 1);
+        let original = card.metrics.clone();
+        let mut restored: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        normalize(&registry, &mut restored, &detected);
+        normalize(&registry, &mut restored, &detected);
+        let card = restored
+            .providers
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        assert!(!card.enabled);
+        assert_eq!(&card.metrics[..4], original);
+        for id in [
+            "antigravity.sessionCycle",
+            "antigravity.weeklyCycle",
+            "antigravity.today",
+            "antigravity.yesterday",
+            "antigravity.last30",
+            "antigravity.trend",
+        ] {
+            assert_eq!(
+                card.metrics
+                    .iter()
+                    .filter(|m| m.id == id && m.enabled)
+                    .count(),
+                1
+            );
         }
     }
 

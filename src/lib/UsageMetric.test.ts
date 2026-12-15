@@ -251,10 +251,11 @@ describe('UsageMetric model detail', () => {
     );
   });
 
-  it('shows inferred cycle quota value and both local clients in the detail', async () => {
+  it('shows the session quota and both local clients in the detail', async () => {
     vi.useFakeTimers();
     render(UsageMetric, {
-      label: 'Weekly API Value',
+      label: '5h API Value',
+      allowLegacyQuota: true,
       period: {
         tokens: 3_000,
         estimatedCostUsd: 25,
@@ -284,7 +285,7 @@ describe('UsageMetric model detail', () => {
     await fireEvent.mouseEnter(reading);
     await vi.advanceTimersByTimeAsync(400);
 
-    const detail = screen.getByRole('tooltip', { name: 'Weekly API Value model usage' });
+    const detail = screen.getByRole('tooltip', { name: '5h API Value model usage' });
     expect(detail).toHaveTextContent('Codex');
     expect(detail).toHaveTextContent('Oh My Pi');
     expect(detail).toHaveTextContent('API list price estimate');
@@ -328,7 +329,7 @@ describe('UsageMetric model detail', () => {
       ],
     });
 
-    await fireEvent.mouseEnter(screen.getByRole('button', { name: '~$125.00 quota · $25.00' }));
+    await fireEvent.mouseEnter(screen.getByRole('button', { name: '$25.00 · 3K tokens' }));
     await vi.advanceTimersByTimeAsync(400);
 
     const detail = screen.getByRole('tooltip', {
@@ -336,7 +337,8 @@ describe('UsageMetric model detail', () => {
     });
     expect(detail).toHaveTextContent('Actual reset cycles');
     expect(detail).toHaveTextContent('$25.00 used');
-    expect(detail).toHaveTextContent('~$125.00 quota');
+    expect(detail).not.toHaveTextContent('$125.00');
+    expect(detail).toHaveTextContent('quota unavailable');
     expect(detail).toHaveTextContent('Codex $10.00');
     expect(detail).toHaveTextContent('Oh My Pi $15.00');
     expect(detail).toHaveTextContent('reset cause is not inferred');

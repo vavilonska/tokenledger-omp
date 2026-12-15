@@ -32,10 +32,14 @@ fn timestamp() -> i64 {
 }
 
 fn pricing() -> ModelPricing {
+    pricing_with_rates(1.0, 2.0)
+}
+
+fn pricing_with_rates(input: f64, output: f64) -> ModelPricing {
     ModelPricing::new(
         PricingSupplement::default(),
         PricingCatalog {
-            entries: HashMap::from([("priced-model".into(), ModelRates::new(1.0, 2.0))]),
+            entries: HashMap::from([("priced-model".into(), ModelRates::new(input, output))]),
             retrieved_at: None,
         },
         PricingCatalog::default(),
@@ -47,7 +51,7 @@ fn usage_storage(directory: &Path) -> Arc<crate::storage::Storage> {
 }
 
 fn pricing_store(directory: &Path) -> Arc<PricingStore> {
-    Arc::new(PricingStore::new(directory.join("pricing")).unwrap())
+    Arc::new(PricingStore::new_without_refresh_for_test(directory.join("pricing")).unwrap())
 }
 
 fn test_client(url: &str) -> OpenCodeClient {
@@ -131,6 +135,37 @@ fn insert_message(
         .unwrap();
 }
 
+fn create_v2_table(connection: &Connection) {
+    connection
+        .execute_batch(
+            "CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                type TEXT,
+                time_created INTEGER,
+                data TEXT
+            )",
+        )
+        .unwrap();
+}
+
+fn insert_v2_message(
+    connection: &Connection,
+    session: &str,
+    id: &str,
+    kind: &str,
+    time: i64,
+    data: &str,
+) {
+    connection
+        .execute(
+            "INSERT INTO session_message (id, session_id, type, time_created, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, session, kind, time, data],
+        )
+        .unwrap();
+}
+
 fn exact_message(provider: &str, model: &str, cost: f64, input: u64, output: u64) -> String {
     serde_json::json!({
         "role": "assistant",
@@ -199,14 +234,7 @@ fn retained_usage_survives_deleted_messages_and_reprices_estimates() {
         .execute_batch("DELETE FROM message; DELETE FROM session;")
         .unwrap();
     drop(connection);
-    let changed_pricing = ModelPricing::new(
-        PricingSupplement::default(),
-        PricingCatalog {
-            entries: HashMap::from([("priced-model".into(), ModelRates::new(2.0, 4.0))]),
-            retrieved_at: None,
-        },
-        PricingCatalog::default(),
-    );
+    let changed_pricing = pricing_with_rates(2.0, 4.0);
     let retained = scanner
         .scan_paths(vec![path.clone()], now(), &changed_pricing)
         .unwrap()
@@ -513,6 +541,257 @@ fn multiple_databases_are_merged_and_duplicate_messages_count_once() {
     assert_eq!(today.tokens, 500);
     assert_eq!(today.estimated_cost_usd, Some(5.0));
     assert!(!today.cost_estimated);
+}
+
+#[test]
+fn v2_only_projects_hosted_assistant_metering_and_skips_invalid_rows() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = Connection::open(&path).unwrap();
+    create_v2_table(&connection);
+    let provider = OpenCodeProvider::with_dependencies(
+        OpenCodePaths::for_data_directory(directory.path().to_path_buf()),
+        test_client("http://127.0.0.1:1"),
+        usage_storage(directory.path()),
+        pricing_store(directory.path()),
+        now(),
+    );
+    let time = now().timestamp_millis();
+    let hosted = r#"{"role":"assistant","model":{"providerID":"opencode"},"cost":9}"#;
+    for (id, kind, data) in [
+        ("broken", "assistant", "{"),
+        ("user", "user", hosted),
+        ("tool", "tool", hosted),
+        ("  ", "assistant", hosted),
+        (
+            "local",
+            "assistant",
+            r#"{"providerID":"opencode","model":{"providerID":"other"},"cost":9}"#,
+        ),
+        (
+            "alias",
+            "assistant",
+            r#"{"model":{"providerId":"opencode-go"},"cost":9}"#,
+        ),
+    ] {
+        insert_v2_message(&connection, "session", id, kind, time, data);
+    }
+    insert_v2_message(&connection, "", "no-session", "assistant", time, hosted);
+    assert!(!provider.has_local_credentials());
+    assert!(scan(vec![path.clone()]).usage.daily.is_empty());
+
+    // Non-metering subtrees are too deep for serde_json's default decoder.
+    let mut opaque = serde_json::json!("not usage");
+    for _ in 0..140 {
+        opaque = serde_json::Value::Array(vec![opaque]);
+    }
+    let data = serde_json::json!({
+        "providerID": "other", "modelID": "ignored", "body": opaque,
+        "model": {"providerID":"opencode-go","id":"priced-model","options":opaque},
+        "tokens": {"input":40,"output":10,"reasoning":5,"cache":{"read":35,"write":10},"other":opaque},
+        "cost": 1.25
+    });
+    insert_v2_message(
+        &connection,
+        "session",
+        "valid",
+        "assistant",
+        time,
+        &data.to_string(),
+    );
+    insert_v2_message(&connection, "session", "expired", "assistant", 1, hosted);
+    let super::database::DatabaseRead::Usable(database) =
+        super::database::read_database(&path, time).unwrap()
+    else {
+        panic!("expected readable v2 database");
+    };
+    let [event] = database.events.as_slice() else {
+        panic!("only the valid row at the cutoff should be retained");
+    };
+    assert_eq!(event.key(), ("session", "valid"));
+    let record = event.clone().into_usage(&pricing());
+    assert_eq!(record.model, "priced-model");
+    assert_eq!(record.cache_usage, Some((35, 85)));
+
+    assert!(provider.has_local_credentials());
+    let today = provider.refresh().unwrap().usage.today.unwrap();
+    assert_eq!(today.tokens, 100);
+    assert_eq!(today.estimated_cost_usd, Some(1.25));
+    assert!(!today.cost_estimated);
+}
+
+#[test]
+fn v2_and_v1_remain_readable_when_the_other_schema_is_broken() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = create_database(&path, false);
+    let time = now().timestamp_millis();
+    insert_message(
+        &connection,
+        "s",
+        "old",
+        time,
+        &exact_message("opencode", "priced-model", 0.5, 10, 0),
+    );
+    connection
+        .execute_batch("CREATE TABLE session_message (id TEXT)")
+        .unwrap();
+    assert!(has_hosted_usage(&path).unwrap());
+    assert_eq!(scan(vec![path.clone()]).usage.today.unwrap().tokens, 10);
+
+    connection
+        .execute_batch("DROP TABLE message; CREATE TABLE message (unexpected TEXT)")
+        .unwrap();
+    assert!(has_hosted_usage(&path).is_err());
+    let scanner = OpenCodeUsageScanner::for_paths(vec![path.clone()]);
+    assert_eq!(
+        scanner.scan(now(), &pricing()).unwrap_err(),
+        OpenCodeError::DatabaseUnreadable
+    );
+
+    connection
+        .execute_batch("DROP TABLE session_message")
+        .unwrap();
+    create_v2_table(&connection);
+    insert_v2_message(
+        &connection,
+        "s",
+        "new",
+        "assistant",
+        time,
+        r#"{"model":{"providerID":"opencode","id":"priced-model"},"tokens":{"input":20}}"#,
+    );
+    assert!(has_hosted_usage(&path).unwrap());
+    assert_eq!(scan(vec![path]).usage.today.unwrap().tokens, 20);
+}
+
+#[test]
+fn v2_migrated_messages_merge_evidence_but_distinct_sessions_count_separately() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = create_database(&path, true);
+    create_v2_table(&connection);
+    let time = now().timestamp_millis();
+    for id in ["migrated", "distinct"] {
+        insert_message(
+            &connection,
+            "s",
+            id,
+            time,
+            &exact_message("opencode-go", "priced-model", 0.5, 10, 0),
+        );
+    }
+    assert!(has_hosted_usage(&path).unwrap());
+    insert_v2_message(
+        &connection,
+        "s",
+        "migrated",
+        "assistant",
+        time,
+        r#"{"model":{"providerID":"opencode-go","id":"priced-model"},"tokens":{"input":80,"output":20}}"#,
+    );
+    insert_v2_message(
+        &connection,
+        "other",
+        "distinct",
+        "assistant",
+        time,
+        r#"{"model":{"providerID":"opencode-go","id":"priced-model"},"tokens":{"input":20},"cost":0.25}"#,
+    );
+    let today = scan(vec![path]).usage.today.unwrap();
+    assert_eq!(today.tokens, 130);
+    assert_eq!(today.estimated_cost_usd, Some(1.25));
+    assert!(!today.cost_estimated);
+}
+
+#[test]
+fn v2_cross_database_zero_fee_applies_only_to_the_same_request() {
+    let directory = tempdir().unwrap();
+    let old = directory.path().join("opencode.db");
+    let new = directory.path().join("opencode-next.db");
+    let v1 = create_database(&old, false);
+    let v2 = Connection::open(&new).unwrap();
+    create_v2_table(&v2);
+    let time = now().timestamp_millis();
+    for (id, v2_time) in [("same", time), ("collision", time - 1000)] {
+        insert_message(&v1, "s", id, time, &message_with_total(110).to_string());
+        insert_v2_message(
+            &v2,
+            "s",
+            id,
+            "assistant",
+            v2_time,
+            r#"{"model":{"providerID":"opencode","id":"priced-model"},"tokens":{"input":5},"cost":0}"#,
+        );
+    }
+    // The matching copy contributes its larger token count. The collision keeps
+    // the charged request intact instead of applying its zero to unrelated tokens.
+    let period = scan(vec![old, new]).usage.last_30_days.unwrap();
+    assert_eq!(period.tokens, 115);
+    assert_eq!(period.estimated_cost_usd, Some(0.0));
+    assert!(!period.cost_estimated);
+    assert!(period.estimate_complete);
+}
+
+#[test]
+fn v2_migration_reuses_retained_v1_fee_and_reprices_missing_costs_after_removal() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = create_database(&path, false);
+    let time = now().timestamp_millis();
+    insert_message(
+        &connection,
+        "s",
+        "migrated",
+        time,
+        &exact_message("opencode", "priced-model", 0.5, 10, 0),
+    );
+    let scanner = OpenCodeUsageScanner::for_paths(vec![path.clone()]);
+    let original = scanner.scan(now(), &pricing()).unwrap().unwrap().usage;
+    assert_eq!(original.today.unwrap().estimated_cost_usd, Some(0.5));
+    connection.execute_batch("DROP TABLE message").unwrap();
+    create_v2_table(&connection);
+    insert_v2_message(
+        &connection,
+        "s",
+        "migrated",
+        "assistant",
+        time,
+        r#"{"model":{"providerID":"opencode","id":"priced-model"},"tokens":{"input":220}}"#,
+    );
+    insert_v2_message(
+        &connection,
+        "s",
+        "estimated",
+        "assistant",
+        time,
+        r#"{"model":{"providerID":"opencode","id":"priced-model"},"tokens":{"input":100,"output":10},"cost":null}"#,
+    );
+    let migrated = scanner
+        .scan(now(), &pricing())
+        .unwrap()
+        .unwrap()
+        .usage
+        .today
+        .unwrap();
+    assert_eq!(migrated.tokens, 330);
+    assert!((migrated.estimated_cost_usd.unwrap() - 0.50012).abs() < 1e-9);
+    assert!(migrated.cost_estimated);
+    drop(scanner);
+    drop(connection);
+    fs::remove_file(&path).unwrap();
+    let reopened = OpenCodeUsageScanner::for_paths(vec![path]);
+    assert!(reopened.has_hosted_usage());
+    let retained = reopened
+        .scan(now(), &pricing_with_rates(2.0, 4.0))
+        .unwrap()
+        .unwrap()
+        .usage
+        .today
+        .unwrap();
+    assert_eq!(retained.tokens, 330);
+    assert!((retained.estimated_cost_usd.unwrap() - 0.50024).abs() < 1e-9);
+    assert!(retained.cost_estimated);
 }
 
 #[test]

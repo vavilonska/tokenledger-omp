@@ -1,5 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { codexState, providerCatalogIndex, settingsState } from '../test/appFixtures';
+import MetricRenderer from './MetricRenderer.svelte';
 import QuotaMetric from './QuotaMetric.svelte';
 import type { QuotaWindow } from './types';
 
@@ -111,6 +113,57 @@ describe('quota pacing presentation', () => {
     const { container } = showAlways(quota(0));
     expect(screen.queryByText(/left at reset/)).not.toBeInTheDocument();
     expect(container.querySelector('.meter__pace')).not.toBeInTheDocument();
+    expect(container.querySelector('.meter-shell')).not.toHaveAttribute('data-tooltip');
+  });
+
+  it('routes the credit quota independently of extra usage and redeemable resets', () => {
+    const allocation: QuotaWindow = {
+      ...quota(12.75625),
+      id: 'creditLimit',
+      label: 'Credit Limit',
+      periodSeconds: 0,
+      usedValue: 25.5125,
+      limitValue: 200,
+      unit: 'credits',
+    };
+    const settings = settingsState.settings;
+    render(MetricRenderer, {
+      catalog: providerCatalogIndex,
+      snapshot: { ...codexState.snapshot!, quotas: [allocation] },
+      layout: settings.providers[0].metrics.find((metric) => metric.id === 'codex.creditLimit')!,
+      settings: { ...settings, alwaysShowPacing: true, costDisplay: 'codexCredits' },
+      resetCreditGeneration: 1,
+      now,
+      onSettingsChange: vi.fn(),
+    });
+    expect(screen.getByRole('heading', { name: 'Credit Limit' })).toBeInTheDocument();
+    expect(screen.getByText('25.5125 / 200 credits used')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '87% left' })).toHaveAttribute(
+      'data-tooltip',
+      '13% used',
+    );
+    expect(screen.getByRole('button', { name: /Resets in/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Estimated quota')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Rate Limit Resets/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('Extra Usage')).not.toBeInTheDocument();
+  });
+
+  it('keeps over-limit credits exact without pacing or an invented reset', () => {
+    const { container } = showAlways({
+      ...quota(100),
+      id: 'creditLimit',
+      label: 'Credit Limit',
+      periodSeconds: 0,
+      usedValue: 125.875,
+      limitValue: 100.25,
+      unit: 'credits',
+      resetsAt: null,
+    });
+    expect(screen.getByText('125.875 / 100.25 credits used')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100');
+    expect(screen.getByRole('button', { name: '0% left' })).toBeInTheDocument();
+    expect(screen.getByText('Reset unavailable')).toBeInTheDocument();
+    expect(container.querySelector('.meter__pace, .pace-warning')).not.toBeInTheDocument();
     expect(container.querySelector('.meter-shell')).not.toHaveAttribute('data-tooltip');
   });
 

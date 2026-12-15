@@ -1,12 +1,24 @@
-import { costReading, creditHistory, usagePeriod, usagePeriodLabel } from './costDisplay';
+import {
+  costReading,
+  creditHistory,
+  usagePeriod,
+  usagePeriodLabel,
+  usageReading,
+} from './costDisplay';
 import type { ProviderCatalogIndex } from './metrics';
-import { formatMetricValue, formatSpendValue, totalSpendRingCenter } from './metricFormat';
+import {
+  creditLimitReading,
+  formatMetricValue,
+  formatSpendValue,
+  totalSpendRingCenter,
+} from './metricFormat';
 import { formatLimit, formatReset, projectPace } from './pacing';
 import {
   providerFamily,
   providerIconColor,
   providerIconPath,
   providerIconViewBox,
+  supportsCodexCredits,
 } from './providerIconPaths';
 import { fillRingSector, spendRingArcs } from './spendRing';
 import type { SpendProjection } from './totalSpend';
@@ -16,7 +28,6 @@ import type {
   ProviderLayout,
   ProviderSnapshot,
   QuotaWindow,
-  UsagePeriod,
 } from './types';
 
 export const SHARE_CARD_WIDTH = 360;
@@ -83,7 +94,6 @@ interface ProviderShareCardOptions {
 }
 
 interface TotalSpendShareCardOptions {
-  costDisplay?: AppSettings['costDisplay'];
   projection: SpendProjection;
   providerNames?: Record<string, string>;
   metric: AppSettings['totalSpendMetric'];
@@ -97,8 +107,9 @@ export function buildProviderShareRows(
   settings: AppSettings,
   now: number,
 ) {
-  const credits = snapshot.usage.creditUsage != null && settings.costDisplay === 'codexCredits';
-  if (credits) snapshot = { ...snapshot, usage: creditHistory(snapshot.usage) };
+  const codex = supportsCodexCredits(snapshot.providerId);
+  const credits = codex && settings.costDisplay === 'codexCredits';
+  const usage = credits ? creditHistory(snapshot.usage) : snapshot.usage;
   const alwaysVisible = layout.metrics.filter(
     (metric) => metric.enabled && metric.section === 'alwaysVisible',
   );
@@ -154,7 +165,7 @@ export function buildProviderShareRows(
       continue;
     }
     if (source.kind === 'trend') {
-      rows.push({ kind: 'trend', label: definition.label, daily: snapshot.usage.daily });
+      rows.push({ kind: 'trend', label: definition.label, daily: usage.daily });
       previousTextSection = null;
       continue;
     }
@@ -190,11 +201,13 @@ export function buildProviderShareRows(
     }
 
     if (source.kind !== 'usage') continue;
-    const period = usagePeriod(snapshot.usage, source.period);
+    const period = catalog.usageWindowExpired(snapshot, source.period, now)
+      ? null
+      : usagePeriod(usage, source.period);
     rows.push({
       kind: 'text',
-      label: usagePeriodLabel(definition.label, source.period, credits),
-      value: usageReading(period, credits),
+      label: usagePeriodLabel(definition.label, source.period, credits, period),
+      value: usageReading(period, credits, !codex || source.period === 'sessionCycle'),
       condensed: previousTextSection === metric.section,
     });
     previousTextSection = metric.section;
@@ -359,24 +372,12 @@ function quotaShareRow(quota: QuotaWindow, settings: AppSettings, now: number): 
   return {
     kind: 'quota',
     label: quota.label,
-    reading,
+    reading: creditLimitReading(quota) ?? reading,
     trailing: formatReset(quota.resetsAt, now, settings.resetDisplay, settings.timeFormat),
     fillPercent: clamp(fillPercent, 0, 100),
     severity,
     paceLabel,
   };
-}
-
-function usageReading(period: UsagePeriod | null, credits = false) {
-  if (!period) return credits ? 'Credit estimate unavailable' : 'No data';
-  const tokens = formatMetricValue(period.tokens, 'count', 'row', 'tokens');
-  if (period.estimatedCostUsd === null) return tokens;
-  if (period.estimateComplete && period.estimatedLimitUsd != null) {
-    const limit = costReading(period.estimatedLimitUsd, credits);
-    const used = costReading(period.estimatedCostUsd, credits);
-    return `~${limit} quota · ${used}`;
-  }
-  return `${costReading(period.estimatedCostUsd, credits)}${period.estimateComplete ? '' : ' partial'} · ${tokens}`;
 }
 
 function shareRowHeight(row: ShareRow) {
@@ -591,7 +592,7 @@ function drawSpendBody(
   canvasWidth: number,
 ) {
   const { projection, metric } = options;
-  const credits = options.costDisplay === 'codexCredits' && metric !== 'tokens';
+  const credits = projection.credits;
   if (projection.centerValue === null) {
     context.fillStyle = palette.secondary;
     context.font = '12px system-ui';
@@ -676,7 +677,9 @@ function drawSpendBody(
     context.textAlign = 'right';
     fitTextRight(
       context,
-      credits ? costReading(slice.value, true) : formatSpendValue(slice.value, metric),
+      credits
+        ? costReading(slice.value, true) + (metric === 'costPerMillion' ? '/MTok' : '')
+        : formatSpendValue(slice.value, metric),
       legendRight,
       baseline,
       72,

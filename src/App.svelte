@@ -492,7 +492,6 @@
     try {
       const canvas = renderTotalSpendShareCard(catalog, {
         projection,
-        costDisplay: current.settings.costDisplay,
         providerNames: current.settings.providerNames,
         metric: current.settings.totalSpendMetric,
         period: current.settings.totalSpendPeriod,
@@ -873,8 +872,9 @@
             onclick={requestCustomizationReset}
             aria-label="Reset all customization"
             data-tooltip="Reset All Customization"
-            ><Icon name="reset" size={15} strokeWidth={2} /></button
           >
+            <Icon name="reset" size={15} strokeWidth={2} />
+          </button>
         {:else if screen.startsWith('provider:')}
           <button
             class="text-button"
@@ -883,8 +883,9 @@
             onclick={() => resetProviderCustomization(screen.slice(9))}
             aria-label={`Reset ${topBarTitle()}`}
             data-tooltip={`Reset ${topBarTitle()}`}
-            ><Icon name="reset" size={15} strokeWidth={2} /></button
           >
+            <Icon name="reset" size={15} strokeWidth={2} />
+          </button>
         {:else}
           <span></span>
         {/if}
@@ -990,9 +991,9 @@
           disabled={anyRefreshing}
           aria-label="Refresh all provider usage"
         >
-          <span>TokenLedger OMP {appVersion}</span><small
-            >{anyRefreshing ? 'Updating…' : nextUpdateLabel(viewState.nextRefreshAt, now)}</small
-          >
+          <span>TokenLedger OMP {appVersion}</span><small>
+            {anyRefreshing ? 'Updating…' : nextUpdateLabel(viewState.nextRefreshAt, now)}
+          </small>
         </button>
         {#if screen === 'dashboard'}
           <div class="footer-actions">
@@ -1010,13 +1011,9 @@
               </button>
             {/if}
             <details class="options-menu" bind:this={optionsMenuElement}>
-              <summary aria-label="Open options" onkeydown={handleOptionsKey}
-                ><span>Options</span><Icon
-                  name="chevron-down"
-                  size={11}
-                  strokeWidth={2.2}
-                /></summary
-              >
+              <summary aria-label="Open options" onkeydown={handleOptionsKey}>
+                <span>Options</span><Icon name="chevron-down" size={11} strokeWidth={2.2} />
+              </summary>
               <div
                 class="options-menu__panel"
                 role="menu"
@@ -1034,51 +1031,53 @@
                   type="button"
                   aria-label="Customize"
                   onclick={() => navigate('customize')}
-                  ><Icon name="sliders" /><span>Customize</span><kbd>↩</kbd></button
                 >
+                  <Icon name="sliders" /><span>Customize</span><kbd>↩</kbd>
+                </button>
                 <button
                   class="menu-item"
                   type="button"
                   aria-label="Settings"
                   onclick={() => navigate('settings')}
-                  ><Icon name="gear" /><span>Settings</span><kbd>{shortcuts.settings}</kbd></button
                 >
+                  <Icon name="gear" /><span>Settings</span><kbd>{shortcuts.settings}</kbd>
+                </button>
                 <hr />
                 <details
                   bind:this={shareMenuElement}
                   class="share-menu"
                   ontoggle={(event) => (shareMenuOpen = event.currentTarget.open)}
                 >
-                  <summary
-                    ><span class="share-menu__direction"
-                      ><Icon name="chevron-left" size={12} /></span
-                    ><span>Share Screenshot</span></summary
-                  >
+                  <summary>
+                    <span class="share-menu__direction">
+                      <Icon name="chevron-left" size={12} />
+                    </span><span>Share Screenshot</span>
+                  </summary>
                   <div>
                     {#if shareMenuOpen}
                       {#each settingsState.settings.providers.filter((provider) => provider.enabled && catalog.provider(provider.id)) as provider (provider.id)}
-                        <button type="button" onclick={() => shareProvider(provider.id)}
-                          >{providerDisplayName(provider.id)}</button
-                        >
+                        <button type="button" onclick={() => shareProvider(provider.id)}>
+                          {providerDisplayName(provider.id)}
+                        </button>
                       {/each}
                     {/if}
                   </div>
                 </details>
-                <button class="menu-item" type="button" onclick={() => void checkForUpdates(true)}
-                  ><Icon name="refresh" /><span>Check for Updates…</span></button
-                >
+                <button class="menu-item" type="button" onclick={() => void checkForUpdates(true)}>
+                  <Icon name="refresh" /><span>Check for Updates…</span>
+                </button>
                 <hr />
-                <button class="menu-item" type="button" onclick={openAbout}
-                  ><Icon name="about" /><span>About TokenLedger OMP</span></button
-                >
+                <button class="menu-item" type="button" onclick={openAbout}>
+                  <Icon name="about" /><span>About TokenLedger OMP</span>
+                </button>
                 <button
                   class="menu-item menu-item--danger"
                   type="button"
                   aria-label="Quit TokenLedger OMP"
                   onclick={quitApp}
-                  ><Icon name="power" /><span>Quit TokenLedger OMP</span><kbd>{shortcuts.quit}</kbd
-                  ></button
                 >
+                  <Icon name="power" /><span>Quit TokenLedger OMP</span><kbd>{shortcuts.quit}</kbd>
+                </button>
               </div>
             </details>
           </div>
@@ -1142,8 +1141,9 @@
             type="button"
             aria-label="Close About"
             onclick={() => void closeAbout()}
-            ><Icon name="close" size={11} strokeWidth={2.3} /></button
           >
+            <Icon name="close" size={11} strokeWidth={2.3} />
+          </button>
           <TokenLedgerMark size={44} />
           <h1>TokenLedger OMP</h1>
           <p>Version {appVersion}</p>

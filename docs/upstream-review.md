@@ -1,23 +1,20 @@
 # OpenQuota 上游核对 / Upstream review
 
-核对日期 / Reviewed: **2026-09-22**.
+对照 / Compared: [deviffyy/OpenQuota `0b21b35…20feed6`](https://github.com/deviffyy/OpenQuota/compare/0b21b35...20feed6), 2026-12-15.
 
-- Upstream: https://github.com/deviffyy/OpenQuota
-- main: `0b21b354e1a0`, frontend dependency update #55, 2026-08-28.
-- Latest published release: `v0.5.0`, 2026-08-24.
+在独立公开基线上按行为移植，不整仓合并或替换产品标识。保留 OAuth 续期、账号隔离、窗口权限和重置卡代际校验。
 
-## 中文
+Changes were selected by behavior, not by merging the upstream release. OAuth renewal, account isolation, window permissions and reset-credit generation checks remain in place.
 
-通过 GitHub API 核对 main、Releases、公开分支和最近更新的开放 PR。Git 祖先关系确认 main 已包含于当前基线，没有新合并修复待移植。此前的托盘恢复、刷新超时隔离、Codex 模型标签和定价补充加载修复均已在基线历史内。
+| 来源 / Source | 本分支行为 / Behavior here |
+| --- | --- |
+| [20feed6](https://github.com/deviffyy/OpenQuota/commit/20feed6) | Windows 自启仅在显式切换或重置时按系统状态更新，失败回滚。 / Explicit startup changes and resets reconcile with OS state and roll back on failure. |
+| [d6557dd](https://github.com/deviffyy/OpenQuota/commit/d6557dd) + [249fa9b](https://github.com/deviffyy/OpenQuota/commit/249fa9b) | Claude 429（含空响应）暂停查询，只保留同一主体未过期额度，本地用量独立更新。 / Claude backs off on 429, even without JSON; only unexpired same-subject quotas can remain alongside fresh local usage. |
+| [3ea7191](https://github.com/deviffyy/OpenQuota/commit/3ea7191) | Claude 远端限 HTTPS，环回不经代理，不跨源转发凭据。 / Remote Claude endpoints require HTTPS; loopback bypasses proxies and credentials never follow cross-origin redirects. |
+| [249fa9b](https://github.com/deviffyy/OpenQuota/commit/249fa9b) | [Z.ai](providers/zai.md) 分区隔离、[OpenCode](providers/opencode.md) 两种 SQLite 历史、[Codex](providers/codex.md) 个人工作区限额。 / Region-bound Z.ai credentials, both OpenCode SQLite formats and a read-only personal Codex workspace limit. |
 
-#67 / #64 为依赖升级，#63 为 updater 升级，#47 涉及 WebView2；#56 多账号、#58 CLI、#18 多语言仍是开放 PR。没有将它们作为稳定修复引入，以免改变已有账号合并、窗口和周额度行为。
+[Antigravity](providers/antigravity.md) 继续优先使用 statusline，受控 CLI 只整份替换，不回填失败配额。默认开启的设备本地日志计量只用于本机 API 价值估算，不是云端账号额度；不直接调用 OAuth 或私有 RPC。
 
-本次建立独立公开版、移除私有适配器，保留 OMP 和周期估算逻辑；不声称合入不存在的新上游修复。
+Antigravity retains statusline priority and controlled, whole-report CLI fallback without replaying stale quota. Default device-local metering estimates API value, not a cloud account balance. It uses neither direct OAuth nor private RPCs.
 
-## English
-
-Checked main, releases, public branches and recently updated open PRs through the GitHub API. Git ancestry confirms main is already included in the baseline; there are no newer merged fixes to transplant. Earlier tray recovery, refresh timeout isolation, Codex model labels and pricing-supplement fixes are already in that history.
-
-#67 / #64 are dependency updates, #63 updates the updater and #47 changes WebView2. Multi-account #56, CLI #58 and multilingual #18 remain open PRs. They were not imported as stable fixes, avoiding unrequested changes to account merging, windows and weekly estimates.
-
-This change establishes an independent public edition, removes the private adapter and preserves OMP/cycle-estimate logic. It does not claim any nonexistent newly merged upstream fix.
+依赖 / Dependencies: [#32](https://github.com/vavilonska/tokenledger-omp/pull/32), [#41](https://github.com/vavilonska/tokenledger-omp/pull/41), [#39](https://github.com/vavilonska/tokenledger-omp/pull/39), [#29](https://github.com/vavilonska/tokenledger-omp/pull/29), [#40](https://github.com/vavilonska/tokenledger-omp/pull/40)（仅 12 项非 Tauri 更新 / twelve non-Tauri updates only）. Tauri JS API / CLI: `2.12.3` / `2.12.2`.

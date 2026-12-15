@@ -44,6 +44,7 @@ pub fn map_usage(
         now,
     );
     quotas.extend(map_spark_windows(&response.body, now));
+    quotas.extend(workspace_credit_limit(&response.body));
 
     let mut value_metrics = Vec::new();
     if let Some(metric) = map_reset_credits(&response.body, reset_credits) {
@@ -57,6 +58,68 @@ pub fn map_usage(
         plan: format_plan(response.body.get("plan_type")),
         quotas,
         value_metrics,
+    })
+}
+
+/// Display windows tolerate old header-only responses. Attribution requires
+/// both an explicit main-week duration and the original absolute deadline.
+pub(super) fn observed_week(
+    response: &UsageResponse,
+    received: DateTime<Utc>,
+    account: Option<&str>,
+) -> Vec<super::observations::Point> {
+    let Some(account) = account.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Vec::new();
+    };
+    if !response.status.is_success()
+        || response
+            .headers
+            .get("age")
+            .is_some_and(|age| age.trim() != "0")
+        || response
+            .body
+            .get("account_id")
+            .is_some_and(|id| id.as_str() != Some(account))
+    {
+        return Vec::new();
+    }
+    ["primary_window", "secondary_window"]
+        .into_iter()
+        .filter_map(|key| {
+            let window = response.body.get("rate_limit")?.get(key)?;
+            if exact_kind(Some(window)) != Some(WindowKind::Weekly) {
+                return None;
+            }
+            let percent = number(window.get("used_percent"))?;
+            let reset = timestamp(number(window.get("reset_at"))?)?;
+            ((0.0..=100.0).contains(&percent)
+                && reset > received
+                && reset <= received + Duration::weeks(1))
+            .then_some(super::observations::Point {
+                at_ms: received.timestamp_millis(),
+                reset_ms: reset.timestamp_millis(),
+                percent,
+            })
+        })
+        .collect()
+}
+
+fn workspace_credit_limit(body: &Value) -> Option<QuotaWindow> {
+    let allocation = body.pointer("/spend_control/individual_limit")?;
+    let used = number(allocation.get("used")).filter(|used| *used >= 0.0)?;
+    let limit = number(allocation.get("limit")).filter(|limit| *limit > 0.0)?;
+    Some(QuotaWindow {
+        id: "creditLimit".into(),
+        label: "Credit Limit".into(),
+        used_percent: (used / limit * 100.0).clamp(0.0, 100.0),
+        resets_at: number(allocation.get("reset_at")).and_then(timestamp),
+        period_seconds: 0,
+        format: QuotaFormat::Percent,
+        used_value: Some(used),
+        limit_value: Some(limit),
+        unit: Some("credits".into()),
+        estimated: false,
+        source_note: None,
     })
 }
 
@@ -391,9 +454,9 @@ mod tests {
     use crate::{
         models::{
             AppSettings, MetricLayout, MetricSection, MetricValueKind, NotificationPreferences,
-            ProviderLayout, ProviderSnapshot, UsageHistory, ValueMetric,
+            ProviderLayout, ProviderSnapshot, QuotaFormat, UsageHistory, ValueMetric,
         },
-        pacing::{Milestone, NotificationEvaluator},
+        pacing::{project, Milestone, NotificationEvaluator, PaceSeverity},
         providers::{codex::client::UsageResponse, ProviderRegistry},
     };
 
@@ -642,6 +705,125 @@ mod tests {
     }
 
     #[test]
+    fn credit_limit_preserves_zero_and_overage_without_inventing_a_window_or_balance() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        for (used, expected_percent, reset, expected_reset) in [
+            (0.0, 0.0, "invalid", None),
+            (125.875, 100.0, "1800302400", Some(1_800_302_400)),
+        ] {
+            let usage = response(json!({
+                "spend_control": {"individual_limit": {
+                    "used": used, "limit": "100.25", "reset_at": reset,
+                    "limit_window_seconds": WEEKLY_PERIOD_SECONDS, "reset_after_seconds": 10
+                }}
+            }));
+            let mapped = map_usage(&usage, None, now).unwrap();
+            assert!(mapped.value_metrics.is_empty());
+            assert_eq!(mapped.quotas.len(), 1);
+            let quota = &mapped.quotas[0];
+            assert_eq!(quota.id, "creditLimit");
+            assert_eq!(quota.used_value, Some(used));
+            assert_eq!(quota.limit_value, Some(100.25));
+            assert_eq!(quota.used_percent, expected_percent);
+            assert_eq!(quota.period_seconds, 0);
+            assert_eq!(quota.resets_at.map(|date| date.timestamp()), expected_reset);
+            assert_eq!(project(quota, now).severity, PaceSeverity::Untracked);
+            assert_eq!(
+                super::super::cycle_start(&mapped.quotas, "weekly", now),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_missing_credit_limits_leave_other_sources_intact() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let dedicated = response(json!({
+            "available_count": 2,
+            "spend_control": {"individual_limit": {"used": 3, "limit": 10}}
+        }));
+        for allocation in [
+            Value::Null,
+            json!({}),
+            json!({"used": 1}),
+            json!({"limit": 5}),
+            json!({"used": -0.5, "limit": 2}),
+            json!({"used": 0, "limit": 0}),
+            json!({"used": 1, "limit": -2}),
+            json!({"used": "NaN", "limit": 5}),
+            json!({"used": "inf", "limit": 5}),
+            json!({"used": 1, "limit": "1e999"}),
+            json!({"used": true, "limit": 5}),
+            json!({"used": 1, "limit": "bad"}),
+        ] {
+            let usage = response(json!({
+                "rate_limit": {"primary_window": {"used_percent": 42}},
+                "credits": {"balance": 9},
+                "spend_control": {"individual_limit": allocation}
+            }));
+            let mapped = map_usage(&usage, Some(&dedicated), now).unwrap();
+            assert_eq!(mapped.quotas.len(), 1, "{allocation}");
+            assert_eq!(mapped.quotas[0].id, "session");
+            assert_eq!(mapped.quotas[0].used_percent, 42.0);
+            assert_eq!(value_metric(&mapped, "credits").values[1].number, 9.0);
+            assert_eq!(
+                value_metric(&mapped, "rateLimitResets").values[0].number,
+                2.0
+            );
+        }
+    }
+
+    #[test]
+    fn credit_limit_crossings_do_not_alert_or_suppress_weekly_notifications() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let registry =
+            ProviderRegistry::from_definitions(vec![crate::providers::codex::definition()])
+                .unwrap();
+        let mut settings = crate::settings::default_settings(&registry, &Default::default());
+        settings.notifications = NotificationPreferences {
+            almost_out: true,
+            cutting_it_close: true,
+            will_run_out: true,
+        };
+        let evaluator = NotificationEvaluator::default();
+        let alerts = |credits: f64, weekly: f64| {
+            let usage = response(json!({
+                "spend_control": {"individual_limit": {
+                    "used": credits, "limit": 100, "reset_at": 1800302400
+                }},
+                "rate_limit": {"secondary_window": {
+                    "used_percent": weekly, "reset_at": 1800302400
+                }}
+            }));
+            let mapped = map_usage(&usage, None, now).unwrap();
+            let snapshot = ProviderSnapshot {
+                provider_id: "codex".into(),
+                plan: mapped.plan,
+                quotas: mapped.quotas,
+                value_metrics: mapped.value_metrics,
+                status_metrics: Vec::new(),
+                notices: Vec::new(),
+                usage: UsageHistory::default(),
+                warnings: Vec::new(),
+                refreshed_at: now,
+            };
+            evaluator.evaluate(&snapshot, &settings, &registry, now)
+        };
+        assert!(alerts(20.0, 10.0).is_empty());
+        assert!(alerts(95.0, 10.0).is_empty());
+        assert!(alerts(110.0, 10.0).is_empty());
+        let weekly = alerts(110.0, 95.0);
+        assert_eq!(weekly.len(), 2);
+        assert!(weekly.iter().all(|alert| alert.metric == "Weekly"));
+        assert!(weekly
+            .iter()
+            .any(|alert| alert.milestone == Milestone::AlmostOut));
+        assert!(weekly
+            .iter()
+            .any(|alert| alert.milestone == Milestone::WillRunOut));
+    }
+
+    #[test]
     fn credits_floor_before_pricing_and_body_precedes_header() {
         let mut usage = response(json!({"credits": {"balance": 821.9}}));
         usage
@@ -742,9 +924,32 @@ mod tests {
         let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
         let mapped = map_usage(&response, None, now).unwrap();
         assert_eq!(mapped.plan.as_deref(), Some("Plus"));
-        assert_eq!(mapped.quotas.len(), 2);
+        assert_eq!(mapped.quotas.len(), 3);
         assert_eq!(mapped.quotas[0].used_percent, 37.5);
         assert_eq!(mapped.quotas[1].period_seconds, 604_800);
         assert!(mapped.quotas.iter().all(|quota| quota.resets_at.is_some()));
+        let registry =
+            ProviderRegistry::from_definitions(vec![crate::providers::codex::definition()])
+                .unwrap();
+        let metric = registry.metric("codex.creditLimit").unwrap();
+        let quota = &mapped.quotas[2];
+        assert_eq!(metric.source.source_id(), Some(quota.id.as_str()));
+        assert!(!metric.source.session_window());
+        assert_eq!(metric.label, quota.label);
+        assert_eq!(quota.id, "creditLimit");
+        assert_eq!(quota.format, QuotaFormat::Percent);
+        assert_eq!(quota.unit.as_deref(), Some("credits"));
+        assert_eq!(quota.used_value, Some(25.5125));
+        assert_eq!(quota.limit_value, Some(200.0));
+        assert!((quota.used_percent - 12.75625).abs() < 1e-12);
+        assert_eq!(quota.resets_at.unwrap().timestamp(), 1_800_302_400);
+        assert_eq!(quota.period_seconds, 0);
+        assert!(!quota.estimated);
+        assert!(quota.source_note.is_none());
+        assert_eq!(value_metric(&mapped, "credits").values[1].number, 8.0);
+        assert_eq!(
+            value_metric(&mapped, "rateLimitResets").values[0].number,
+            3.0
+        );
     }
 }

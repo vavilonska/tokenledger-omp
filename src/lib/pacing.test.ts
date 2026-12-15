@@ -88,6 +88,25 @@ describe('quota pacing', () => {
     ).toBe('spent');
   });
 
+  it('does not project a spent credit allocation even with a future reset', () => {
+    const projection = projectPace(
+      quota(100, 0.5, {
+        id: 'creditLimit',
+        periodSeconds: 0,
+        usedValue: 125.875,
+        limitValue: 100.25,
+        unit: 'credits',
+      }),
+      now,
+    );
+    expect(projection).toEqual({
+      severity: 'level',
+      projectedUsedPercent: null,
+      evenPacePercent: null,
+      runOutAt: null,
+    });
+  });
+
   it('does not show a pacing warning after a spent window resets', () => {
     expect(projectPace(quota(100, 1), now).severity).toBe('level');
   });

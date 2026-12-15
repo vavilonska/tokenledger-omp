@@ -3,7 +3,7 @@ use crate::{
     providers::api_key::{ApiKeyStore, SecretString},
 };
 
-use super::ZaiError;
+use super::{Region, ZaiError};
 
 const CONFIG_PATHS: &[&str] = &[
     "~/.config/tokenledger-omp/zai.json",
@@ -11,15 +11,36 @@ const CONFIG_PATHS: &[&str] = &[
 ];
 const ENVIRONMENT_NAMES: &[&str] = &["ZAI_API_KEY", "GLM_API_KEY"];
 
+impl Region {
+    pub(super) fn key_sources(
+        self,
+    ) -> (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ) {
+        // Only the global endpoint predates region selection. Never reinterpret its keys as CN.
+        match self {
+            Self::Global => ("zai", ENVIRONMENT_NAMES, CONFIG_PATHS),
+            Self::China => (
+                "zai-cn",
+                &["ZAI_CN_API_KEY"],
+                &["~/.config/tokenledger-omp/zai-cn.json"],
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ZaiAuthStore {
     store: ApiKeyStore,
 }
 
 impl ZaiAuthStore {
-    pub fn new() -> Self {
+    pub(super) fn new(region: Region) -> Self {
+        let (account, names, paths) = region.key_sources();
         Self {
-            store: ApiKeyStore::new_with_sources("zai", ENVIRONMENT_NAMES, CONFIG_PATHS),
+            store: ApiKeyStore::new_with_sources(account, names, paths),
         }
     }
 
@@ -59,12 +80,6 @@ impl ZaiAuthStore {
     }
 }
 
-impl Default for ZaiAuthStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -79,7 +94,7 @@ mod tests {
         },
     };
 
-    use super::{ZaiAuthStore, CONFIG_PATHS, ENVIRONMENT_NAMES};
+    use super::{Region, ZaiAuthStore, CONFIG_PATHS, ENVIRONMENT_NAMES};
 
     #[derive(Default)]
     struct MemorySecrets(Mutex<HashMap<String, Vec<u8>>>);
@@ -146,10 +161,20 @@ mod tests {
         environment: &[(&str, &str)],
         configs: &[(&str, &[u8])],
     ) -> ZaiAuthStore {
+        regional_store(Region::Global, secrets, environment, configs)
+    }
+
+    fn regional_store(
+        region: Region,
+        secrets: Arc<dyn SecretBackend>,
+        environment: &[(&str, &str)],
+        configs: &[(&str, &[u8])],
+    ) -> ZaiAuthStore {
+        let (account, names, paths) = region.key_sources();
         ZaiAuthStore::with_store(ApiKeyStore::with_source_backends(
-            "zai",
-            ENVIRONMENT_NAMES,
-            CONFIG_PATHS,
+            account,
+            names,
+            paths,
             secrets,
             Arc::new(MemoryEnvironment(
                 environment
@@ -164,6 +189,63 @@ mod tests {
                     .collect(),
             )),
         ))
+    }
+
+    #[test]
+    fn region_switch_isolates_saved_keys_detection_and_external_fallbacks() {
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets.write("zai", b"legacy-global").unwrap();
+        let global = store(secrets.clone(), &[], &[]);
+        let cn = regional_store(
+            Region::China,
+            secrets.clone(),
+            &[
+                ("ZAI_API_KEY", "global-env"),
+                ("GLM_API_KEY", "global-legacy"),
+            ],
+            &[
+                (CONFIG_PATHS[0], b"global-config"),
+                (CONFIG_PATHS[1], b"other-global"),
+            ],
+        );
+        assert_eq!(global.load().unwrap().unwrap().as_str(), "legacy-global");
+        assert!(!cn.has_local_credentials());
+        assert_eq!(cn.status().unwrap(), ApiKeyStatus::NotSet);
+        cn.save("cn-saved").unwrap();
+        assert_eq!(cn.status().unwrap(), ApiKeyStatus::Saved);
+        assert_eq!(global.load().unwrap().unwrap().as_str(), "legacy-global");
+        global.delete().unwrap();
+        let cn_external = regional_store(
+            Region::China,
+            secrets.clone(),
+            &[("ZAI_CN_API_KEY", "cn-env")],
+            &[(
+                "~/.config/tokenledger-omp/zai-cn.json",
+                br#"{"apiKey":"cn-config"}"#,
+            )],
+        );
+        assert_eq!(cn_external.status().unwrap(), ApiKeyStatus::OverrideActive);
+        assert_eq!(cn_external.load().unwrap().unwrap().as_str(), "cn-saved");
+        let global_with_cn_sources = store(
+            secrets.clone(),
+            &[("ZAI_CN_API_KEY", "cn-env")],
+            &[("~/.config/tokenledger-omp/zai-cn.json", b"cn-config")],
+        );
+        assert!(!global_with_cn_sources.has_local_credentials());
+        global.save("replacement-global").unwrap();
+        cn.delete().unwrap();
+        assert_eq!(
+            global.load().unwrap().unwrap().as_str(),
+            "replacement-global"
+        );
+        assert_eq!(cn_external.load().unwrap().unwrap().as_str(), "cn-config");
+        let cn_env = regional_store(
+            Region::China,
+            secrets,
+            &[("ZAI_API_KEY", "global-env"), ("ZAI_CN_API_KEY", "cn-env")],
+            &[],
+        );
+        assert_eq!(cn_env.load().unwrap().unwrap().as_str(), "cn-env");
     }
 
     #[test]

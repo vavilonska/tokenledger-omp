@@ -28,7 +28,7 @@ function quota(
 function usage(
   id: string,
   label: string,
-  period: 'today' | 'yesterday' | 'last30Days',
+  period: Extract<MetricDefinition['source'], { kind: 'usage' }>['period'],
 ): MetricDefinition {
   return {
     id,
@@ -111,6 +111,10 @@ export const providerCatalog: ProviderCatalog = {
         quota('codex.weekly', 'Weekly', 'weekly'),
         quota('codex.spark', 'Spark', 'spark'),
         quota('codex.sparkWeekly', 'Spark Weekly', 'sparkWeekly'),
+        {
+          ...quota('codex.creditLimit', 'Credit Limit', 'creditLimit'),
+          tray: { shortLabel: 'CL', suffix: null },
+        },
         trend('codex.trend'),
         {
           ...quota('codex.credits', 'Extra Usage', 'credits'),
@@ -131,13 +135,31 @@ export const providerCatalog: ProviderCatalog = {
       displayName: 'Antigravity',
       shortName: 'A',
       fallbackEnabled: false,
-      localUsageSourceNote: null,
+      localUsageSourceNote: 'Observed Antigravity usage · API list price estimate',
       links: [],
       metrics: [
-        { ...quota('antigravity.geminiPro', 'Session', 'geminiPro', true), quotaReset: {} },
-        { ...quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'), quotaReset: {} },
-        { ...quota('antigravity.claude', 'Claude', 'claude', true), quotaReset: {} },
-        { ...quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'), quotaReset: {} },
+        {
+          ...quota('antigravity.geminiPro', 'Session', 'geminiPro', true),
+          quotaReset: { usagePeriod: 'sessionCycle' },
+        },
+        {
+          ...quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'),
+          quotaReset: { usagePeriod: 'weeklyCycle' },
+        },
+        {
+          ...quota('antigravity.claude', 'Claude', 'claude', true),
+          quotaReset: { usagePeriod: null },
+        },
+        {
+          ...quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'),
+          quotaReset: { usagePeriod: null },
+        },
+        trend('antigravity.trend'),
+        usage('antigravity.sessionCycle', '5h API Value', 'sessionCycle'),
+        usage('antigravity.weeklyCycle', 'Weekly API Value', 'weeklyCycle'),
+        usage('antigravity.today', 'Today', 'today'),
+        usage('antigravity.yesterday', 'Yesterday', 'yesterday'),
+        usage('antigravity.last30', 'Last 30 Days', 'last30Days'),
       ],
     },
     {
@@ -197,6 +219,18 @@ export const codexState: ProviderViewState = {
         format: 'percent',
         usedValue: null,
         limitValue: null,
+        estimated: false,
+      },
+      {
+        id: 'creditLimit',
+        label: 'Credit Limit',
+        usedPercent: 12.75625,
+        usedValue: 25.5125,
+        limitValue: 200,
+        unit: 'credits',
+        resetsAt: null,
+        periodSeconds: 0,
+        format: 'percent',
         estimated: false,
       },
     ],
@@ -380,6 +414,7 @@ export const settingsState: SettingsViewState = {
           { id: 'codex.weekly', enabled: true, section: 'alwaysVisible', pinned: true },
           { id: 'codex.spark', enabled: true, section: 'onDemand', pinned: false },
           { id: 'codex.sparkWeekly', enabled: true, section: 'onDemand', pinned: false },
+          { id: 'codex.creditLimit', enabled: true, section: 'onDemand', pinned: false },
           { id: 'codex.trend', enabled: true, section: 'alwaysVisible', pinned: false },
           { id: 'codex.credits', enabled: true, section: 'onDemand', pinned: false },
           { id: 'codex.rateLimitResets', enabled: true, section: 'onDemand', pinned: false },

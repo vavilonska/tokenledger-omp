@@ -40,8 +40,16 @@ uploaded by TokenLedger OMP.
 
 `CLAUDE_CODE_CUSTOM_OAUTH_URL` and `CLAUDE_LOCAL_OAUTH_API_BASE` must use HTTPS for remote hosts.
 Plain HTTP is supported only for loopback development (`localhost`, `127.0.0.1`, and `::1`).
-Usage and token-refresh requests also reject redirects to non-loopback HTTP destinations.
-Invalid endpoints are rejected rather than sending access or refresh tokens over remote plaintext HTTP.
+Gateway path prefixes are preserved. Do not include user information, a query or a fragment.
+Loopback requests bypass proxies and redirects. Usage and renewal requests cannot follow
+cross-origin redirects or downgrade to plaintext HTTP.
+
+## Rate limits
+
+When Claude returns 429, quota checks pause for 5, 10, 20, 40 and then 60 minutes, or longer
+when requested by `Retry-After`. Local usage can still update. Only unexpired quotas from a
+successful check for the same card, account, organization and credential generation can be shown
+as stale, with their original observation time. A new account never borrows another card's limits.
 
 ## Troubleshooting
 

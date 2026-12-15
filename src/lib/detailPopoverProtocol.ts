@@ -15,6 +15,7 @@ export type DetailContent =
       title: string;
       cycles: ResetCycleUsage[];
       credits: boolean;
+      localOnly?: boolean;
     }
   | {
       kind: 'quotaHistory';

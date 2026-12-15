@@ -3,13 +3,16 @@ pub mod auth;
 mod client;
 mod local_usage;
 mod mapper;
+mod pause;
+
+pub(crate) use pause::update_cached_view;
 
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use reqwest::StatusCode;
 use thiserror::Error;
 
@@ -18,7 +21,7 @@ use crate::{
         MetricDefinition, MetricSection, ProviderDefinition, ProviderLink, ProviderNotice,
         ProviderNoticeTone, ProviderSnapshot, UsagePeriodSelection,
     },
-    pricing::{ModelPricing, PricingStore},
+    pricing::PricingStore,
     storage::Storage,
 };
 
@@ -131,8 +134,11 @@ use self::{
     client::ClaudeClient,
     local_usage::scan_local_usage,
     mapper::map_usage,
+    pause::LiveUsageState,
 };
-use crate::providers::log_usage::scan_or_cached_usage;
+use crate::providers::{
+    log_usage::scan_or_cached_usage, CacheIdentity, ProviderError, ProviderRefresh,
+};
 
 #[derive(Debug, Error)]
 pub enum ClaudeError {
@@ -156,6 +162,10 @@ pub enum ClaudeError {
     AccountChanged,
     #[error("Claude usage request failed (HTTP {0}).")]
     RequestFailed(u16),
+    #[error("Claude live usage is rate limited.")]
+    RateLimited(Option<u64>),
+    #[error("Claude refresh state is unavailable.")]
+    RefreshStateUnavailable,
     #[error("Claude returned an invalid usage response.")]
     InvalidResponse,
     #[error("Could not connect to Claude. Check your internet connection.")]
@@ -176,9 +186,7 @@ pub struct ClaudeProvider {
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: ClaudeClient,
-    cached_credential_fingerprint: Mutex<Option<[u8; 32]>>,
-    last_good: Mutex<Option<ProviderSnapshot>>,
-    rate_limited_until: Mutex<Option<chrono::DateTime<Utc>>>,
+    live_usage: Mutex<LiveUsageState>,
 }
 
 struct ClaudeRuntimeConfig {
@@ -250,23 +258,6 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
 }
 
 impl ClaudeProvider {
-    #[cfg(test)]
-    pub fn new(storage: Arc<Storage>, pricing: Arc<PricingStore>) -> Result<Self, ClaudeError> {
-        Ok(Self::new_scoped(
-            ClaudeRuntimeConfig {
-                definition: definition(),
-                credential_scope: ClaudeCredentialScope::Standard,
-                account_identity: None,
-                log_roots: Vec::new(),
-                include_standard_logs: true,
-                include_pi: true,
-            },
-            storage,
-            pricing,
-            ClaudeClient::new()?,
-        ))
-    }
-
     fn new_scoped(
         config: ClaudeRuntimeConfig,
         storage: Arc<Storage>,
@@ -283,9 +274,7 @@ impl ClaudeProvider {
             storage,
             pricing,
             client,
-            cached_credential_fingerprint: Mutex::new(None),
-            last_good: Mutex::new(None),
-            rate_limited_until: Mutex::new(None),
+            live_usage: Mutex::new(LiveUsageState::default()),
         }
     }
 
@@ -293,18 +282,25 @@ impl ClaudeProvider {
         &self.definition.id
     }
 
-    fn refresh_inner(&self) -> Result<ProviderSnapshot, ClaudeError> {
-        let config = oauth_config()?;
-        self.refresh_inner_with_config(&config)
+    fn refresh_inner(&self, force: bool) -> Result<ProviderRefresh, ProviderError> {
+        oauth_config()
+            .and_then(|config| self.refresh_inner_with_config(&config, force))
+            .map_err(|error| self.provider_error(error))
     }
 
     fn refresh_inner_with_config(
         &self,
         config: &auth::ClaudeOAuthConfig,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
+        force: bool,
+    ) -> Result<ProviderRefresh, ClaudeError> {
         let mut credential_reloads_remaining = 1;
         loop {
-            match self.refresh_inner_once(config) {
+            let identity = self.observed_identity()?;
+            let result = self.refresh_inner_once(config, force, identity.as_deref());
+            if self.observed_identity()? != identity {
+                return Err(ClaudeError::CredentialsChanged);
+            }
+            match result {
                 Err(ClaudeError::CredentialsChanged) if credential_reloads_remaining > 0 => {
                     credential_reloads_remaining -= 1;
                     crate::app_info!(
@@ -312,11 +308,7 @@ impl ClaudeProvider {
                         "credential source changed during refresh; reloading current login"
                     );
                 }
-                Ok(snapshot) => {
-                    self.ensure_account_identity_current()?;
-                    return Ok(snapshot);
-                }
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
     }
@@ -324,8 +316,9 @@ impl ClaudeProvider {
     fn refresh_inner_once(
         &self,
         config: &auth::ClaudeOAuthConfig,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
-        self.ensure_account_identity_current()?;
+        force: bool,
+        identity: Option<&str>,
+    ) -> Result<ProviderRefresh, ClaudeError> {
         let candidates = load_candidates(&self.credential_scope);
         if candidates.is_empty() {
             crate::app_info!("auth:claude", "no reusable CLI credentials found");
@@ -345,7 +338,6 @@ impl ClaudeProvider {
             candidates.len()
         );
         let now = Utc::now();
-        let pricing = self.pricing.current();
         let mut credential_generation = ClaudeCredentialGeneration::from_candidates(&candidates);
         let mut last_auth_error = None;
         for mut credential in candidates {
@@ -353,8 +345,9 @@ impl ClaudeProvider {
                 &mut credential,
                 config,
                 now,
-                &pricing,
+                identity,
                 &mut credential_generation,
+                force,
             ) {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(error @ (ClaudeError::SessionExpired | ClaudeError::TokenExpired)) => {
@@ -366,13 +359,12 @@ impl ClaudeProvider {
         Err(last_auth_error.unwrap_or(ClaudeError::NotLoggedIn))
     }
 
-    fn ensure_account_identity_current(&self) -> Result<(), ClaudeError> {
-        let Some(expected) = self.account_identity.as_deref() else {
-            return Ok(());
-        };
-        (accounts::identity_for_scope(&self.credential_scope).as_deref() == Some(expected))
-            .then_some(())
-            .ok_or(ClaudeError::AccountChanged)
+    fn observed_identity(&self) -> Result<Option<String>, ClaudeError> {
+        let current = accounts::identity_for_scope(&self.credential_scope);
+        if self.account_identity.is_some() && self.account_identity != current {
+            return Err(ClaudeError::AccountChanged);
+        }
+        Ok(current)
     }
 
     fn refresh_candidate(
@@ -380,22 +372,31 @@ impl ClaudeProvider {
         credential: &mut ClaudeCredential,
         config: &auth::ClaudeOAuthConfig,
         now: chrono::DateTime<Utc>,
-        pricing: &ModelPricing,
+        identity: Option<&str>,
         credential_generation: &mut ClaudeCredentialGeneration,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
+        force: bool,
+    ) -> Result<ProviderRefresh, ClaudeError> {
+        let mut live = self
+            .live_usage
+            .lock()
+            .map_err(|_| ClaudeError::RefreshStateUnavailable)?;
+        let cache_key = |generation: &ClaudeCredentialGeneration, candidate: &ClaudeCredential| {
+            generation.cache_key(candidate, self.provider_id(), identity.unwrap_or_default())
+        };
+        live.bind(self, cache_key(credential_generation, credential));
         let mut warnings = Vec::new();
         let usage = scan_or_cached_usage(
             &self.storage,
             self.provider_id(),
-            crate::providers::UsageProvider::cache_identity(self),
+            live.identity(self),
             "Claude",
             || {
                 scan_local_usage(
                     &self.storage,
                     now,
-                    pricing,
+                    &self.pricing.current(),
                     self.provider_id(),
-                    self.account_identity.as_deref(),
+                    identity,
                     local_usage::UsageSources {
                         configured_roots: &self.log_roots,
                         include_standard_roots: self.include_standard_logs,
@@ -406,198 +407,119 @@ impl ClaudeProvider {
             &mut warnings,
         );
 
-        if credential.inference_only {
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: Vec::new(),
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-        if !credential.has_profile_scope() {
-            warnings.push(
-                "Re-login for live usage. Run `claude` and sign in again to restore subscription limits."
-                    .into(),
-            );
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: Vec::new(),
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-        self.activate_live_usage_cache(credential.fingerprint());
-        if credential.needs_refresh(now.timestamp_millis()) {
-            let previous_fingerprint = credential.fingerprint();
-            refresh_credential(
-                &self.client,
-                credential,
-                config,
-                now,
-                &mut warnings,
-                credential_generation,
-                &self.credential_scope,
-            )?;
-            self.replace_live_usage_fingerprint(previous_fingerprint, credential.fingerprint());
-        }
-
-        let cooldown_until = self
-            .rate_limited_until
-            .lock()
-            .ok()
-            .and_then(|value| *value)
-            .filter(|until| now < *until);
-        if let Some(until) = cooldown_until {
-            let retry = until.signed_duration_since(now).num_seconds().max(0) as u64;
-            if let Some(mut snapshot) = self.last_good.lock().ok().and_then(|value| value.clone()) {
-                snapshot.usage = usage;
-                snapshot.warnings.push(
-                    "Claude live usage is rate limited; showing the last successful limits.".into(),
-                );
-                snapshot.notices = vec![rate_limit_notice(retry, true)];
-                snapshot.refreshed_at = now;
-                return Ok(snapshot);
-            }
-            warnings.push(format!(
-                "Claude live usage is rate limited; retrying in about {}.",
-                retry_minutes(retry)
-            ));
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: vec![rate_limit_notice(retry, false)],
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-
-        let token = credential.access_token().ok_or(ClaudeError::NotLoggedIn)?;
-        let (mut status, mut body, mut retry_after) = self.client.fetch_usage(token, config)?;
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            let previous_fingerprint = credential.fingerprint();
-            refresh_credential(
-                &self.client,
-                credential,
-                config,
-                now,
-                &mut warnings,
-                credential_generation,
-                &self.credential_scope,
-            )?;
-            self.replace_live_usage_fingerprint(previous_fingerprint, credential.fingerprint());
-            let token = credential.access_token().ok_or(ClaudeError::TokenExpired)?;
-            (status, body, retry_after) = self.client.fetch_usage(token, config)?;
-        }
-        if auth::credential_generation(&self.credential_scope) != *credential_generation {
-            return Err(ClaudeError::CredentialsChanged);
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry = retry_after.unwrap_or(5 * 60);
-            if let Ok(mut until) = self.rate_limited_until.lock() {
-                *until = Some(now + Duration::seconds(retry as i64));
-            }
-            if let Some(mut snapshot) = self.last_good.lock().ok().and_then(|value| value.clone()) {
-                snapshot.usage = usage;
-                snapshot.warnings.push(format!(
-                    "Claude live usage is rate limited; retrying in about {}.",
-                    retry_minutes(retry)
-                ));
-                snapshot.notices = vec![rate_limit_notice(retry, true)];
-                snapshot.refreshed_at = now;
-                return Ok(snapshot);
-            }
-            warnings.push(format!(
-                "Claude live usage is rate limited; retrying in about {}.",
-                retry_minutes(retry)
-            ));
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: vec![rate_limit_notice(retry, false)],
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-        self.build_snapshot(status, &body, credential, usage, warnings, now)
-    }
-
-    fn build_snapshot(
-        &self,
-        status: StatusCode,
-        body: &serde_json::Value,
-        credential: &ClaudeCredential,
-        usage: crate::models::UsageHistory,
-        warnings: Vec<String>,
-        now: chrono::DateTime<Utc>,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
-        let mapped = map_usage(status, body, &credential.oauth)?;
-        let snapshot = ProviderSnapshot {
+        let mut snapshot = ProviderSnapshot {
             provider_id: self.provider_id().into(),
-            plan: mapped.plan,
-            quotas: mapped.quotas,
-            value_metrics: mapped.value_metrics,
+            plan: plan_name(credential),
+            quotas: Vec::new(),
+            value_metrics: Vec::new(),
             status_metrics: Vec::new(),
             notices: Vec::new(),
             usage,
             warnings,
             refreshed_at: now,
         };
-        if let Ok(mut last) = self.last_good.lock() {
-            *last = Some(snapshot.clone());
-        }
-        if let Ok(mut until) = self.rate_limited_until.lock() {
-            *until = None;
-        }
-        Ok(snapshot)
-    }
-
-    fn activate_live_usage_cache(&self, fingerprint: [u8; 32]) {
-        let changed = self
-            .cached_credential_fingerprint
-            .lock()
-            .map(|mut active| {
-                if active.as_ref() == Some(&fingerprint) {
-                    false
-                } else {
-                    *active = Some(fingerprint);
-                    true
-                }
-            })
-            .unwrap_or(true);
-        if !changed {
-            return;
-        }
-        if let Ok(mut last) = self.last_good.lock() {
-            *last = None;
-        }
-        if let Ok(mut until) = self.rate_limited_until.lock() {
-            *until = None;
-        }
-    }
-
-    fn replace_live_usage_fingerprint(&self, previous: [u8; 32], current: [u8; 32]) {
-        if let Ok(mut active) = self.cached_credential_fingerprint.lock() {
-            if active.as_ref() == Some(&previous) {
-                *active = Some(current);
+        if !credential.has_profile_scope() {
+            if !credential.inference_only {
+                snapshot.warnings.push(
+                    "Re-login for live usage. Run `claude` and sign in again to restore subscription limits."
+                        .into(),
+                );
             }
+            return Ok(live.result(snapshot, None));
+        }
+
+        let mut renew = credential.needs_refresh(now.timestamp_millis());
+        let mut retry_auth = true;
+        loop {
+            let now = Utc::now();
+            if let Some(deadline) = live.cached_until(self, now, force) {
+                self.check_generation(credential_generation, identity)?;
+                return Ok(live.cached_refresh(self, snapshot, deadline, now));
+            }
+
+            // Both OAuth endpoints can throttle. Check the binding again before recording
+            // either a wait or a successful read, including after an intentional rotation.
+            let response = if renew {
+                match refresh_credential(
+                    &self.client,
+                    credential,
+                    config,
+                    now,
+                    &mut snapshot.warnings,
+                    credential_generation,
+                    &self.credential_scope,
+                ) {
+                    Ok(()) => {
+                        live.bind(self, cache_key(credential_generation, credential));
+                        renew = false;
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let token = credential.access_token().ok_or(ClaudeError::TokenExpired)?;
+                self.client.fetch_usage(token, config)
+            };
+            self.check_generation(credential_generation, identity)?;
+            let now = Utc::now();
+            let (status, body, _) = match response {
+                Err(ClaudeError::RateLimited(retry_after)) => {
+                    let deadline = live.record_limit(self, now, retry_after);
+                    return Ok(live.cached_refresh(self, snapshot, deadline, now));
+                }
+                other => other?,
+            };
+            if retry_auth && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                retry_auth = false;
+                renew = true;
+                continue;
+            }
+            let mapped = map_usage(status, &body, &credential.oauth)?;
+            snapshot.plan = mapped.plan;
+            snapshot.quotas = mapped.quotas;
+            snapshot.value_metrics = mapped.value_metrics;
+            snapshot.refreshed_at = now;
+            return Ok(live.result(snapshot, None));
+        }
+    }
+
+    fn check_generation(
+        &self,
+        expected: &ClaudeCredentialGeneration,
+        identity: Option<&str>,
+    ) -> Result<(), ClaudeError> {
+        if self.observed_identity()?.as_deref() != identity
+            || auth::credential_generation(&self.credential_scope) != *expected
+        {
+            return Err(ClaudeError::CredentialsChanged);
+        }
+        Ok(())
+    }
+
+    fn provider_error(&self, error: ClaudeError) -> ProviderError {
+        use crate::models::ProviderErrorKind as Kind;
+
+        let kind = match error {
+            ClaudeError::NotLoggedIn
+            | ClaudeError::DesktopAppOnly
+            | ClaudeError::SessionExpired
+            | ClaudeError::TokenExpired
+            | ClaudeError::CredentialsChanged
+            | ClaudeError::AccountChanged => Kind::Authentication,
+            ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => Kind::InvalidResponse,
+            ClaudeError::AuthWrite => Kind::CredentialStorage,
+            ClaudeError::RateLimited(_) | ClaudeError::RequestFailed(429) => Kind::RateLimited,
+            ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
+            ClaudeError::LocalUsage => Kind::LocalData,
+            ClaudeError::AccountStore(_) | ClaudeError::RefreshStateUnavailable => Kind::Internal,
+        };
+        let error = ProviderError::from_display(kind, error);
+        if kind == Kind::Authentication
+            || !self.live_usage.lock().is_ok_and(|state| state.published)
+        {
+            error.without_snapshot()
+        } else {
+            error
         }
     }
 }
@@ -692,11 +614,46 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         auth::has_local_credentials(&self.credential_scope)
     }
 
-    fn cache_identity(&self) -> crate::providers::CacheIdentity<'_> {
-        self.account_identity
-            .as_deref()
-            .map(crate::providers::CacheIdentity::Resolved)
-            .unwrap_or(crate::providers::CacheIdentity::Unresolved)
+    fn cache_identity(&self) -> CacheIdentity<'_> {
+        // The account alone does not identify the active login. Resolve and check credentials
+        // on the refresh worker, never on the startup thread or through a wildcard query.
+        CacheIdentity::Unavailable
+    }
+
+    fn uses_snapshot_cache(&self) -> bool {
+        self.account_identity.is_some()
+    }
+
+    fn joins_active_refresh(&self) -> bool {
+        true
+    }
+
+    fn can_reuse_paused_view(&self) -> bool {
+        let Ok(Some(identity)) = self.observed_identity() else {
+            return false;
+        };
+        let candidates = load_candidates(&self.credential_scope);
+        let generation = ClaudeCredentialGeneration::from_candidates(&candidates);
+        let matches = self.live_usage.lock().is_ok_and(|live| {
+            candidates.iter().any(|credential| {
+                credential.has_profile_scope()
+                    && live.published_for(&generation.cache_key(
+                        credential,
+                        self.provider_id(),
+                        &identity,
+                    ))
+            })
+        });
+        matches
+            && self
+                .observed_identity()
+                .is_ok_and(|current| current.as_ref() == Some(&identity))
+    }
+
+    fn accept_refresh(&self, refresh: &ProviderRefresh) {
+        if let Ok(mut live) = self.live_usage.lock() {
+            live.accept(self, refresh);
+        }
     }
 
     fn supports_account_names(&self) -> bool {
@@ -707,28 +664,16 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.account_identity.as_deref()
     }
 
-    fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
-        self.refresh_inner().map_err(|error| {
-            use crate::models::ProviderErrorKind as Kind;
+    fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
+        self.refresh_for_service().map(|refresh| refresh.snapshot)
+    }
 
-            let kind = match error {
-                ClaudeError::NotLoggedIn
-                | ClaudeError::DesktopAppOnly
-                | ClaudeError::SessionExpired
-                | ClaudeError::TokenExpired
-                | ClaudeError::CredentialsChanged
-                | ClaudeError::AccountChanged => Kind::Authentication,
-                ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => {
-                    Kind::InvalidResponse
-                }
-                ClaudeError::AuthWrite => Kind::CredentialStorage,
-                ClaudeError::RequestFailed(429) => Kind::RateLimited,
-                ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
-                ClaudeError::LocalUsage => Kind::LocalData,
-                ClaudeError::AccountStore(_) => Kind::Internal,
-            };
-            crate::providers::ProviderError::from_display(kind, error)
-        })
+    fn refresh_for_service(&self) -> Result<ProviderRefresh, ProviderError> {
+        self.refresh_inner(true)
+    }
+
+    fn refresh_when_due(&self) -> Result<ProviderRefresh, ProviderError> {
+        self.refresh_inner(false)
     }
 }
 
@@ -743,14 +688,9 @@ mod tests {
         time::Duration as StdDuration,
     };
 
-    use chrono::{Duration, Utc};
     use tempfile::tempdir;
 
-    use crate::{
-        models::{ProviderNoticeTone, ProviderSnapshot, UsageHistory},
-        pricing::PricingStore,
-        storage::Storage,
-    };
+    use crate::{models::ProviderNoticeTone, pricing::PricingStore, storage::Storage};
 
     use super::{
         accounts::{self, ClaudeAccount, ClaudeAccountDiscovery},
@@ -877,36 +817,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn account_change_clears_live_usage_and_rate_limit_cache() {
-        let directory = tempdir().unwrap();
-        let storage =
-            Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
-        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
-        let provider = ClaudeProvider::new(storage, pricing).unwrap();
-        let snapshot = ProviderSnapshot {
-            provider_id: "claude".into(),
-            plan: None,
-            quotas: Vec::new(),
-            value_metrics: Vec::new(),
-            status_metrics: Vec::new(),
-            notices: Vec::new(),
-            usage: UsageHistory::default(),
-            warnings: Vec::new(),
-            refreshed_at: Utc::now(),
-        };
-
-        provider.activate_live_usage_cache([1; 32]);
-        *provider.last_good.lock().unwrap() = Some(snapshot);
-        *provider.rate_limited_until.lock().unwrap() = Some(Utc::now() + Duration::minutes(5));
-        provider.activate_live_usage_cache([1; 32]);
-        assert!(provider.last_good.lock().unwrap().is_some());
-        assert!(provider.rate_limited_until.lock().unwrap().is_some());
-
-        provider.activate_live_usage_cache([2; 32]);
-        assert!(provider.last_good.lock().unwrap().is_none());
-        assert!(provider.rate_limited_until.lock().unwrap().is_none());
-    }
+    mod pause_tests;
 
     #[test]
     fn login_changed_during_usage_request_is_not_published_under_the_old_card() {
@@ -949,7 +860,9 @@ mod tests {
 
         let storage =
             Arc::new(Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap());
-        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
         let credential_scope = ClaudeCredentialScope::ConfigDir {
             path: account_root.clone(),
             keychain_literal: account_root.to_string_lossy().into_owned(),
@@ -972,7 +885,7 @@ mod tests {
             refresh_url: format!("{base}/token"),
             client_id: "test-client".into(),
         };
-        let refresh = thread::spawn(move || provider.refresh_inner_with_config(&config));
+        let refresh = thread::spawn(move || provider.refresh_inner_with_config(&config, true));
 
         first_request_rx
             .recv_timeout(StdDuration::from_secs(2))
@@ -989,9 +902,9 @@ mod tests {
         .unwrap();
         first_response_tx.send(()).unwrap();
 
-        let error = refresh.join().unwrap().unwrap_err();
+        let result = refresh.join().unwrap();
         let authorization = server.join().unwrap();
-        assert!(matches!(error, ClaudeError::AccountChanged));
+        assert!(matches!(result, Err(ClaudeError::AccountChanged)));
         assert_eq!(authorization, "Bearer account-a");
     }
 }

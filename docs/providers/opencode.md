@@ -25,6 +25,10 @@ Sign in to OpenCode Go or use OpenCode locally first. TokenLedger OMP reads Open
 file and databases from its data directory. `OPENCODE_DATA_DIR` and `XDG_DATA_HOME` are respected
 when present.
 
+Both v1 `message` and v2 `session_message` are supported, including databases containing both.
+Only hosted assistant metering fields are used. Copies with the same session and message IDs
+across tables or databases count once; a recorded charge takes precedence over an estimate.
+
 Observed local usage is saved as compact numeric billing records in the application's
 `local_usage_events` ledger, without conversation text or API keys. Deleting OpenCode messages,
 sessions or source databases does not erase usage already collected. Recorded exact costs remain

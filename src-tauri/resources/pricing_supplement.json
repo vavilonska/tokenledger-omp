@@ -1,12 +1,30 @@
 {
   "$comment": "TokenLedger OMP pricing supplement. Supplies model prices, speed multipliers and aliases missing from the public catalogs. Rates are USD per million tokens.",
-  "updated_at": "2026-12-11T20:30:00Z",
+  "updated_at": "2026-12-15T00:00:00Z",
   "pricing": {
+    "gemini-4-neon": {
+      "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/pricing#gemini-4-neon.",
+      "input_per_million": 3.0,
+      "cache_read_per_million": 0.15,
+      "output_per_million": 15.0
+    },
     "gemini-4-hydrogen": {
       "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/models/gemini-4-hydrogen#pricing.",
       "input_per_million": 1.5,
       "cache_read_per_million": 0.075,
       "output_per_million": 7.5
+    },
+    "gemini-4-carbon": {
+      "$comment": "Standard from December 1, 2026; half price before then. https://aistudio.google.com/docs/models/gemini-4-carbon#pricing",
+      "input_per_million": 4.0,
+      "cache_read_per_million": 0.2,
+      "output_per_million": 20.0
+    },
+    "gemini-4-argon": {
+      "$comment": "Standard from December 1, 2026; half price before then. https://aistudio.google.com/docs/models/gemini-4-argon#pricing",
+      "input_per_million": 4.0,
+      "cache_read_per_million": 0.2,
+      "output_per_million": 20.0
     },
     "auto": {
       "input_per_million": 1.25,
@@ -429,6 +447,8 @@
     "gpt-5.6-luna": 2.0
   },
   "alias_rules": [
+    {"pattern": "(?i)^(?:models/)?gemini[- ]4[- ]carbon(?:-(?:low|medium|high)| \\((?:low|medium|high)\\))?$", "canonical": "gemini-4-carbon"},
+    {"pattern": "(?i)^(?:models/)?gemini[- ]4[- ]argon(?:-(?:low|medium|high)| \\((?:low|medium|high)\\))?$", "canonical": "gemini-4-argon"},
     {"pattern": "(?i)^gemini-4-hydrogen-tiered-(?:high|xhigh)$", "canonical": "gemini-4-hydrogen"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "gpt-6.3-astra-fast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?-fast(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "gpt-6.3-astra-fast"},

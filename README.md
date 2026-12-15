@@ -14,7 +14,13 @@
 
 ## 中文
 
-基于 [OpenQuota](https://github.com/deviffyy/OpenQuota) 的独立桌面用量面板。集中查看 AI 编程工具的额度、重置时间、Token 用量和费用估算。公开版保留 **Oh My Pi 与 Codex 同账号用量合并、Codex 周额度估算和重置周期历史**，不包含私有业务适配器。
+基于 [OpenQuota](https://github.com/deviffyy/OpenQuota) 的独立桌面用量面板。集中查看 AI 编程工具的额度、重置时间、Token 用量和费用估算，支持 **Oh My Pi 与 Codex 同账号用量合并、周额度估算和重置周期历史**。
+
+**0.5.23 源码：Codex 订阅周额度**。进度、节奏和历史图仍看服务端的共享已用比例。周额度改用本机同账号的 Codex 和 Oh My Pi 用量估算，不再拿 API 牌价外推。证据不足时仍可看已知小计，额度显示未知。详见 [Codex 估算规则](docs/providers/codex.md)。
+
+**当前源码**：启用 [Antigravity](docs/providers/antigravity.md) 后，默认从本机标准 `.gemini` 目录和明确标记为 `google-antigravity` 的 pi 记录提取计量数据。Gemini 5 小时／周额度用本机 API 正价和服务器报告的已用比例估算，不是云端账号余额。额度仍优先使用 statusline，必要时整份切换到官方 CLI `/usage`，不直接读取登录凭据，不调用 OAuth 或私有 RPC。
+
+OMP 的 GPT-6.3 Astra 辅助请求只在原始记录能证明标准档时恢复计价。Codex 的 **Credit Limit** 单列工作区个人已用量与上限，不计入周估算、额外余额或重置次数。另支持 [Z.ai 中国区](docs/providers/zai.md) 和 [OpenCode 双格式本地历史](docs/providers/opencode.md)。
 
 **0.5.17 OMP 生图统计修复**：通过 `openai-codex` 发起的 OMP 生图请求不再计入文本 Tokens、请求数、费用或周额度估算。更新后刷新 Codex 即可重算；旧周期只扣除有明确 OMP 生图归属的部分，缺失的文本用量不会被抵销。详见[发布记录](docs/releasing.md)。
 
@@ -40,7 +46,7 @@
 
 ### 下载与安装
 
-从 [Releases](https://github.com/vavilonska/tokenledger-omp/releases) 下载 Windows x64 安装程序，安装后从托盘打开 **TokenLedger OMP**。本次提供 Windows 安装包；其他平台保留源代码支持，但未发布或验证对应安装包。
+从 [Releases](https://github.com/vavilonska/tokenledger-omp/releases) 选择已发布的 Windows x64 安装程序，安装后从托盘打开 **TokenLedger OMP**。源码版本可能领先于下载版本；其他平台保留源代码支持，安装包和验证范围以各版发布说明为准。
 
 - 独立应用标识：`io.github.vavilonska.tokenledgeromp`。
 - Windows 数据：`%APPDATA%\io.github.vavilonska.tokenledgeromp`；数据库：`tokenledger-omp.db`。
@@ -51,11 +57,13 @@
 
 ### OMP 与 Codex
 
-- 读取 OMP 会话 JSONL，通过同一 Codex OAuth 账号校验后合并用量；账号不匹配时跳过。明细保留 **Oh My Pi** 来源。
+- 本机 Codex 与 Oh My Pi（OMP）的请求按账号匹配、去重后合并，明细保留来源。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价或订阅用量 `C`；当周有此类活动就不外推整周额度 `Q`。
 - 保留 5 小时／周周期用量、服务端观察到的重置时间、历史周周期，以及折叠模型的来源明细。
 - 在独立 SQLite 的 `local_usage_events` 薄账本中留存已采集用量；归档、移动、截断或删除对话后不再丢失，重复扫描不重复计数。不保存对话正文或凭据；最近 30 天按包含今天的 30 个本地自然日展示，历史周期保留各自边界。
 - **API USD** 与 **Codex credits** 使用独立估算和缓存，不能视为同一账单。
-- 周额度金额仅在计价完整时根据本地用量和服务端额度占比估算。除下述 memory 排除项外，未知模型或请求速度会保留 tokens、将已知金额标为 **partial**，不据此推算完整额度；估算不是官方余额或实际扣费。
+- **周订阅估算**：`C` 是本机订阅用量（cr），`P` 是服务端原始共享已用百分比。只在能判定疑似外部增量 `E`（百分点）时计算 `D = P − E`。计价和覆盖完整、`C > 0`、`5 ≤ D ≤ P ≤ 100` 且无其他疑点，才显示整周估算 `Q = 100 × C / D`。订阅等值美元将 `C` 和 `Q` 同除以 25，不是 API 费用或官方余额。
+- **为什么会显示未知？** 冷启动缺基线、混合用量无法拆分、观测冲突或尚在等待时不猜 `E`。静默跳升先按 `G = 10 分钟` 观察；在不同刷新频率下验证上报延迟前仅作影子评估，不实际扣除。能确认无需扣除时 `E = 0`。提前重置另起周期，旧周期缺证据不补零。
+- **周小计**：API 牌价与订阅用量都只计至首次可信的耗尽时刻（含），不是全周总费用；后续请求仍保留在 Token、请求数和总消费中。除下述 memory 排除项外，未知模型或速度保留 tokens，已知金额标为 **partial**，不拿不完整的订阅小计外推额度。
 - 仅明确 `model_usage` 且 `purpose: "memory"` 的调用排除估算费用贡献，API USD／Codex credits 及日、会话、周和历史周期统一适用；保留 tokens、请求数和原始成本／速度证据。显示为零贡献不代表上游免费。同模型普通请求、title／cache-warm 等其他用途仍按原规则计价，缺失用途不猜为 memory。
 - 保留其他提供商、托盘／浮动窗口、主题、用量历史和设置功能。详见 [Codex 提供商文档](docs/providers/codex.md)。
 
@@ -95,7 +103,7 @@ corepack pnpm build:installer
 
 0.5.3 修复 Windows 测试构建：正式程序与测试程序共用 Common Controls 6 清单，解决库测试启动时找不到 `TaskDialogIndirect` 的 `0xc0000139` 错误。无需手动修改测试 EXE。OMP 与 Codex 用量逻辑保持不变。
 
-2026-09-22 核对 OpenQuota `main` 为 [`0b21b35`](https://github.com/deviffyy/OpenQuota/commit/0b21b354e1a0)，当前基线已包含它。近期依赖升级、多账号和命令行功能仍是未合并 PR，没有当作稳定修复直接引入。见 [上游核对记录](docs/upstream-review.md)。
+已从 [OpenQuota 的后续变更](docs/upstream-review.md) 定向移植 Windows 自启、Claude 限流和 HTTPS、Z.ai 分区、OpenCode 本地历史与 Codex 工作区限额；保留凭据续期与 Antigravity 原有配额来源。
 
 目前通过 Releases 手动更新；签名更新源未配置，应用检查更新会返回 `not_configured`。Windows 文件未做 Authenticode 签名。验证范围以 Release 说明为准，见 [发布说明](docs/releasing.md)。
 
@@ -103,7 +111,13 @@ corepack pnpm build:installer
 
 ## English
 
-An independent desktop usage dashboard based on [OpenQuota](https://github.com/deviffyy/OpenQuota), showing AI coding quotas, resets, tokens and estimated costs. This public edition preserves **same-account Oh My Pi/Codex usage merging, Codex weekly quota estimates and reset-cycle history**, without private business adapters.
+An independent desktop usage dashboard based on [OpenQuota](https://github.com/deviffyy/OpenQuota), showing AI coding quotas, resets, tokens and estimated costs. It supports **same-account Oh My Pi/Codex usage merging, weekly quota estimates and reset-cycle history**.
+
+**0.5.23 source: Codex weekly subscription estimates.** Progress, pacing and history charts still use the server's shared percentage. The allowance now uses local same-account Codex and Oh My Pi usage, not API list prices. If the evidence is insufficient, known subtotals remain available without a projected allowance. See the [Codex estimation guide](docs/providers/codex.md).
+
+**Current source:** When [Antigravity](docs/providers/antigravity.md) is enabled, local metering is on by default. It uses standard `.gemini` locations and pi records explicitly marked `google-antigravity`. Gemini five-hour and weekly estimates use local API list prices and the server-reported share used, not a cloud account balance. Quotas still come from statusline first, with whole-report fallback to official CLI `/usage`. No direct credential reads, OAuth calls or private RPCs are used for Antigravity.
+
+OMP GPT-6.3 Astra auxiliary calls recover Standard pricing only from affirmative original evidence. Codex **Credit Limit** shows personal workspace usage and cap separately from weekly estimates, extra balance and reset credits. See also [Z.ai China](docs/providers/zai.md) and [OpenCode local history](docs/providers/opencode.md).
 
 **0.5.17 OMP image usage fix:** OMP image-generation requests made through `openai-codex` no longer count toward text tokens, requests, costs, or weekly allowance estimates. Refresh Codex after updating. Older cycles remove only attributable OMP image usage, without masking missing text usage. See [release notes](docs/releasing.md).
 
@@ -127,7 +141,7 @@ An independent desktop usage dashboard based on [OpenQuota](https://github.com/d
 
 ### Download and install
 
-Download the Windows x64 installer from [Releases](https://github.com/vavilonska/tokenledger-omp/releases), then open **TokenLedger OMP** from the tray. This release provides a Windows installer; source support for other platforms remains, but their packages have not been released or validated here.
+Choose a published Windows x64 installer from [Releases](https://github.com/vavilonska/tokenledger-omp/releases), then open **TokenLedger OMP** from the tray. Source may be ahead of the download. Other platforms retain source support; check each release for available packages and validation scope.
 
 - Independent application ID: `io.github.vavilonska.tokenledgeromp`.
 - Windows data: `%APPDATA%\io.github.vavilonska.tokenledgeromp`; database: `tokenledger-omp.db`.
@@ -138,11 +152,13 @@ It does not migrate or share other TokenLedger/OpenQuota installations' data, ca
 
 ### OMP and Codex
 
-- Reads OMP session JSONL and merges usage only after matching the Codex OAuth account. Mismatched accounts are skipped; breakdowns retain **Oh My Pi** source labels.
+- Combines deduplicated local Codex and Oh My Pi (OMP) requests after account matching. Breakdowns retain source labels. Codex usage from the separate pi client counts only toward daily totals, not five-hour or weekly API values or subscription usage `C`. Any such activity in a week prevents a weekly projection `Q` for that cycle.
 - Preserves five-hour/weekly usage, server-observed reset times, historical weekly cycles and source labels inside folded model groups.
 - Retains observed usage in the independent SQLite `local_usage_events` ledger. Archiving, moving, truncating or deleting conversations does not erase collected usage, and repeat scans do not double-count it. Conversation text and credentials are not stored. Last 30 Days uses 30 local dates including today; historical cycles retain their own boundaries.
 - **API USD** and **Codex credits** have separate estimates and caches; they are not interchangeable bills.
-- Weekly monetary capacity is estimated only from complete local estimates and the server quota percentage. Except for the explicit memory exclusion below, unknown models or request speeds retain tokens and mark known-cost subtotals **partial**, without inferring a full allowance. Estimates are not official balances or actual charges.
+- **Weekly subscription estimate:** `C` is local subscription usage in credits (cr), `P` the raw shared percentage used. Only a known estimate of suspected external usage `E` (percentage points) allows `D = P − E`. The full-week estimate `Q = 100 × C / D` requires complete pricing and coverage, `C > 0`, `5 ≤ D ≤ P ≤ 100` and no other unresolved issues. Divide both `C` and `Q` by 25 for subscription-equivalent USD, not API charges or an official balance.
+- **Why unknown?** A missing starting baseline, inseparable mixed usage, conflicting observations or pending evidence prevent attribution. A jump during local inactivity uses a provisional `G = 10 minutes` observation window. Until reporting lag is validated at different refresh rates, such jumps are evaluated in shadow mode only, never deducted. Where no deduction is needed, `E = 0`. Early resets start separate cycles; missing evidence in old cycles is not zero.
+- **Weekly subtotals:** API list value and local subscription usage include requests through the first reliable exhaustion observation, not the full week's charges. Later requests still count toward tokens, requests and overall consumption. Except for the explicit memory exclusion below, unknown models or speeds retain tokens and mark known subtotals **partial**. An incomplete subscription subtotal cannot yield an allowance.
 - Only explicit `model_usage` calls with `purpose: "memory"` are excluded from estimated cost contributions, in API USD and Codex credits across daily, session, weekly and historical cycles. Tokens, requests and original cost/speed evidence are retained; a zero contribution does not mean the upstream call was free. Ordinary requests on the same model and other purposes such as title/cache-warm keep their normal pricing rules; missing purposes are never guessed to be memory.
 - Retains other providers, tray/floating modes, themes, history and settings. See the [Codex provider guide](docs/providers/codex.md).
 
@@ -166,12 +182,8 @@ Find the published Windows x64 NSIS installer and its `.sha256` under [Releases]
 
 0.5.3 fixes Windows test builds: application and test executables share a Common Controls 6 manifest, resolving the library-test startup error `0xc0000139` caused by an unavailable `TaskDialogIndirect`. Test executables no longer need manual patching. OMP and Codex usage logic is unchanged.
 
-On 2026-09-22, OpenQuota `main` was [`0b21b35`](https://github.com/deviffyy/OpenQuota/commit/0b21b354e1a0), already in this source baseline. Recent dependency updates, multi-account support and CLI changes are unmerged PRs, not imported as stable fixes. See the [upstream review](docs/upstream-review.md).
+Selected [OpenQuota changes](docs/upstream-review.md) cover Windows startup, Claude throttling and HTTPS, Z.ai regions, OpenCode history and Codex workspace limits. Credential renewal and the existing Antigravity quota sources remain in place.
 
 Update manually through Releases. A signed in-app feed is unconfigured; checks return `not_configured`. Windows binaries are not Authenticode-signed. See each release for its actual validation scope and [release documentation](docs/releasing.md).
 
 [MIT](LICENSE), retaining the OpenQuota copyright. This is an independent fork, not an official OpenQuota, OpenAI or Oh My Pi product. [Issues and pull requests](https://github.com/vavilonska/tokenledger-omp) are welcome.
-
-## Related projects / 相关项目
-
-[OMPmail](https://github.com/vavilonska/OMPmail) · [OMP Pet](https://github.com/vavilonska/omp-pet) · [All projects / 全部项目](https://github.com/vavilonska?tab=repositories)

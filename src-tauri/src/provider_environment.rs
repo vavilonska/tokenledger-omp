@@ -24,7 +24,11 @@ struct ProviderEnvironment {
 }
 
 pub fn initialize(launch_snapshot: Option<HashMap<String, String>>) {
-    let launch_snapshot = if cfg!(unix) { launch_snapshot } else { None };
+    let launch_snapshot = if cfg!(unix) {
+        launch_snapshot.map(identity_snapshot)
+    } else {
+        None
+    };
     let _ = ENVIRONMENT.set(ProviderEnvironment { launch_snapshot });
 }
 
@@ -108,16 +112,25 @@ fn capture_login_shell_snapshot() -> Option<HashMap<String, String>> {
         return None;
     }
 
-    parse_environment(&output.stdout, BEGIN, END).map(|environment| {
-        IDENTITY_KEYS
-            .iter()
-            .filter_map(|key| {
-                environment
-                    .get(*key)
-                    .map(|value| ((*key).to_owned(), value.clone()))
-            })
-            .collect()
-    })
+    parse_environment(&output.stdout, BEGIN, END).map(identity_snapshot)
+}
+
+fn identity_snapshot(mut environment: HashMap<String, String>) -> HashMap<String, String> {
+    environment.retain(|name, value| {
+        if !IDENTITY_KEYS.contains(&name.as_str()) {
+            return false;
+        }
+        if matches!(
+            name.as_str(),
+            "CLAUDE_LOCAL_OAUTH_API_BASE" | "CLAUDE_CODE_CUSTOM_OAUTH_URL"
+        ) && crate::providers::claude::auth::parse_oauth_url(value).is_err()
+        {
+            // Never persist the rejected URL or silently fall back to a production endpoint.
+            *value = "[invalid-oauth-url]".into();
+        }
+        true
+    });
+    environment
 }
 
 #[cfg(any(unix, test))]
@@ -183,19 +196,40 @@ mod tests {
         source.insert("CLAUDE_CONFIG_DIR".to_owned(), "/tmp/claude".to_owned());
         source.insert("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "secret".to_owned());
 
-        let filtered = super::IDENTITY_KEYS
-            .iter()
-            .filter_map(|key| {
-                source
-                    .get(*key)
-                    .map(|value| ((*key).to_owned(), value.clone()))
-            })
-            .collect::<HashMap<_, _>>();
+        let filtered = super::identity_snapshot(source);
 
         assert_eq!(
             filtered.get("CLAUDE_CONFIG_DIR").map(String::as_str),
             Some("/tmp/claude")
         );
         assert!(!filtered.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    #[test]
+    fn shell_and_legacy_snapshots_redact_invalid_oauth_overrides_without_fallback() {
+        for key in [
+            "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+            "CLAUDE_LOCAL_OAUTH_API_BASE",
+        ] {
+            for url in [
+                "https://secret-user:secret-password@example.invalid/",
+                "https://example.invalid/path?secret-key",
+                "https://example.invalid/#secret",
+                "http://secret-server.invalid/",
+            ] {
+                let snapshot = super::identity_snapshot(HashMap::from([(key.into(), url.into())]));
+                let saved = serde_json::to_string(&snapshot).unwrap();
+                assert!(!saved.contains("secret"));
+                let loaded = super::identity_snapshot(serde_json::from_str(&saved).unwrap());
+                assert!(crate::providers::claude::auth::parse_oauth_url(&loaded[key]).is_err());
+            }
+            for url in [
+                "https://gateway.example.invalid/prefix/",
+                "http://localhost:8000",
+            ] {
+                let snapshot = super::identity_snapshot(HashMap::from([(key.into(), url.into())]));
+                assert_eq!(snapshot[key], url);
+            }
+        }
     }
 }

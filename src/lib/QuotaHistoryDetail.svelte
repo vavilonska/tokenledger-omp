@@ -35,7 +35,7 @@
   style={native ? undefined : `top:${top}px;max-height:calc(100dvh - ${top + 8}px)`}
   role={native ? undefined : 'region'}
   aria-label={native ? undefined : title}
-  tabindex={native ? undefined : -1}
+  tabindex="-1"
   onmouseenter={onEnter}
   onmouseleave={onLeave}
 >
@@ -56,16 +56,16 @@
         </div>
         <div class="cycle-meta">
           <span>Last observed</span>
-          <time datetime={entry.lastObservedAt}
-            >{dateTime.format(new Date(entry.lastObservedAt))}</time
-          >
+          <time datetime={entry.lastObservedAt}>
+            {dateTime.format(new Date(entry.lastObservedAt))}
+          </time>
         </div>
         {#if entry.scheduledResetAt !== entry.endedAt}
           <div class="cycle-meta">
             <span>Originally scheduled reset</span>
-            <time datetime={entry.scheduledResetAt}
-              >{dateTime.format(new Date(entry.scheduledResetAt))}</time
-            >
+            <time datetime={entry.scheduledResetAt}>
+              {dateTime.format(new Date(entry.scheduledResetAt))}
+            </time>
           </div>
         {/if}
       </section>

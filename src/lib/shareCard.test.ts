@@ -1,6 +1,11 @@
 import { cleanup, render } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { codexState, providerCatalogIndex, settingsState } from '../test/appFixtures';
+import {
+  antigravityState,
+  codexState,
+  providerCatalogIndex,
+  settingsState,
+} from '../test/appFixtures';
 import { ProviderCatalogIndex } from './metrics';
 import MetricRenderer from './MetricRenderer.svelte';
 import {
@@ -43,6 +48,52 @@ function renderTotalSpendShareCard(
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+it('shares only current Gemini values and keeps independent credit limits exact', () => {
+  const settings = settingsState.settings;
+  const snapshot = structuredClone(antigravityState.snapshot!);
+  const layout: ProviderLayout = {
+    ...settings.providers[0],
+    id: 'antigravity',
+    metrics: ['sessionCycle', 'weeklyCycle'].map((id) => ({
+      id: `antigravity.${id}`,
+      enabled: true,
+      section: 'alwaysVisible',
+      pinned: false,
+    })),
+  };
+  const period = {
+    tokens: 200,
+    costEstimated: true,
+    estimatedCostUsd: 3,
+    estimatedLimitUsd: 12,
+    estimateComplete: true,
+  };
+  snapshot.usage.sessionCycle = period;
+  snapshot.usage.weeklyCycle = period;
+  snapshot.usage.observedResetWindows = { session: true, weekly: true };
+  const now = Date.parse(snapshot.quotas[0].resetsAt!);
+  expect(
+    buildProviderShareRowsWithCatalog(providerCatalogIndex, snapshot, layout, settings, now),
+  ).toMatchObject([
+    { label: '5h API Value', value: 'No data' },
+    { label: 'Weekly API Value', value: '~$12.00 quota · $3.00' },
+  ]);
+  const rows = buildProviderShareRowsWithCatalog(
+    providerCatalogIndex,
+    codexState.snapshot!,
+    { ...settings.providers[0], expanded: true },
+    settings,
+    now,
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({
+      label: 'Credit Limit',
+      reading: '25.5125 / 200 credits used',
+      paceLabel: null,
+    }),
+  );
 });
 
 interface CycleUsageFixture {
@@ -183,7 +234,7 @@ describe('share card usage periods', () => {
   );
 
   it.each(['apiUsd', 'codexCredits'] as const)(
-    'matches inferred cycle quotas on the dashboard in %s',
+    'keeps the session quota but rejects old weekly extrapolations in %s',
     (display) => {
       const fixture = cycleUsageFixture();
       fixture.settings.costDisplay = display;
@@ -193,7 +244,7 @@ describe('share card usage periods', () => {
       history.weeklyCycle!.estimatedLimitUsd = display === 'codexCredits' ? 12 : 10;
       expect(fixture.rows().slice(1)).toMatchObject([
         { value: display === 'codexCredits' ? '~75 cr quota · 5 cr' : '~$2.00 quota · $0.10' },
-        { value: display === 'codexCredits' ? '~300 cr quota · 20 cr' : '~$10.00 quota · $1.00' },
+        { value: display === 'codexCredits' ? '20 cr · 800 tokens' : '$1.00 · 1K tokens' },
       ]);
       expectDashboardReadings(fixture);
     },
@@ -273,6 +324,7 @@ describe('share card layout', () => {
       'quota',
       'quota',
       'trend',
+      'quota',
       'quota',
       'quota',
       'text',
@@ -526,6 +578,7 @@ describe('share card layout', () => {
 
     const canvas = renderTotalSpendShareCard({
       projection: {
+        credits: false,
         slices: [
           {
             id: 'codex',

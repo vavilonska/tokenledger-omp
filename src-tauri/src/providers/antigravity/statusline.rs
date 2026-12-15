@@ -15,7 +15,7 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(super) enum SnapshotError {
+pub(in crate::providers) enum SnapshotError {
     #[error("statusline snapshot is missing")]
     Missing,
     #[error("statusline snapshot requires a supported local path to a regular file, without symbolic links or Windows reparse points")]
@@ -78,7 +78,7 @@ fn read_snapshot(path: &Path) -> Result<Vec<u8>, SnapshotError> {
         return Err(SnapshotError::UnsafePath);
     }
 
-    let file = platform::open(path)?;
+    let file = platform::open(path, false)?;
     let before = checked_metadata(&file)?;
     let mut payload = Vec::with_capacity(before.0 as usize);
     // The pre-read size is at most MAX_BYTES and caps I/O even if the file grows.
@@ -112,6 +112,97 @@ fn check_freshness(modified: SystemTime, now: SystemTime) -> Result<(), Snapshot
     }
     Ok(())
 }
+
+/// Local usage importers start at a checked local directory. All enumeration and
+/// child lookups stay relative to open handles, including after a rename.
+pub(in crate::providers) struct LocalDirectory(File);
+
+impl LocalDirectory {
+    pub(in crate::providers) fn open(path: &Path) -> Result<Self, SnapshotError> {
+        platform::open(path, true).map(Self)
+    }
+
+    fn child(&self, name: &str, directory: bool) -> Result<File, SnapshotError> {
+        if !matches!(Path::new(name).components().next(), Some(Component::Normal(base)) if base == name)
+            || name.as_bytes().contains(&0)
+        {
+            return Err(SnapshotError::UnsafePath);
+        }
+        platform::child(&self.0, name, directory)
+    }
+
+    pub(in crate::providers) fn directory(&self, name: &str) -> Result<Self, SnapshotError> {
+        self.child(name, true).map(Self)
+    }
+
+    pub(in crate::providers) fn file(&self, name: &str) -> Result<File, SnapshotError> {
+        let file = self.child(name, false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(SnapshotError::UnsafePath);
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+            return Err(SnapshotError::UnsafePath);
+        }
+        Ok(file)
+    }
+
+    // Count all entries towards the bound. The directory hint also covers links,
+    // so traversal attempts reject them via directory() rather than following them.
+    pub(in crate::providers) fn visit(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(&str, bool),
+    ) -> Result<(), SnapshotError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+            // The pinned Linux root may be O_PATH. Dir::read_from would copy
+            // that flag, leaving getdents with a non-readable descriptor.
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let entries = openat(&self.0, ".", flags, Mode::empty())
+                .and_then(Dir::new)
+                .map_err(classify_unix)?;
+            for (index, entry) in entries.enumerate() {
+                if index >= limit {
+                    return Err(SnapshotError::TooLarge);
+                }
+                let entry = entry.map_err(classify_unix)?;
+                if let Ok(name) = entry.file_name().to_str() {
+                    if matches!(name, "." | "..") {
+                        continue;
+                    }
+                    let kind = match entry.file_type() {
+                        FileType::Unknown => {
+                            let stat = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
+                                .map_err(classify_unix)?;
+                            FileType::from_raw_mode(stat.st_mode)
+                        }
+                        kind => kind,
+                    };
+                    visit(
+                        name,
+                        matches!(kind, FileType::Directory | FileType::Symlink),
+                    );
+                }
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            platform::visit(&self.0, limit, &mut visit)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (limit, &mut visit);
+            Err(SnapshotError::Unavailable)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(in crate::providers) use tests::junction;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unix_parts(
@@ -150,11 +241,7 @@ mod platform {
 
     use super::{classify_unix, unix_parts, Component, File, Path, SnapshotError};
 
-    pub(super) fn open(path: &Path) -> Result<File, SnapshotError> {
-        let mut parts = unix_parts(path)?;
-        let flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let directories = flags | OFlags::DIRECTORY;
-        let mut fd = fs::open("/", directories, Mode::empty()).map_err(classify_unix)?;
+    fn proc_directory() -> Result<rustix::fd::OwnedFd, SnapshotError> {
         // Keep all descriptor lookups relative to the kernel's procfs directory.
         let proc = fs::open(
             "/proc/self",
@@ -165,6 +252,15 @@ mod platform {
         if fs::fstatfs(&proc).map_err(classify_unix)?.f_type != PROC_SUPER_MAGIC {
             return Err(SnapshotError::UnsafePath);
         }
+        Ok(proc)
+    }
+
+    pub(super) fn open(path: &Path, directory: bool) -> Result<File, SnapshotError> {
+        let mut parts = unix_parts(path)?;
+        let flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let directories = flags | OFlags::DIRECTORY;
+        let mut fd = fs::open("/", directories, Mode::empty()).map_err(classify_unix)?;
+        let proc = proc_directory()?;
         let fdinfo = fs::openat(&proc, "fdinfo", directories, Mode::empty())
             .map_err(|_| SnapshotError::Unavailable)?;
         let mut info = String::new();
@@ -175,7 +271,7 @@ mod platform {
             let Component::Normal(name) = part else {
                 return Err(SnapshotError::UnsafePath);
             };
-            let child_flags = if parts.peek().is_some() {
+            let child_flags = if directory || parts.peek().is_some() {
                 directories
             } else {
                 flags
@@ -190,6 +286,40 @@ mod platform {
             }
             fd = child;
         }
+        if directory {
+            return Ok(File::from(fd));
+        }
+        readable_file(fd, proc)
+    }
+
+    pub(super) fn child(parent: &File, name: &str, directory: bool) -> Result<File, SnapshotError> {
+        use fs::ResolveFlags;
+        let flags = OFlags::CLOEXEC
+            | OFlags::NOFOLLOW
+            | if directory {
+                OFlags::DIRECTORY | OFlags::RDONLY
+            } else {
+                OFlags::PATH
+            };
+        let fd = fs::openat2(
+            parent,
+            name,
+            flags,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(classify_unix)?;
+        if directory {
+            return Ok(File::from(fd));
+        }
+        readable_file(fd, proc_directory()?)
+    }
+
+    fn readable_file(
+        fd: rustix::fd::OwnedFd,
+        proc: rustix::fd::OwnedFd,
+    ) -> Result<File, SnapshotError> {
+        let directories = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
 
         let stat = fs::fstat(&fd).map_err(classify_unix)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -330,7 +460,7 @@ mod platform {
     const MNT_LOCAL: u32 = 0x0000_1000; // Darwin sys/mount.h
     const DATA_VOLUME: &[u8] = b"/System/Volumes/Data";
 
-    pub(super) fn open(path: &Path) -> Result<File, SnapshotError> {
+    pub(super) fn open(path: &Path, directory: bool) -> Result<File, SnapshotError> {
         let mut parts = unix_parts(path)?;
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let directories = flags | OFlags::DIRECTORY;
@@ -343,7 +473,7 @@ mod platform {
                 return Err(SnapshotError::UnsafePath);
             };
             prefix.push(name);
-            let open_flags = if parts.peek().is_some() {
+            let open_flags = if directory || parts.peek().is_some() {
                 directories
             } else {
                 let stat =
@@ -366,6 +496,25 @@ mod platform {
             }
             mount = child_mount;
             fd = child;
+        }
+        Ok(File::from(fd))
+    }
+
+    pub(super) fn child(parent: &File, name: &str, directory: bool) -> Result<File, SnapshotError> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let flags = if directory {
+            flags | OFlags::DIRECTORY
+        } else {
+            let stat =
+                fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(classify_unix)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(SnapshotError::UnsafePath);
+            }
+            flags | OFlags::NONBLOCK | OFlags::NOCTTY
+        };
+        let fd = fs::openat(parent, name, flags, Mode::empty()).map_err(classify_unix)?;
+        if local_mount(parent)?.f_mntonname != local_mount(&fd)?.f_mntonname {
+            return Err(SnapshotError::UnsafePath);
         }
         Ok(File::from(fd))
     }
@@ -449,7 +598,7 @@ mod platform {
     const FILE_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_DELETE;
     const DIR_SHARE: u32 = FILE_SHARE | FILE_SHARE_WRITE;
 
-    pub(super) fn open(path: &Path) -> Result<File, SnapshotError> {
+    pub(super) fn open(path: &Path, open_directory: bool) -> Result<File, SnapshotError> {
         let mut parts = path.components().peekable();
         let Some(Component::Prefix(prefix)) = parts.next() else {
             return Err(SnapshotError::UnsafePath);
@@ -469,11 +618,16 @@ mod platform {
         let mut file = open_drive_root(drive)?;
         let mut wide_name = Vec::new();
         while let Some(Component::Normal(name)) = parts.next() {
-            let directory = parts.peek().is_some();
+            let directory = open_directory || parts.peek().is_some();
             wide_name.clear();
             wide_name.extend(name.encode_wide());
             // Resolve only a basename against the opened parent, never the full path again.
-            file = open_child(&file, &mut wide_name, directory)?;
+            file = open_child(
+                &file,
+                &mut wide_name,
+                directory,
+                open_directory && parts.peek().is_none(),
+            )?;
             require_kind(&file, directory)?;
         }
         Ok(file)
@@ -564,7 +718,132 @@ mod platform {
         })
     }
 
-    fn open_child(parent: &File, name: &mut [u16], directory: bool) -> Result<File, SnapshotError> {
+    pub(super) fn child(parent: &File, name: &str, directory: bool) -> Result<File, SnapshotError> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        if !valid_name(OsStr::new(name)) {
+            return Err(SnapshotError::UnsafePath);
+        }
+        let file = open_child(
+            parent,
+            &mut name.encode_utf16().collect::<Vec<_>>(),
+            directory,
+            directory,
+        )?;
+        require_kind(&file, directory)?;
+        if !directory {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the handle and writable output live through the call.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+                || info.nNumberOfLinks != 1
+            {
+                return Err(SnapshotError::UnsafePath);
+            }
+        }
+        Ok(file)
+    }
+
+    pub(super) fn visit(
+        parent: &File,
+        mut remaining: usize,
+        visit: &mut impl FnMut(&str, bool),
+    ) -> Result<(), SnapshotError> {
+        use std::mem::offset_of;
+        use windows_sys::Win32::{
+            Foundation::ERROR_NO_MORE_FILES,
+            Storage::FileSystem::{
+                FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+                GetFileInformationByHandleEx, FILE_ID_BOTH_DIR_INFO,
+            },
+        };
+        const NAME: usize = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        #[repr(align(8))]
+        struct DirectoryBuffer([u16; 8192]);
+        let mut aligned = DirectoryBuffer([0; 8192]);
+        let buffer = &mut aligned.0;
+        let mut class = FileIdBothDirectoryRestartInfo;
+        loop {
+            // SAFETY: the open directory and the entire writable buffer live through the call.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    parent.as_raw_handle(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(buffer) as u32,
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                };
+            }
+            class = FileIdBothDirectoryInfo;
+            let mut record = &buffer[..];
+            loop {
+                remaining = remaining.checked_sub(1).ok_or(SnapshotError::TooLarge)?;
+                if size_of_val(record) < size_of::<FILE_ID_BOTH_DIR_INFO>() {
+                    return Err(SnapshotError::Unavailable);
+                }
+                // SAFETY: initialized bytes cover the fixed-size header, which contains only integers.
+                let info = unsafe {
+                    record
+                        .as_ptr()
+                        .cast::<FILE_ID_BOTH_DIR_INFO>()
+                        .read_unaligned()
+                };
+                let length = info.FileNameLength as usize;
+                let next = info.NextEntryOffset as usize;
+                if !length.is_multiple_of(2)
+                    || !next.is_multiple_of(2)
+                    || (next != 0 && next < NAME + length)
+                {
+                    return Err(SnapshotError::Unavailable);
+                }
+                let name = record
+                    .get(NAME / 2..(NAME + length) / 2)
+                    .ok_or(SnapshotError::Unavailable)?;
+                if name != [46] && name != [46, 46] {
+                    let directory = info.FileAttributes
+                        & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                        != 0;
+                    // Windows filenames are at most 255 UTF-16 code units. Decode
+                    // without replacement characters (which could name another file).
+                    let mut utf8 = [0u8; 3 * 255];
+                    if name.len() <= 255 {
+                        let mut length = 0;
+                        let mut valid = true;
+                        for unit in char::decode_utf16(name.iter().copied()) {
+                            let Ok(ch) = unit else {
+                                valid = false;
+                                break;
+                            };
+                            length += ch.encode_utf8(&mut utf8[length..]).len();
+                        }
+                        if valid {
+                            if let Ok(name) = std::str::from_utf8(&utf8[..length]) {
+                                visit(name, directory);
+                            }
+                        }
+                    }
+                }
+                if next == 0 {
+                    break;
+                }
+                record = record.get(next / 2..).ok_or(SnapshotError::Unavailable)?;
+            }
+        }
+    }
+
+    fn open_child(
+        parent: &File,
+        name: &mut [u16],
+        directory: bool,
+        list: bool,
+    ) -> Result<File, SnapshotError> {
         let length = u16::try_from(size_of_val(name)).map_err(|_| SnapshotError::UnsafePath)?;
         let name = UNICODE_STRING {
             Length: length,
@@ -580,7 +859,13 @@ mod platform {
             SecurityQualityOfService: null(),
         };
         let (access, share, options) = if directory {
-            (DIR_ACCESS, DIR_SHARE, FILE_DIRECTORY_FILE)
+            use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+            let access = if list {
+                DIR_ACCESS | FILE_LIST_DIRECTORY
+            } else {
+                DIR_ACCESS
+            };
+            (access, DIR_SHARE, FILE_DIRECTORY_FILE)
         } else {
             // Permit atomic replacement, but not concurrent ordinary writer handles.
             (FILE_GENERIC_READ, FILE_SHARE, FILE_NON_DIRECTORY_FILE)
@@ -653,7 +938,11 @@ mod platform {
 mod platform {
     use super::{File, Path, SnapshotError};
 
-    pub(super) fn open(_: &Path) -> Result<File, SnapshotError> {
+    pub(super) fn open(_: &Path, _: bool) -> Result<File, SnapshotError> {
+        Err(SnapshotError::Unavailable)
+    }
+
+    pub(super) fn child(_: &File, _: &str, _: bool) -> Result<File, SnapshotError> {
         Err(SnapshotError::Unavailable)
     }
 }
@@ -829,6 +1118,24 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn rejects_a_windows_junction_without_symlink_privilege() {
+        let (_temp, root) = temp_root();
+        let real = root.join("real");
+        let link = root.join("linked");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("snapshot.json"), PRO).unwrap();
+        junction(&real, &link);
+        let linked_file = link.join("snapshot.json");
+        assert_eq!(fs::read(&linked_file).unwrap(), PRO);
+        assert_eq!(read_snapshot(&linked_file), Err(SnapshotError::UnsafePath));
+        let dir = LocalDirectory::open(&root).unwrap();
+        assert!(matches!(
+            dir.directory("linked"),
+            Err(SnapshotError::UnsafePath)
+        ));
+    }
+
+    #[cfg(windows)]
+    pub(in crate::providers) fn junction(real: &Path, link: &Path) {
         use std::{
             os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
             ptr::null_mut,
@@ -838,12 +1145,7 @@ mod tests {
             System::IO::DeviceIoControl,
         };
 
-        let (_temp, root) = temp_root();
-        let real = root.join("real");
-        let link = root.join("linked");
-        fs::create_dir(&real).unwrap();
-        fs::create_dir(&link).unwrap();
-        fs::write(real.join("snapshot.json"), PRO).unwrap();
+        fs::create_dir(link).unwrap();
 
         // MS-FSCC mount-point reparse buffer: substitute and print names are UTF-16.
         const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
@@ -878,7 +1180,7 @@ mod tests {
         let handle = fs::OpenOptions::new()
             .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&link)
+            .open(link)
             .unwrap();
         let mut returned = 0;
         // SAFETY: handle and input buffer are live and no output buffer is needed.
@@ -896,9 +1198,67 @@ mod tests {
         };
         assert_ne!(ok, 0, "create junction: {}", io::Error::last_os_error());
         drop(handle);
-        let linked_file = link.join("snapshot.json");
-        assert_eq!(fs::read(&linked_file).unwrap(), PRO);
-        assert_eq!(read_snapshot(&linked_file), Err(SnapshotError::UnsafePath));
+    }
+
+    #[test]
+    fn directory_enumeration_and_reads_stay_pinned_after_link_replacement() {
+        let (_temp, root) = temp_root();
+        let expected = root.join("expected");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&expected).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(expected.join("record"), PRO).unwrap();
+        fs::write(elsewhere.join("record"), FREE).unwrap();
+        fs::write(elsewhere.join("unexpected"), FREE).unwrap();
+        let parent = LocalDirectory::open(&root).unwrap();
+        let pinned = parent.directory("expected").unwrap();
+        fs::rename(&expected, root.join("moved")).unwrap();
+        #[cfg(windows)]
+        junction(&elsewhere, &expected);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &expected).unwrap();
+        let mut names = Vec::new();
+        pinned
+            .visit(8, |name, is_dir| {
+                assert!(!is_dir);
+                names.push(name.to_owned());
+            })
+            .unwrap();
+        assert_eq!(names, ["record"]);
+        assert!(parent.directory("expected").is_err());
+        assert!(parent.file("elsewhere/record").is_err());
+        let mut bytes = Vec::new();
+        pinned
+            .file("record")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, PRO);
+    }
+
+    #[test]
+    fn enumerates_unicode_directories_and_files_without_allowing_ancestor_names() {
+        let (_temp, root) = temp_root();
+        fs::create_dir(root.join("工作区")).unwrap();
+        fs::write(root.join("工作区/会话.jsonl"), PRO).unwrap();
+        let parent = LocalDirectory::open(&root).unwrap();
+        let mut records = Vec::new();
+        parent
+            .visit(8, |name, directory| {
+                assert_eq!(name, "工作区");
+                assert!(directory);
+                let child = parent.directory(name).unwrap();
+                child
+                    .visit(8, |file, directory| {
+                        assert_eq!(file, "会话.jsonl");
+                        assert!(!directory);
+                        child.file(file).unwrap().read_to_end(&mut records).unwrap();
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(records, PRO);
+        assert!(parent.directory("..").is_err());
     }
 
     #[cfg(windows)]

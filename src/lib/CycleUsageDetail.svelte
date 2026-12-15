@@ -1,13 +1,21 @@
 <script lang="ts">
   import CycleUsageChart from './CycleUsageChart.svelte';
-  import { costReading, costTooltip } from './costDisplay';
-  import { formatMetricNumber, formatMetricValue } from './metricFormat';
+  import {
+    apiSubtotal,
+    costReading,
+    costTooltip,
+    subscriptionFacts,
+    subscriptionReading,
+    subscriptionTooltip,
+  } from './costDisplay';
+  import { formatMetricNumber, formatMetricValue, formatObservedPercent } from './metricFormat';
   import { resolvedLanguage } from './localization';
   import type { CycleModelUsage, ResetCycleUsage } from './types';
 
   interface Props {
     title: string;
     credits?: boolean;
+    localOnly?: boolean;
     cycles: ResetCycleUsage[];
     top?: number;
     native?: boolean;
@@ -23,6 +31,7 @@
     onEnter,
     onLeave,
     credits = false,
+    localOnly = false,
   }: Props = $props();
   const detailId = $props.id();
   let selectedCycle = $state<string | null>(null);
@@ -69,7 +78,9 @@
   }
 
   function sourceTotals(cycle: ResetCycleUsage) {
-    const clients = ['Codex', 'Oh My Pi', 'pi'];
+    const clients = localOnly
+      ? ['Antigravity App', 'Antigravity IDE', 'Antigravity CLI', 'pi']
+      : ['Codex', 'Oh My Pi', 'pi'];
     const totals: Record<string, number | null> = {};
     for (const model of cycle.usage.modelBreakdown?.models ?? []) {
       for (const variant of model.variants ?? []) {
@@ -112,33 +123,62 @@
   }}
 >
   <h3>Actual reset cycles</h3>
-  <CycleUsageChart {cycles} />
+  <CycleUsageChart {cycles} {localOnly} />
   <div class="cycle-usage-list">
     {#each cycles as cycle, index (cycle.startedAt)}
       {@const sources = sourceTotals(cycle)}
+      {@const estimate = cycle.usage.subscriptionEstimate}
       <section class:cycle-current={!cycle.endedAt}>
         <div class="cycle-heading">
           <strong>{range(cycle)}</strong>
           {#if !cycle.endedAt}<i>Current</i>{/if}
         </div>
-        <div class="cycle-values">
-          <span title={costTooltip(cycle.usage.estimatedCostUsd, credits)}
-            >{cycle.usage.estimatedCostUsd == null
-              ? '—'
-              : `${costReading(cycle.usage.estimatedCostUsd, credits)}${cycle.usage.estimateComplete ? '' : ' partial'}`}
-            used</span
-          >
-          <span
-            title={cycle.usage.estimateComplete
-              ? costTooltip(cycle.usage.estimatedLimitUsd, credits)
-              : undefined}
-            >{!cycle.usage.estimateComplete || cycle.usage.estimatedLimitUsd == null
-              ? 'quota unavailable'
-              : `~${costReading(cycle.usage.estimatedLimitUsd, credits)} quota`}</span
-          >
-        </div>
+        {#if estimate}
+          <div class="cycle-values" title={subscriptionTooltip(cycle.usage, credits)}>
+            <span>{credits ? 'Weekly Credits' : 'Subscription equivalent'}</span>
+            <span>{subscriptionReading(estimate, credits, true)}</span>
+          </div>
+          <div class="cycle-evidence">
+            {#each subscriptionFacts(estimate) as fact (fact)}
+              <span>{fact}</span>
+            {/each}
+            {#if !credits}
+              <span title={costTooltip(cycle.usage.estimatedCostUsd)}>
+                {apiSubtotal(cycle.usage)}
+              </span>
+            {/if}
+          </div>
+        {:else}
+          <div class="cycle-values">
+            <span title={costTooltip(cycle.usage.estimatedCostUsd, credits)}>
+              {cycle.usage.estimatedCostUsd == null
+                ? '—'
+                : `${costReading(cycle.usage.estimatedCostUsd, credits)}${cycle.usage.estimateComplete ? '' : ' partial'}`}
+              used
+            </span>
+            <span
+              title={localOnly && cycle.usage.estimateComplete
+                ? costTooltip(cycle.usage.estimatedLimitUsd, credits)
+                : undefined}
+            >
+              {!localOnly || !cycle.usage.estimateComplete || cycle.usage.estimatedLimitUsd == null
+                ? localOnly
+                  ? 'Quota estimate unavailable'
+                  : 'quota unavailable'
+                : `~${costReading(cycle.usage.estimatedLimitUsd, credits)} quota`}
+            </span>
+          </div>
+        {/if}
         <div class="cycle-meta">
-          <span>{cycle.usage.quotaUsedPercent?.toFixed(0) ?? '—'}% observed</span>
+          <span>
+            {estimate
+              ? credits
+                ? 'Credit pricing'
+                : 'API list price estimate'
+              : cycle.usage.quotaUsedPercent == null
+                ? 'Quota observation unavailable'
+                : `${formatObservedPercent(cycle.usage.quotaUsedPercent)} observed`}
+          </span>
           <button
             type="button"
             class="cycle-token-trigger"
@@ -150,8 +190,9 @@
             onmouseenter={() => (selectedCycle = cycle.startedAt)}
             onfocus={() => (selectedCycle = cycle.startedAt)}
             onclick={() => (selectedCycle = cycle.startedAt)}
-            >{formatMetricValue(cycle.usage.tokens, 'count', 'row', 'tokens')}</button
           >
+            {formatMetricValue(cycle.usage.tokens, 'count', 'row', 'tokens')}
+          </button>
         </div>
         {#if selectedCycle === cycle.startedAt}
           <div
@@ -184,30 +225,30 @@
                       <th scope="row">{model.model}</th>
                       <td>
                         {formatMetricNumber(model.totalTokens, 'count', 'full')}
-                        <span
-                          >{cycle.usage.tokens > 0
+                        <span>
+                          {cycle.usage.tokens > 0
                             ? shares.format(model.totalTokens / cycle.usage.tokens)
-                            : '—'}</span
-                        >
+                            : '—'}
+                        </span>
                       </td>
                       <td>
-                        <span class="cycle-model-cost" title={costTooltip(model.costUsd, credits)}
-                          >{costReading(model.costUsd, credits, true)}
+                        <span class="cycle-model-cost" title={costTooltip(model.costUsd, credits)}>
+                          {costReading(model.costUsd, credits, true)}
                           {#if model.costUsd != null && model.costComplete !== true}
                             <small>partial</small>
-                          {/if}</span
-                        >
-                        <span title={unavailableCostShare}
-                          >{unavailableCostShare === undefined
+                          {/if}
+                        </span>
+                        <span title={unavailableCostShare}>
+                          {unavailableCostShare === undefined
                             ? shares.format(model.costUsd! / cycle.usage.estimatedCostUsd!)
-                            : '—'}</span
-                        >
+                            : '—'}
+                        </span>
                       </td>
-                      <td class:cycle-model-unknown={model.requestCount == null}
-                        >{model.requestCount == null
+                      <td class:cycle-model-unknown={model.requestCount == null}>
+                        {model.requestCount == null
                           ? 'Unknown'
-                          : formatMetricNumber(model.requestCount, 'count', 'full')}</td
-                      >
+                          : formatMetricNumber(model.requestCount, 'count', 'full')}
+                      </td>
                     </tr>
                   {/each}
                 </tbody>
@@ -222,20 +263,28 @@
         {#if sources.length}
           <div class="cycle-sources">
             {#each sources as source (source[0])}
-              <span title={costTooltip(source[1], credits)}
-                >{source[0]}
+              <span title={costTooltip(source[1], credits)}>
+                {source[0]}
                 {source[1] === null ? '—' : costReading(source[1], credits)}{source[1] !== null &&
                 !cycle.usage.estimateComplete
                   ? ' partial'
-                  : ''}</span
-              >
+                  : ''}
+              </span>
             {/each}
           </div>
         {/if}
       </section>
     {/each}
   </div>
-  <p>Server-observed windows; reset cause is not inferred.</p>
+  {#if localOnly}
+    <p>
+      Estimated quota = local API value ÷ server-reported share used. Usage cannot be separated by
+      device or account. No estimate for 0% used, zero cost or partial pricing. Missing historical
+      percentages stay unknown.
+    </p>
+  {:else}
+    <p>Server-observed windows; reset cause is not inferred.</p>
+  {/if}
 </div>
 
 <style>
@@ -317,6 +366,28 @@
     .cycle-meta span {
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
+    }
+
+    .cycle-evidence {
+      display: grid;
+      overflow-wrap: anywhere;
+      color: var(--secondary);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      line-height: 15px;
+    }
+
+    .cycle-usage-list .cycle-values[title] {
+      flex-wrap: wrap;
+      gap: 2px 8px;
+      font-size: 11px;
+    }
+
+    .cycle-values[title] > span:last-child {
+      margin-left: auto;
+      text-align: right;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .cycle-meta {

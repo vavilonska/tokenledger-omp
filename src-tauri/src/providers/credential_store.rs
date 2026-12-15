@@ -61,6 +61,11 @@ pub fn read_generic_password(service: &str, account: &str) -> Result<Option<Vec<
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
     };
 
+    // A temporary HOME does not isolate the Windows vault. Tests supply their
+    // own credential backends; discovery without one must see an unavailable vault.
+    if cfg!(test) {
+        return Err("Windows Credential Manager is unavailable in tests.".into());
+    }
     let target = format!("{service}:{account}");
     let wide = target.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut credential: *mut CREDENTIALW = ptr::null_mut();
@@ -97,6 +102,9 @@ pub fn generic_password_service_exists(
     use std::{ptr, slice};
     use windows_sys::Win32::Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW};
 
+    if cfg!(test) {
+        return None;
+    }
     let filter = format!("{service}:*")
         .encode_utf16()
         .chain(Some(0))
@@ -139,6 +147,9 @@ pub fn write_owned_password(service: &str, account: &str, value: &[u8]) -> Resul
     use windows_sys::Win32::Security::Credentials::{
         CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
+    if cfg!(test) {
+        return Err("Windows Credential Manager is unavailable in tests.".into());
+    }
 
     let target = format!("{service}:{account}")
         .encode_utf16()
@@ -182,6 +193,9 @@ pub fn write_owned_password(service: &str, account: &str, value: &[u8]) -> Resul
 pub fn delete_generic_password(service: &str, account: &str) -> Result<(), String> {
     use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
 
+    if cfg!(test) {
+        return Err("Windows Credential Manager is unavailable in tests.".into());
+    }
     let target = format!("{service}:{account}")
         .encode_utf16()
         .chain(Some(0))

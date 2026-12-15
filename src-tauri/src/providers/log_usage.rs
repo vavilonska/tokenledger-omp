@@ -14,6 +14,12 @@ use crate::{
     storage::{Storage, StorageError},
 };
 
+mod strict_fields;
+
+pub(super) fn parse_usage_json(line: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str::<strict_fields::Record>(line).map(|record| record.0)
+}
+
 /// Cross-platform metadata key for one local log file. Nanosecond precision avoids stale cache hits
 /// when sync tools or fast writers replace a same-sized file more than once inside one millisecond.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +52,21 @@ struct CachedLogEvents<T> {
     events: Vec<T>,
 }
 
+/// A shared parser cache is not an account ledger. Only an unscoped, compatible
+/// cache may supply events to a device-local consumer.
+pub(super) fn unscoped_cached_events<T: DeserializeOwned>(
+    json: &str,
+    schemas: std::ops::RangeInclusive<u8>,
+) -> Option<Vec<T>> {
+    let cached: CachedLogEvents<T> = serde_json::from_str(json).ok()?;
+    (schemas.contains(&cached.schema_version)
+        && cached
+            .identity_hash
+            .as_deref()
+            .is_none_or(|owner| owner == crate::hashing::sha256_hex(b"")))
+    .then_some(cached.events)
+}
+
 #[derive(Serialize)]
 struct CachedLogEventsRef<'a, T> {
     schema_version: u8,
@@ -67,6 +88,25 @@ pub fn load_or_parse_log<T>(
 where
     T: Serialize + DeserializeOwned,
 {
+    Ok(parse_log_snapshot(
+        storage,
+        provider_id,
+        path,
+        schema_version,
+        schema_version,
+        |content| (parse(content), true),
+    )?
+    .map(|(events, _)| events))
+}
+
+fn parse_log_snapshot<T: Serialize + DeserializeOwned>(
+    storage: &Storage,
+    provider_id: &str,
+    path: &Path,
+    schema_version: u8,
+    live_min_schema: u8,
+    parse: impl FnOnce(&str) -> (Vec<T>, bool),
+) -> Result<Option<(Vec<T>, bool)>, LogCacheError> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -93,12 +133,12 @@ where
         )?
         .as_deref()
         .and_then(|json| serde_json::from_str::<CachedLogEvents<T>>(json).ok())
-        .filter(|cached| cached.schema_version == schema_version)
+        .filter(|cached| (live_min_schema..=schema_version).contains(&cached.schema_version))
         .map(|cached| cached.events)
     {
         crate::logging::local_usage_file_recovered(provider_id, path);
         crate::app_debug!("cache", "local usage cache hit for {provider_id}");
-        return Ok(Some(events));
+        return Ok(Some((events, true)));
     }
 
     let content = match fs::read_to_string(path) {
@@ -111,7 +151,16 @@ where
     };
     crate::logging::local_usage_file_recovered(provider_id, path);
     crate::app_debug!("cache", "local usage cache miss for {provider_id}");
-    let events = parse(&content);
+    let (events, complete) = parse(&content);
+    if !complete
+        || fs::metadata(path)
+            .ok()
+            .as_ref()
+            .and_then(LogFileFingerprint::from_metadata)
+            != Some(fingerprint)
+    {
+        return Ok(Some((events, false)));
+    }
     let json = serde_json::to_string(&CachedLogEventsRef {
         schema_version,
         identity_hash: None,
@@ -124,7 +173,86 @@ where
         fingerprint.modified_nanos,
         &json,
     )?;
-    Ok(Some(events))
+    Ok(Some((events, true)))
+}
+
+// Older receipts could lose conflicting request or pricing evidence.
+// Re-read live files without changing the envelope shared with other cards.
+pub(super) const PI_CODEX_PARSER: u8 = 10;
+
+/// The shared pi envelope may have been populated by another card. It is
+/// never proof that the Codex rows have reached this account's journal.
+pub(super) fn retain_pi_log<T: Serialize>(
+    storage: &Storage,
+    path: &Path,
+    owner: &str,
+    schema_version: u8,
+    pending: &mut Vec<(i64, i64)>,
+    parse: impl FnOnce(&str, &mut Vec<(i64, i64)>) -> (Vec<T>, bool),
+    record: impl FnOnce(&mut Vec<T>) -> Result<(), StorageError>,
+) -> Result<bool, LogCacheError> {
+    let failed = || {
+        crate::logging::local_usage_file_failed("pi", path);
+        Ok(false)
+    };
+    let Some((file, fp)) = File::open(path)
+        .ok()
+        .and_then(|file| guarded_fingerprint(&file).map(|fp| (file, fp)))
+    else {
+        return failed();
+    };
+    let stamp = guarded_file_stamp(&file, fp);
+    let stable = || {
+        guarded_fingerprint(&file) == Some(fp)
+            && stamp.is_none_or(|expected| guarded_file_stamp(&file, fp) == Some(expected))
+    };
+    if let Some(stamp) = &stamp {
+        if storage.pi_receipt_matches(path, owner, PI_CODEX_PARSER, stamp)? {
+            if !stable() {
+                return failed();
+            }
+            crate::logging::local_usage_file_recovered("pi", path);
+            return Ok(true);
+        }
+    }
+
+    let Some(content) = read_guarded_log(&file, fp) else {
+        return failed();
+    };
+    let before = pending.len();
+    let (mut events, complete) = parse(&content, pending);
+    if !stable() {
+        return failed();
+    }
+    crate::logging::local_usage_file_recovered("pi", path);
+    // In-flight activity has no durable usage row yet. Even a structurally
+    // clean scan must re-read it until the turn actually closes.
+    if !complete || pending.len() != before {
+        record(&mut events)?;
+        return Ok(complete);
+    }
+
+    let count = events.len();
+    let json = serde_json::to_string(&CachedLogEventsRef {
+        schema_version,
+        identity_hash: None,
+        events: &events,
+    })?;
+    record(&mut events)?;
+    if let Some(stamp) = stamp {
+        storage.publish_pi_log(
+            path,
+            owner,
+            PI_CODEX_PARSER,
+            (fp.size, fp.modified_nanos),
+            &stamp,
+            &json,
+            events.len() != count,
+        )?;
+    } else {
+        storage.save_log_events("pi", path, fp.size, fp.modified_nanos, &json)?;
+    }
+    Ok(true)
 }
 
 /// Event keys encode source identities, never mutable token amounts or file paths.
@@ -156,12 +284,15 @@ where
         identity_key,
         identity_provider,
         schema_version,
+        schema_version,
         oldest_cache_schema,
         paths,
-        parse,
+        |content| (parse(content), true),
         include,
+        false,
         |events| storage.record_usage_events(provider_id, identity_key, 1, events, &event_key),
     )
+    .map(|(events, _)| events)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,13 +302,14 @@ pub(crate) fn retain_log_usage_with_evidence_merge<T>(
     identity_key: &str,
     identity_provider: &str,
     schema_version: u8,
+    live_min_schema: u8,
     oldest_cache_schema: u8,
     paths: &[std::path::PathBuf],
-    parse: impl Fn(&str) -> Vec<T>,
+    parse: impl Fn(&str) -> (Vec<T>, bool),
     event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
     include: impl Fn(&T) -> bool,
     merge: impl Fn(&T, &T) -> Option<T>,
-) -> Result<Vec<T>, LogCacheError>
+) -> Result<(Vec<T>, bool), LogCacheError>
 where
     T: Serialize + DeserializeOwned,
 {
@@ -187,10 +319,12 @@ where
         identity_key,
         identity_provider,
         schema_version,
+        live_min_schema,
         oldest_cache_schema,
         paths,
         parse,
         include,
+        true,
         |events| {
             storage.record_usage_events_merged(
                 provider_id,
@@ -211,12 +345,14 @@ fn retain_log_usage_with_writer<T>(
     identity_key: &str,
     identity_provider: &str,
     schema_version: u8,
+    live_min_schema: u8,
     oldest_cache_schema: u8,
     paths: &[std::path::PathBuf],
-    parse: impl Fn(&str) -> Vec<T>,
+    parse: impl Fn(&str) -> (Vec<T>, bool),
     include: impl Fn(&T) -> bool,
+    shared_cache: bool,
     write: impl Fn(&[T]) -> Result<(), StorageError>,
-) -> Result<Vec<T>, LogCacheError>
+) -> Result<(Vec<T>, bool), LogCacheError>
 where
     T: Serialize + DeserializeOwned,
 {
@@ -224,27 +360,58 @@ where
         events.retain(&include);
         write(&events)
     };
+    let mut complete = true;
+    let mut consumed = Vec::new();
     for (path, json) in
         storage.recoverable_log_events(provider_id, identity_key, identity_provider)?
     {
-        if path.exists() {
-            continue;
+        match path.try_exists() {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         }
         let Ok(cached) = serde_json::from_str::<CachedLogEvents<T>>(&json) else {
+            complete = false;
             continue;
         };
         if (oldest_cache_schema..=schema_version).contains(&cached.schema_version) {
+            // A pi file can contain different cards with different owners. Do not
+            // prune another card's only recoverable copy when this card runs first.
+            if shared_cache && cached.events.iter().all(&include) {
+                consumed.push((path, json));
+            }
             record(cached.events)?;
+        } else {
+            complete = false;
         }
     }
     for path in paths {
-        if let Some(events) = load_or_parse_log(storage, provider_id, path, schema_version, &parse)?
-        {
+        if let Some((events, parsed)) = parse_log_snapshot(
+            storage,
+            provider_id,
+            path,
+            schema_version,
+            live_min_schema,
+            &parse,
+        )? {
+            complete &= parsed;
             record(events)?;
+        } else {
+            complete = false;
         }
     }
-    storage.prune_log_events(provider_id, &paths.iter().cloned().collect())?;
-    Ok(storage.load_usage_events(provider_id, identity_key, 1)?)
+    if shared_cache {
+        storage.prune_recovered_log_events(provider_id, &consumed)?;
+    } else {
+        storage.prune_log_events(provider_id, &paths.iter().cloned().collect())?;
+    }
+    Ok((
+        storage.load_usage_events(provider_id, identity_key, 1)?,
+        complete,
+    ))
 }
 
 /// Retains guarded logs and normalizes both newly parsed and recovered events. The opener must
@@ -268,24 +435,24 @@ pub fn retain_log_usage_with_normalization<T>(
     accept_legacy_path: impl Fn(&Path) -> bool,
     prune_unlisted_stamped: bool,
     discovery_complete: bool,
-    parse: impl Fn(&str) -> Vec<T>,
-    normalize: impl Fn(&mut [T]),
+    parse: impl Fn(&str) -> Result<(Vec<T>, bool, bool), StorageError>,
+    normalize: impl Fn(&Path, &mut Vec<T>) -> Result<(), StorageError>,
     event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
     include: impl Fn(&T) -> bool,
     merge: Option<fn(&T, &T) -> T>,
-) -> Result<Vec<T>, LogCacheError>
+) -> Result<bool, LogCacheError>
 where
     T: Serialize + DeserializeOwned,
 {
-    let record = |mut events: Vec<T>| {
-        normalize(&mut events);
+    let record = |path: &Path, events: &mut Vec<T>| {
+        normalize(path, events)?;
         events.retain(&include);
         if let Some(merge) = merge {
             storage.record_usage_events_with_reconciliation(
                 provider_id,
                 identity_key,
                 1,
-                &events,
+                events,
                 &event_key,
                 &event_key,
                 |_| Ok(None),
@@ -293,37 +460,66 @@ where
                 merge,
             )
         } else {
-            storage.record_usage_events(provider_id, identity_key, 1, &events, &event_key)
+            storage.record_usage_events(provider_id, identity_key, 1, events, &event_key)
         }
     };
     let identity_hash = crate::hashing::sha256_hex(identity_key.as_bytes());
     let schema_range = oldest_cache_schema..=schema_version;
     let current: HashSet<&Path> = paths.iter().map(|path| path.as_path()).collect();
-    let (legacy_owner, candidates) =
-        storage.guarded_log_recovery(provider_id, identity_key, identity_provider, &current)?;
+    let (legacy_owner, candidates) = storage.unlisted_guarded_logs(
+        provider_id,
+        identity_key,
+        identity_provider,
+        &identity_hash,
+        &current,
+    )?;
     let legacy = |path: &Path| legacy_owner && accept_legacy_path(path);
     let mut complete = discovery_complete;
     let mut prunable = Vec::new();
-    for (path, json) in candidates {
-        let Ok(cached) = serde_json::from_str::<CachedLogEvents<T>>(&json) else {
+    let mut retired = Vec::new();
+    for (path, receipt) in candidates {
+        let authorized = accept_legacy_path(&path);
+        if prune_unlisted_stamped && !authorized {
+            // A revoked registration cannot authorize any read. Only a
+            // receipt proves the disposable cache has already been retained.
+            if let Some(serial) = receipt {
+                retired.push(serial);
+            }
             continue;
+        }
+        let legacy_payload = if receipt.is_some() {
+            None
+        } else {
+            let Some(json) = storage.guarded_log_payload(provider_id, &path, None, |json| {
+                cache_header_matches(
+                    json,
+                    Some(&identity_hash),
+                    legacy_owner && authorized,
+                    &schema_range,
+                )
+                .unwrap_or_else(|_| {
+                    complete = false;
+                    false
+                })
+            })?
+            else {
+                continue;
+            };
+            Some(json)
         };
-        if !schema_range.contains(&cached.schema_version)
-            || !cache_owner_matches(&cached, &identity_hash, || legacy(&path))
-        {
-            continue;
-        }
-        if prune_unlisted_stamped && cached.identity_hash.is_some() && !accept_legacy_path(&path) {
-            // A retired registration no longer authorizes opening this path. Its stamped
-            // parser cache is disposable because the usage facts were already retained.
-            prunable.push((path, json));
-            continue;
-        }
         match opener(&path) {
             Ok(None) => {
-                record(cached.events)?;
                 crate::logging::local_usage_file_recovered(provider_id, &path);
-                prunable.push((path, json));
+                if let Some(serial) = receipt {
+                    retired.push(serial);
+                } else if let Some(json) = legacy_payload {
+                    let Ok(mut cached) = serde_json::from_str::<CachedLogEvents<T>>(&json) else {
+                        complete = false;
+                        continue;
+                    };
+                    record(&path, &mut cached.events)?;
+                    prunable.push((path, json));
+                }
             }
             Ok(Some(_)) => {}
             Err(_) => {
@@ -344,7 +540,7 @@ where
                 &identity_hash,
                 || legacy(path),
                 &parse,
-                record,
+                |events| record(path, events),
             )?,
             _ => false,
         };
@@ -359,28 +555,100 @@ where
     }
     if complete {
         storage.prune_recovered_log_events(provider_id, &prunable)?;
+        storage.prune_omp_receipts(&retired)?;
     }
-    // Parser-cache versions can change independently of the durable usage-fact schema.
-    Ok(storage.load_usage_events(provider_id, identity_key, 1)?)
+    Ok(complete)
 }
 
-fn cache_owner_matches<T>(
-    cached: &CachedLogEvents<T>,
-    identity_hash: &str,
-    legacy: impl FnOnce() -> bool,
-) -> bool {
-    cached
-        .identity_hash
-        .as_deref()
-        .map_or_else(legacy, |owner| owner == identity_hash)
+// Read just the envelope for a legacy recovery candidate. Unknown fields,
+// including the entire event vector, are skipped by the deserializer.
+fn cache_header_matches(
+    json: &str,
+    identity_hash: Option<&str>,
+    legacy: bool,
+    schemas: &std::ops::RangeInclusive<u8>,
+) -> Result<bool, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        schema_version: u8,
+        #[serde(borrow)]
+        identity_hash: Option<&'a str>,
+    }
+    serde_json::from_str::<Header<'_>>(json).map(|header| {
+        schemas.contains(&header.schema_version)
+            && header
+                .identity_hash
+                .map_or(legacy, |owner| Some(owner) == identity_hash)
+    })
 }
 
-fn guarded_fingerprint(file: &File) -> Option<LogFileFingerprint> {
+/// A replace can preserve both length and mtime. Include the identity and
+/// change time of the same checked handle, never metadata from its path.
+pub(super) fn guarded_file_stamp(file: &File, fp: LogFileFingerprint) -> Option<[u8; 48]> {
+    let mut stamp = [0; 48];
+    stamp[..8].copy_from_slice(&fp.size.to_le_bytes());
+    stamp[8..16].copy_from_slice(&fp.modified_nanos.to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        stamp[16..24].copy_from_slice(&metadata.dev().to_le_bytes());
+        stamp[24..32].copy_from_slice(&metadata.ino().to_le_bytes());
+        stamp[32..40].copy_from_slice(&metadata.ctime().to_le_bytes());
+        stamp[40..].copy_from_slice(&metadata.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+        };
+        let mut id = FILE_ID_INFO::default();
+        let mut times = FILE_BASIC_INFO::default();
+        // SAFETY: both information classes have a matching, writable fixed-size
+        // buffer and the checked file owns the handle through both calls.
+        let success = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut id).cast(),
+                std::mem::size_of_val(&id) as u32,
+            ) != 0
+                && GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    std::ptr::from_mut(&mut times).cast(),
+                    std::mem::size_of_val(&times) as u32,
+                ) != 0
+        };
+        if !success {
+            return None;
+        }
+        stamp[16..24].copy_from_slice(&id.VolumeSerialNumber.to_le_bytes());
+        stamp[24..40].copy_from_slice(&id.FileId.Identifier);
+        stamp[40..].copy_from_slice(&times.ChangeTime.to_le_bytes());
+    }
+    Some(stamp)
+}
+
+pub(super) fn guarded_fingerprint(file: &File) -> Option<LogFileFingerprint> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
     LogFileFingerprint::from_metadata(&metadata)
+}
+
+/// Read exactly the checked size from the same open handle. Growth, truncation,
+/// invalid UTF-8 or a metadata change invalidates the snapshot.
+pub(super) fn read_guarded_log(mut file: &File, fingerprint: LogFileFingerprint) -> Option<String> {
+    let mut content = String::new();
+    let bytes = (&mut file)
+        .take(fingerprint.size.saturating_add(1))
+        .read_to_string(&mut content)
+        .ok()?;
+    (bytes as u64 == fingerprint.size && guarded_fingerprint(file) == Some(fingerprint))
+        .then_some(content)
 }
 
 /// All checks and content reads use the caller's already opened regular file, never its path.
@@ -389,13 +657,13 @@ fn retain_guarded_log<T>(
     storage: &Storage,
     provider_id: &str,
     path: &Path,
-    mut file: File,
+    file: File,
     schema_version: u8,
     compatible_cache: impl FnOnce(u8, &[T]) -> bool,
     identity_hash: &str,
     legacy: impl FnOnce() -> bool,
-    parse: impl FnOnce(&str) -> Vec<T>,
-    record: impl FnOnce(Vec<T>) -> Result<(), StorageError>,
+    parse: impl FnOnce(&str) -> Result<(Vec<T>, bool, bool), StorageError>,
+    record: impl FnOnce(&mut Vec<T>) -> Result<(), StorageError>,
 ) -> Result<bool, LogCacheError>
 where
     T: Serialize + DeserializeOwned,
@@ -403,59 +671,111 @@ where
     let Some(fingerprint) = guarded_fingerprint(&file) else {
         return Ok(false);
     };
-    let cached = storage
-        .load_log_events(
-            provider_id,
-            path,
-            fingerprint.size,
-            fingerprint.modified_nanos,
-        )?
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<CachedLogEvents<T>>(json).ok())
-        .filter(|cached| {
-            (cached.schema_version == schema_version
-                || compatible_cache(cached.schema_version, &cached.events))
-                && cache_owner_matches(cached, identity_hash, legacy)
-        });
-    let events = if let Some(cached) = cached {
-        if guarded_fingerprint(&file) != Some(fingerprint) {
+    let stamp = if provider_id == "omp" {
+        guarded_file_stamp(&file, fingerprint)
+    } else {
+        None
+    };
+    let stable = || {
+        guarded_fingerprint(&file) == Some(fingerprint)
+            && stamp.is_none_or(|expected| guarded_file_stamp(&file, fingerprint) == Some(expected))
+    };
+    let receipt = match stamp.as_ref() {
+        Some(stamp) => storage.omp_receipt_matches(path, identity_hash, schema_version, stamp)?,
+        None => None,
+    };
+    if receipt == Some(true) {
+        // The receipt covers both the usage journal and the image-only
+        // activity veto. Unanswered turns never publish a receipt.
+        return Ok(stable());
+    }
+    // A mismatched receipt proves a changed source, even for equal size/mtime.
+    // An old stamp without a receipt does not prove the current file's identity.
+    // Keep the existing owner/path gate for recoverable unstamped parser caches.
+    let cached = if receipt.is_none() {
+        let allow_legacy = legacy();
+        let allowed_owner = (provider_id != "omp").then_some(identity_hash);
+        let versions = if provider_id == "omp" {
+            schema_version..=schema_version
+        } else {
+            0..=u8::MAX
+        };
+        if !allow_legacy && allowed_owner.is_none() {
+            None
+        } else {
+            storage
+                .guarded_log_payload(
+                    provider_id,
+                    path,
+                    Some((fingerprint.size, fingerprint.modified_nanos)),
+                    |json| {
+                        cache_header_matches(json, allowed_owner, allow_legacy, &versions)
+                            .unwrap_or(false)
+                    },
+                )?
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<CachedLogEvents<T>>(json).ok())
+                .filter(|cached| {
+                    (cached.schema_version == schema_version
+                        || compatible_cache(cached.schema_version, &cached.events))
+                        && (provider_id != "omp" || cached.identity_hash.is_none())
+                })
+        }
+    } else {
+        None
+    };
+    let (mut events, complete, cacheable) = if let Some(mut cached) = cached {
+        if !stable() {
             return Ok(false);
         }
         crate::app_debug!("cache", "local usage cache hit for {provider_id}");
         if cached.identity_hash.is_some() {
-            record(cached.events)?;
+            record(&mut cached.events)?;
             return Ok(true);
         }
         // A compatible, proven live legacy hit can be stamped without rereading the log.
-        cached.events
+        (cached.events, true, true)
     } else {
-        let mut content = String::new();
-        let read = (&mut file)
-            .take(fingerprint.size.saturating_add(1))
-            .read_to_string(&mut content);
-        if !matches!(read, Ok(bytes) if bytes as u64 == fingerprint.size)
-            || guarded_fingerprint(&file) != Some(fingerprint)
-        {
+        let Some(content) = read_guarded_log(&file, fingerprint) else {
             return Ok(false);
-        }
+        };
         crate::app_debug!("cache", "local usage cache miss for {provider_id}");
-        parse(&content)
+        parse(&content)?
     };
+    if !stable() {
+        return Ok(false);
+    }
+    // Normalize and commit first. Image-only vetoes belong neither in the
+    // metering ledger nor in its disposable parser cache.
+    record(&mut events)?;
+    // Pending intervals are transient. A successful read can report one
+    // without certifying an unrelated failure or publishing a reusable hit.
+    if !complete || !cacheable {
+        return Ok(complete);
+    }
     let json = serde_json::to_string(&CachedLogEventsRef {
         schema_version,
         identity_hash: Some(identity_hash),
         events: &events,
     })?;
-    // Commit the facts before publishing the disposable cache. If this write fails, a
-    // subsequent scan can safely reparse; a stamp must never be the only copy of the facts.
-    record(events)?;
-    storage.save_log_events(
-        provider_id,
-        path,
-        fingerprint.size,
-        fingerprint.modified_nanos,
-        &json,
-    )?;
+    if let Some(stamp) = stamp {
+        storage.publish_omp_log(
+            path,
+            identity_hash,
+            schema_version,
+            (fingerprint.size, fingerprint.modified_nanos),
+            &stamp,
+            &json,
+        )?;
+    } else if provider_id != "omp" {
+        storage.save_log_events(
+            provider_id,
+            path,
+            fingerprint.size,
+            fingerprint.modified_nanos,
+            &json,
+        )?;
+    }
     Ok(true)
 }
 
@@ -541,7 +861,22 @@ pub fn scan_or_cached_usage<E>(
                 .load_snapshot_for_identity(provider_id, identity)
                 .ok()
                 .flatten()
-                .map(|snapshot| snapshot.usage)
+                .map(|snapshot| {
+                    let mut history = snapshot.usage;
+                    if super::supports_codex_credits(provider_id) {
+                        // The new live quota may already be in another generation.
+                        // Only closed, explicitly dated history can be reused.
+                        if let Some(basis) = history.credit_usage.as_deref_mut() {
+                            basis.weekly_cycle = None;
+                            basis.weekly_cycles.retain(|cycle| cycle.ended_at.is_some());
+                        }
+                        history.weekly_cycle = None;
+                        history
+                            .weekly_cycles
+                            .retain(|cycle| cycle.ended_at.is_some());
+                    }
+                    history
+                })
                 .unwrap_or_default()
         }
     }
@@ -608,7 +943,7 @@ fn normalize_fraction(value: &mut String) {
     }
 }
 
-fn has_timezone(value: &str) -> bool {
+pub(super) fn has_timezone(value: &str) -> bool {
     let suffix = value.get(19..).unwrap_or_default();
     suffix.ends_with('Z') || suffix.rfind(['+', '-']).is_some()
 }
@@ -738,9 +1073,9 @@ mod tests {
                 |_, _| false,
                 "stamp",
                 || true,
-                |content| vec![content.to_owned()],
+                |content| Ok((vec![content.to_owned()], true, true)),
                 |events| {
-                    storage.record_usage_events("test", "owner", 1, &events, super::usage_event_key)
+                    storage.record_usage_events("test", "owner", 1, events, super::usage_event_key)
                 },
             );
             assert!(matches!(result, Err(super::LogCacheError::Storage(_))));
@@ -797,9 +1132,15 @@ mod tests {
         let directory = tempdir().unwrap();
         let storage = Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap();
         let cached_usage = cached_usage();
-        storage
-            .save_snapshot(&codex_snapshot(cached_usage.clone()))
-            .unwrap();
+        let mut previous = cached_usage.clone();
+        previous.weekly_cycle = Some(
+            serde_json::from_value(serde_json::json!({
+                "tokens":12,"estimatedCostUsd":5,"estimatedLimitUsd":10,"estimateComplete":true
+            }))
+            .unwrap(),
+        );
+        previous.credit_usage = Some(Box::new(previous.clone()));
+        storage.save_snapshot(&codex_snapshot(previous)).unwrap();
         let mut warnings = Vec::new();
 
         let usage = scan_or_cached_usage(
@@ -811,7 +1152,9 @@ mod tests {
             &mut warnings,
         );
 
-        assert_eq!(usage, cached_usage);
+        assert_eq!(usage.daily, cached_usage.daily);
+        assert!(usage.weekly_cycle.is_none());
+        assert!(usage.credit_usage.unwrap().weekly_cycle.is_none());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Codex"));
     }

@@ -27,8 +27,10 @@
     onmouseleave={detail.triggerLeave}
     onfocus={detail.preview}
     onblur={detail.triggerBlur}
-    onclick={detail.press}>History</button
+    onclick={detail.press}
   >
+    History
+  </button>
 </div>
 {#if detail.inline}
   <QuotaHistoryDetail

@@ -118,6 +118,7 @@
             title={content.title}
             cycles={content.cycles}
             credits={content.credits}
+            localOnly={content.localOnly}
           />
         {:else if content.kind === 'quotaHistory'}
           <QuotaHistoryDetail

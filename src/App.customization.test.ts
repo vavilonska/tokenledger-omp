@@ -108,6 +108,7 @@ describe('TokenLedger OMP customization persistence and reorder', () => {
       expect(mocks.invoke).toHaveBeenCalledWith(
         'save_app_settings',
         expect.objectContaining({
+          launchAtLoginChanged: false,
           settings: expect.objectContaining({
             providers: expect.arrayContaining([
               expect.objectContaining({ id: 'codex', enabled: false }),
@@ -121,6 +122,7 @@ describe('TokenLedger OMP customization persistence and reorder', () => {
       expect(mocks.invoke).toHaveBeenLastCalledWith(
         'save_app_settings',
         expect.objectContaining({
+          launchAtLoginChanged: false,
           settings: expect.objectContaining({
             providers: expect.arrayContaining([
               expect.objectContaining({ id: 'codex', enabled: true }),
@@ -147,6 +149,12 @@ describe('TokenLedger OMP customization persistence and reorder', () => {
     await fireEvent.click(launchAtLogin);
 
     await waitFor(() => expect(launchAtLogin).not.toBeChecked());
+    expect(mocks.invoke).toHaveBeenCalledWith('save_app_settings', {
+      expectedSettingsRevision: 0,
+      expectedAccountRevision: 0,
+      launchAtLoginChanged: true,
+      settings: expect.objectContaining({ launchAtLogin: true }),
+    });
     expect(screen.getByRole('alert')).toHaveTextContent('Launch at login is unavailable.');
     expect(mocks.invoke).toHaveBeenCalledWith('get_app_settings');
   });
@@ -209,6 +217,7 @@ describe('TokenLedger OMP customization persistence and reorder', () => {
       'codex.weekly',
       'codex.spark',
       'codex.sparkWeekly',
+      'codex.creditLimit',
       'codex.trend',
       'codex.session',
       'codex.credits',
@@ -241,6 +250,7 @@ describe('TokenLedger OMP customization persistence and reorder', () => {
       'codex.weekly',
       'codex.spark',
       'codex.sparkWeekly',
+      'codex.creditLimit',
       'codex.trend',
       'codex.credits',
       'codex.rateLimitResets',

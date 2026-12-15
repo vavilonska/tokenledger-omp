@@ -153,9 +153,9 @@
         <ProviderIcon {providerId} size={18} />
         <span class="api-key-provider">{providerName}</span>
         <i class:missing={status === 'notSet'} aria-hidden="true"></i>
-        <button bind:this={editorToggle} type="button" onclick={toggleOpen}
-          >{open ? 'Done' : status === 'notSet' ? 'Add' : 'Edit'}</button
-        >
+        <button bind:this={editorToggle} type="button" onclick={toggleOpen}>
+          {open ? 'Done' : status === 'notSet' ? 'Add' : 'Edit'}
+        </button>
       </div>
       {#if availabilityError}
         <div class="api-key-error availability-error" role="alert">{availabilityError}</div>
@@ -188,8 +188,10 @@
                   class="primary"
                   type="button"
                   disabled={!apiKey.trim() || saving}
-                  onclick={save}>{saving ? 'Saving…' : 'Save'}</button
+                  onclick={save}
                 >
+                  {saving ? 'Saving…' : 'Save'}
+                </button>
                 {#if overrideExternal}
                   <button type="button" disabled={saving} onclick={resetEditor}>Cancel</button>
                 {/if}
@@ -228,24 +230,28 @@
                   aria-describedby={`remove-api-key-message-${providerId}`}
                 >
                   <strong id={`remove-api-key-title-${providerId}`}>Remove saved API key?</strong>
-                  <span id={`remove-api-key-message-${providerId}`}
-                    >The saved key will be removed from secure storage. This can't be undone.</span
-                  >
+                  <span id={`remove-api-key-message-${providerId}`}>
+                    The saved key will be removed from secure storage. This can't be undone.
+                  </span>
                   <div class="api-key-remove-actions">
                     <button
                       bind:this={removeCancelButton}
                       type="button"
                       disabled={saving}
                       onkeydown={handleRemovalKeydown}
-                      onclick={() => void cancelRemoval()}>Cancel</button
+                      onclick={() => void cancelRemoval()}
                     >
+                      Cancel
+                    </button>
                     <button
                       class="destructive"
                       type="button"
                       disabled={saving}
                       onkeydown={handleRemovalKeydown}
-                      onclick={() => void remove()}>{saving ? 'Removing…' : 'Remove key'}</button
+                      onclick={() => void remove()}
                     >
+                      {saving ? 'Removing…' : 'Remove key'}
+                    </button>
                   </div>
                 </div>
               {/if}

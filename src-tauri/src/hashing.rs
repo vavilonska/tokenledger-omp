@@ -1,11 +1,14 @@
 use sha2::{Digest, Sha256};
 
 pub(crate) fn sha256_hex(value: &[u8]) -> String {
+    hex_digest(&Sha256::digest(value))
+}
+
+pub(crate) fn hex_digest(digest: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let digest = Sha256::digest(value);
     let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    for &byte in digest {
         encoded.push(HEX[(byte >> 4) as usize] as char);
         encoded.push(HEX[(byte & 0x0f) as usize] as char);
     }

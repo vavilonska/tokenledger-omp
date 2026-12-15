@@ -1,3 +1,8 @@
+pub(crate) mod codex_archive;
+mod omp_cache;
+mod pi_cache;
+mod rollout_cache;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -5,6 +10,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
@@ -30,6 +36,12 @@ pub struct Storage {
 }
 
 type LogCacheRows = Vec<(PathBuf, String)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaudeRateLimit {
+    pub retry_at: DateTime<Utc>,
+    pub consecutive_limits: u8,
+}
 
 // Recovery evidence is storage-only; it is never part of the frontend DTO.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -128,11 +140,17 @@ impl Storage {
                updated_at TEXT NOT NULL,
                PRIMARY KEY(provider_id, identity_key, window_id, cycle_key)
              );
+             CREATE TABLE IF NOT EXISTS claude_rate_limits (
+               identity_key TEXT PRIMARY KEY,
+               retry_at_ms INTEGER NOT NULL,
+               consecutive_limits INTEGER NOT NULL DEFAULT 1
+             );
              CREATE TABLE IF NOT EXISTS antigravity_quota_history (
                id INTEGER PRIMARY KEY CHECK (id = 1),
                payload TEXT NOT NULL
              );",
         )?;
+        crate::providers::codex::observations::initialize(&connection)?;
         {
             let transaction = connection.transaction()?;
             if !Self::has_column(&transaction, "log_file_cache", "modified_nanos")? {
@@ -170,9 +188,19 @@ impl Storage {
             }
             transaction.commit()?;
         }
+        omp_cache::initialize(&connection)?;
+        codex_archive::initialize(&connection)?;
+        pi_cache::initialize(&connection)?;
+        rollout_cache::initialize(&connection)?;
         if !Self::has_column(&connection, "provider_snapshots", "identity_key")? {
             connection.execute(
                 "ALTER TABLE provider_snapshots ADD COLUMN identity_key TEXT",
+                [],
+            )?;
+        }
+        if !Self::has_column(&connection, "claude_rate_limits", "consecutive_limits")? {
+            connection.execute(
+                "ALTER TABLE claude_rate_limits ADD COLUMN consecutive_limits INTEGER NOT NULL DEFAULT 1",
                 [],
             )?;
         }
@@ -206,7 +234,9 @@ impl Storage {
             .filter(|(_, cached_identity)| match identity {
                 CacheIdentity::Unscoped => cached_identity.is_none(),
                 CacheIdentity::Resolved(expected) => cached_identity.as_deref() == Some(expected),
-                CacheIdentity::Unresolved => true,
+                // Only the existing Codex offline view supports a launch without identity.
+                CacheIdentity::Unresolved => provider_id == "codex",
+                CacheIdentity::Unavailable => false,
             })
             .map(|json| {
                 let mut snapshot: ProviderSnapshot = serde_json::from_str(&json.0)?;
@@ -221,6 +251,51 @@ impl Storage {
                 Ok(snapshot)
             })
             .transpose()
+    }
+
+    pub(crate) fn load_claude_rate_limit(
+        &self,
+        identity: &str,
+    ) -> Result<Option<ClaudeRateLimit>, StorageError> {
+        let saved = self.connection()?.query_row(
+            "SELECT retry_at_ms, consecutive_limits FROM claude_rate_limits WHERE identity_key = ?1",
+            [identity],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u8>(1)?)),
+        ).optional()?;
+        Ok(saved.and_then(|(millis, consecutive_limits)| {
+            Some(ClaudeRateLimit {
+                retry_at: DateTime::from_timestamp_millis(millis)?,
+                consecutive_limits,
+            })
+        }))
+    }
+
+    pub(crate) fn save_claude_rate_limit(
+        &self,
+        identity: &str,
+        limit: ClaudeRateLimit,
+    ) -> Result<(), StorageError> {
+        self.connection()?.execute(
+            "INSERT INTO claude_rate_limits (identity_key, retry_at_ms, consecutive_limits) VALUES (?1, ?2, ?3)
+             ON CONFLICT(identity_key) DO UPDATE SET
+               retry_at_ms = excluded.retry_at_ms,
+               consecutive_limits = excluded.consecutive_limits
+             WHERE claude_rate_limits.retry_at_ms <= excluded.retry_at_ms",
+            params![identity, limit.retry_at.timestamp_millis(), limit.consecutive_limits],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_expired_claude_rate_limit(
+        &self,
+        identity: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        self.connection()?.execute(
+            "DELETE FROM claude_rate_limits WHERE identity_key = ?1 AND retry_at_ms <= ?2",
+            params![identity, now.timestamp_millis()],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -618,6 +693,21 @@ impl Storage {
         Self::log_cache_rows(&connection, provider_id, |_| false)
     }
 
+    /// Legacy pi envelopes are unscoped and can mix cards. Preselect migration
+    /// candidates without copying unrelated sessions; the parser checks card IDs.
+    pub(crate) fn antigravity_pi_cache_rows(&self) -> Result<LogCacheRows, StorageError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            r#"SELECT path, events_json FROM log_file_cache
+               WHERE provider_id = 'pi' AND instr(events_json, '"antigravity"') > 0
+               ORDER BY path"#,
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StorageError::from)
+    }
+
     /// Guarded envelopes carry their own provenance. The snapshot only attests to unstamped
     /// legacy rows; exclude current paths so their cache payloads are read just once.
     pub(crate) fn guarded_log_recovery(
@@ -755,12 +845,46 @@ impl Storage {
         Ok(())
     }
 
+    /// Redact a recovered parser cache without overwriting a concurrent scan.
+    pub(crate) fn replace_log_cache_payload(
+        &self,
+        provider_id: &str,
+        path: &Path,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<(), StorageError> {
+        self.connection()?.execute(
+            "UPDATE log_file_cache SET events_json = ?4
+             WHERE provider_id = ?1 AND path = ?2 AND events_json = ?3",
+            params![provider_id, path.to_string_lossy(), expected, replacement],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_log_events(&self, provider_id: &str, path: &Path) -> Result<(), StorageError> {
         self.connection()?.execute(
             "DELETE FROM log_file_cache WHERE provider_id = ?1 AND path = ?2",
             params![provider_id, path.to_string_lossy()],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn omp_observation_cursor(&self, id: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self.connection()?.query_row(
+            "SELECT max(event_ms) FROM quota_observations WHERE identity_key=?1 AND source='omp_history'",
+            [id], |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn codex_refresh<T>(
+        &self,
+        update: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let result = update(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
     }
 
     pub fn load_reset_cycles(
@@ -770,6 +894,15 @@ impl Storage {
         window_id: &str,
     ) -> Result<Vec<StoredResetCycle>, StorageError> {
         let connection = self.connection()?;
+        Self::reset_cycles_on(&connection, provider_id, identity_key, window_id)
+    }
+
+    pub(crate) fn reset_cycles_on(
+        connection: &Connection,
+        provider_id: &str,
+        identity_key: &str,
+        window_id: &str,
+    ) -> Result<Vec<StoredResetCycle>, StorageError> {
         let mut statement = connection.prepare(
             "SELECT payload, updated_at FROM reset_cycle_usage
              WHERE provider_id = ?1 AND identity_key = ?2 AND window_id = ?3
@@ -823,16 +956,48 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        Self::write_cycles_on(&transaction, provider_id, identity_key, window_id, cycles)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn write_cycles_on(
+        transaction: &Connection,
+        provider_id: &str,
+        identity_key: &str,
+        window_id: &str,
+        cycles: &[StoredResetCycle],
+    ) -> Result<(), StorageError> {
         for cycle in cycles {
             let payload = serde_json::to_string(cycle)?;
-            let cycle_key = cycle.cycle.started_at.timestamp().div_euclid(300);
+            let legacy_key = cycle.cycle.started_at.timestamp().div_euclid(300);
+            let cycle_key = if provider_id == "codex" {
+                // Rekey only the exact snapshot being replaced. Two confirmed
+                // resets can fall inside the same old five-minute bucket.
+                transaction.execute(
+                    "DELETE FROM reset_cycle_usage WHERE provider_id=?1 AND identity_key=?2
+                     AND window_id=?3 AND cycle_key=?4 AND
+                     julianday(json_extract(payload,'$.startedAt'))=julianday(?5)",
+                    params![
+                        provider_id,
+                        identity_key,
+                        window_id,
+                        legacy_key,
+                        cycle.cycle.started_at.to_rfc3339()
+                    ],
+                )?;
+                cycle.cycle.started_at.timestamp_millis()
+            } else {
+                legacy_key
+            };
             transaction.execute(
                 "INSERT INTO reset_cycle_usage(
                    provider_id, identity_key, window_id, cycle_key, payload, updated_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(provider_id, identity_key, window_id, cycle_key) DO UPDATE SET
                    payload = excluded.payload,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE reset_cycle_usage.payload <> excluded.payload",
                 params![
                     provider_id,
                     identity_key,
@@ -843,7 +1008,6 @@ impl Storage {
                 ],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -1246,6 +1410,7 @@ mod tests {
                     estimated_cost_usd: Some(0.12),
                     estimated_limit_usd: None,
                     quota_used_percent: None,
+                    subscription_estimate: None,
                     cost_estimated: true,
                     estimate_complete: true,
                     model_breakdown: Some(ModelUsageBreakdown {
@@ -1299,6 +1464,7 @@ mod tests {
                 estimated_cost_usd: Some(1.5),
                 estimated_limit_usd: Some(7.5),
                 quota_used_percent: Some(20.0),
+                subscription_estimate: None,
                 cost_estimated: true,
                 estimate_complete: true,
                 model_breakdown: None,
@@ -1429,12 +1595,45 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(storage.load_snapshot("claude").unwrap().is_none());
+        for identity in [CacheIdentity::Unresolved, CacheIdentity::Unavailable] {
+            assert!(storage
+                .load_snapshot_for_identity("claude", identity)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn claude_backoff_survives_restart_and_late_writes_cannot_shorten_it() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("limits.db");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE claude_rate_limits (identity_key TEXT PRIMARY KEY, retry_at_ms INTEGER NOT NULL);
+             INSERT INTO claude_rate_limits VALUES ('first', 1000);"
+        ).unwrap();
+        let storage = Storage::open(&path).unwrap();
+        let first = storage.load_claude_rate_limit("first").unwrap().unwrap();
+        assert_eq!(first.consecutive_limits, 1);
+        let longer = super::ClaudeRateLimit {
+            retry_at: first.retry_at + chrono::Duration::minutes(10),
+            consecutive_limits: 2,
+        };
+        storage.save_claude_rate_limit("first", longer).unwrap();
+        storage.save_claude_rate_limit("first", first).unwrap();
+        storage
+            .clear_expired_claude_rate_limit("first", first.retry_at)
+            .unwrap();
+        drop(storage);
+        let storage = Storage::open(&path).unwrap();
         assert_eq!(
-            storage
-                .load_snapshot_for_identity("claude", CacheIdentity::Unresolved)
-                .unwrap(),
-            Some(snapshot)
+            storage.load_claude_rate_limit("first").unwrap(),
+            Some(longer)
         );
+        assert!(storage.load_claude_rate_limit("other").unwrap().is_none());
+        storage
+            .clear_expired_claude_rate_limit("first", longer.retry_at)
+            .unwrap();
+        assert!(storage.load_claude_rate_limit("first").unwrap().is_none());
     }
 
     #[test]
@@ -1594,6 +1793,36 @@ mod tests {
 
         storage.clear_panel_height().unwrap();
         assert_eq!(storage.load_panel_height().unwrap(), None);
+    }
+
+    #[test]
+    fn redacting_parser_cache_preserves_the_fingerprint_and_any_newer_scan() {
+        let directory = tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
+        let path = PathBuf::from("session.jsonl");
+        for provider in ["pi", "other"] {
+            storage
+                .save_log_events(provider, &path, 10, 20, "[1]")
+                .unwrap();
+        }
+        storage
+            .replace_log_cache_payload("pi", &path, "[1]", "[]")
+            .unwrap();
+        let cached = |provider| storage.load_log_events(provider, &path, 10, 20).unwrap();
+        assert_eq!(cached("pi").as_deref(), Some("[]"));
+        assert_eq!(cached("other").as_deref(), Some("[1]"));
+        storage.save_log_events("pi", &path, 12, 21, "[2]").unwrap();
+        storage
+            .replace_log_cache_payload("pi", &path, "[1]", "[]")
+            .unwrap();
+        assert!(cached("pi").is_none());
+        assert_eq!(
+            storage
+                .load_log_events("pi", &path, 12, 21)
+                .unwrap()
+                .as_deref(),
+            Some("[2]")
+        );
     }
 
     #[test]

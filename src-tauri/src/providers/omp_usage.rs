@@ -1,23 +1,29 @@
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use rusqlite::{config::DbConfig, params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{config::DbConfig, Connection, OpenFlags, OptionalExtension};
 
 use crate::{
     pricing::{ModelPricing, TokenBreakdown},
     providers::{
-        codex::local_usage::{estimate_token_cost, model_has_rates},
+        codex::{
+            local_usage::{estimate_token_cost, model_has_rates},
+            observations::Evidence,
+        },
         daily_usage::DailyUsageAccumulator,
     },
-    storage::Storage,
+    storage::{codex_archive::Replay, Storage},
 };
 
+pub(super) mod activity;
 mod discovery;
+mod history;
 mod session;
 
 use super::log_usage::LogCacheError;
@@ -43,9 +49,13 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
-const SESSION_CACHE_SCHEMA_VERSION: u8 = 14;
+// v24 preserves duplicate-key counterevidence and scopes disputes to their origin.
+// Older caches can recover facts, not prove a live scan is complete.
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 24;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
+#[cfg(test)]
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
+#[cfg(test)]
 const ANCHOR_CLUSTER_SECONDS: i64 = 5 * 60;
 
 #[derive(Debug, Default)]
@@ -86,6 +96,10 @@ pub(super) struct SessionSource<'a> {
 #[derive(Default)]
 pub(super) struct OmpUsage {
     events: Vec<SessionUsageEvent>,
+    pub evidence: Evidence,
+    pub replay_from: Option<DateTime<Utc>>,
+    pub owner: Option<String>,
+    #[cfg(test)]
     pub weekly_anchors: Vec<QuotaCycleAnchor>,
 }
 
@@ -121,27 +135,59 @@ pub(super) fn retain(
     storage: &Storage,
     now: DateTime<Utc>,
     expected_account_id: Option<&str>,
+    since_ms: Option<i64>,
+    replay: &Replay<'_>,
 ) -> Result<OmpUsage, OmpUsageError> {
-    retain_home(storage, &omp_home(), now, expected_account_id)
+    retain_home(
+        storage,
+        &omp_home(),
+        now,
+        expected_account_id,
+        Some((since_ms, replay)),
+    )
 }
 
-fn retain_home(
+pub(super) fn retain_home(
     storage: &Storage,
     home: &Path,
     now: DateTime<Utc>,
     expected_account_id: Option<&str>,
+    request: Option<(Option<i64>, &Replay<'_>)>,
 ) -> Result<OmpUsage, OmpUsageError> {
-    let Some(weekly_anchors) = read_profile(home, expected_account_id, now)? else {
+    let identity_key =
+        crate::hashing::sha256_hex(expected_account_id.unwrap_or_default().as_bytes());
+    let since_ms = request.and_then(|(cursor, _)| cursor);
+    let Some(mut evidence) = read_profile(home, expected_account_id, now, since_ms)? else {
+        let mut usage = OmpUsage::default();
+        if expected_account_id.is_some_and(|id| !id.trim().is_empty())
+            && discovery::missing_directory(&home.join("agent"))
+                .map_err(|_| OmpUsageError::Discovery)?
+            && !storage
+                .has_omp_images(&identity_key)
+                .map_err(LogCacheError::from)?
+            && !storage
+                .has_usage_events(OMP_CACHE_KEY, &identity_key, 1)
+                .map_err(LogCacheError::from)?
+        {
+            storage
+                .sync_omp_open(&identity_key, None)
+                .map_err(LogCacheError::from)?;
+            usage.evidence.complete = true;
+            if let Some((_, replay)) = request {
+                usage.owner = Some(identity_key);
+                usage.replay_from = storage
+                    .archive_cutoff(replay.id, replay.pricing, now)
+                    .map_err(LogCacheError::from)?;
+            }
+            return Ok(usage);
+        }
         crate::app_warn!(
             "plugin:omp",
             "Oh My Pi Codex usage skipped because its OAuth account could not be matched to Codex"
         );
-        return Ok(OmpUsage::default());
+        return Ok(usage);
     };
 
-    // Keep ownership under the original, untrimmed Codex identity key.
-    let identity_key =
-        crate::hashing::sha256_hex(expected_account_id.unwrap_or_default().as_bytes());
     let discovered = discover_omp_files(home, &[]).map_err(|_| OmpUsageError::Discovery)?;
     let discovery_complete = discovered.is_complete();
     if !discovery_complete {
@@ -150,7 +196,7 @@ fn retain_home(
             "An Oh My Pi session could not be verified; cached sessions will not be pruned"
         );
     }
-    let events = retain_session_events(
+    let complete = retain_session_events(
         storage,
         OMP_CACHE_KEY,
         &identity_key,
@@ -158,11 +204,40 @@ fn retain_home(
         |path| discovered.open(path),
         |path| discovered.accepts_legacy_path(path),
         discovery_complete,
+        &mut evidence,
         |_| true,
     )?;
+    evidence.complete &= complete;
+    // Pending turns have no ledger row. Reconcile their open-ended union
+    // before looking up the archive, including when the last one disappears.
+    let earliest = evidence
+        .activity
+        .iter()
+        .filter_map(|&(start, end)| (end == i64::MAX).then_some(start))
+        .min();
+    storage
+        .sync_omp_open(&identity_key, earliest)
+        .map_err(LogCacheError::from)?;
+    let (events, replay_from) = storage
+        .omp_replay(
+            &identity_key,
+            now,
+            request.map(|(_, r)| r),
+            &evidence.points,
+        )
+        .map_err(LogCacheError::from)?;
+    // Ingestion can itself invalidate an archive. Use the actual text replay
+    // boundary, not the previously saved checkpoint, for image vetoes too.
+    storage
+        .load_omp_images(&identity_key, replay_from, &mut evidence.activity)
+        .map_err(LogCacheError::from)?;
     Ok(OmpUsage {
-        events: select_session_events(events, now, true),
-        weekly_anchors,
+        replay_from,
+        owner: Some(identity_key),
+        events: select_session_events(events, now, true, &mut evidence),
+        #[cfg(test)]
+        weekly_anchors: weekly_anchors(&evidence.points),
+        evidence,
     })
 }
 
@@ -180,7 +255,7 @@ fn scan_home_into(
     session_accumulator: &mut DailyUsageAccumulator,
     weekly_accumulator: &mut DailyUsageAccumulator,
 ) -> Result<OmpScanOutcome, OmpUsageError> {
-    let usage = retain_home(storage, home, now, expected_account_id)?;
+    let usage = retain_home(storage, home, now, expected_account_id, None)?;
     let mut outcome = collect_priced_events(
         &usage.events,
         "Oh My Pi",
@@ -212,7 +287,8 @@ pub(super) fn scan_sessions_into(
     let directory =
         fs::canonicalize(source.directory).unwrap_or_else(|_| source.directory.to_path_buf());
     let paths = discover_files(&directory);
-    let events = retain_session_events(
+    let mut evidence = Evidence::default();
+    retain_session_events(
         storage,
         source.cache_key,
         source.identity_key,
@@ -250,6 +326,7 @@ pub(super) fn scan_sessions_into(
         },
         |path| path.starts_with(&directory) || path.starts_with(source.directory),
         true,
+        &mut evidence,
         |event| {
             source.allowed_models.is_empty()
                 || source
@@ -257,7 +334,12 @@ pub(super) fn scan_sessions_into(
                     .contains(&pricing.display_family(&event.model).as_str())
         },
     )?;
-    let events = select_session_events(events, now, source.cache_key == OMP_CACHE_KEY);
+    let events = select_session_events(
+        storage.load_usage_events(source.cache_key, source.identity_key, 1)?,
+        now,
+        source.cache_key == OMP_CACHE_KEY,
+        &mut evidence,
+    );
     Ok(collect_priced_events(
         &events,
         source.label,
@@ -271,13 +353,56 @@ pub(super) fn scan_sessions_into(
     ))
 }
 
-// The only parser change since 0.5.20 is recovery of missing Astra side-request
-// tiers. Avoid reading every historical journal on first refresh after upgrading.
-fn compatible_session_cache(version: u8, events: &[SessionUsageEvent]) -> bool {
-    (version, SESSION_CACHE_SCHEMA_VERSION) == (13, 14)
-        && !events
-            .iter()
-            .any(|event| event.speed.is_none() && event.is_astra_63_side_request())
+// Same-snapshot collision detection must use exactly the identity that
+// the journal will merge. Anonymous calls use their own occurrence ordinal.
+#[derive(PartialEq, Eq, Hash)]
+enum RequestKey<'a> {
+    Response(&'a str),
+    Entry(&'a str, DateTime<Utc>, &'a str),
+}
+
+fn request_key<'a>(
+    response: Option<&'a str>,
+    entry: Option<&'a str>,
+    timestamp: DateTime<Utc>,
+    model: &'a str,
+) -> Option<RequestKey<'a>> {
+    if let Some(id) = response.filter(|id| !id.is_empty()) {
+        Some(RequestKey::Response(id))
+    } else {
+        entry
+            .filter(|id| !id.is_empty())
+            .map(|id| RequestKey::Entry(id, timestamp, model))
+    }
+}
+
+fn session_key(
+    response: Option<&str>,
+    entry: Option<&str>,
+    session: Option<&str>,
+    timestamp: DateTime<Utc>,
+    model: &str,
+    occurrence: u64,
+) -> Result<String, serde_json::Error> {
+    use super::log_usage::usage_event_key;
+    match request_key(response, entry, timestamp, model) {
+        Some(RequestKey::Response(id)) => usage_event_key(&("response", id)),
+        Some(RequestKey::Entry(id, time, model)) => usage_event_key(&("entry", id, time, model)),
+        // The first anonymous occurrence retains its original account key.
+        None if occurrence <= 1 => usage_event_key(&(session, timestamp, model)),
+        None => usage_event_key(&(session, timestamp, model, occurrence)),
+    }
+}
+
+fn event_key(event: &SessionUsageEvent) -> Result<String, serde_json::Error> {
+    session_key(
+        event.response_id.as_deref(),
+        event.id.as_deref(),
+        event.session_id.as_deref(),
+        event.timestamp,
+        &event.model,
+        event.anonymous_occurrence,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,8 +414,10 @@ fn retain_session_events(
     opener: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     accepts_legacy_path: impl Fn(&Path) -> bool,
     discovery_complete: bool,
+    evidence: &mut Evidence,
     include: impl Fn(&SessionUsageEvent) -> bool,
-) -> Result<Vec<SessionUsageEvent>, LogCacheError> {
+) -> Result<bool, LogCacheError> {
+    let evidence = RefCell::new(evidence);
     let exclude_image_usage = cache_key == OMP_CACHE_KEY;
     super::log_usage::retain_log_usage_with_normalization(
         storage,
@@ -298,88 +425,157 @@ fn retain_session_events(
         identity_key,
         "codex",
         SESSION_CACHE_SCHEMA_VERSION,
-        compatible_session_cache,
+        |_, _| false,
         1,
         paths,
         opener,
         accepts_legacy_path,
         exclude_image_usage,
         discovery_complete,
-        |content| parse_session_usage(content, exclude_image_usage),
-        normalize_anonymous_occurrences,
-        |event: &SessionUsageEvent| {
-            if let Some(id) = event.response_id.as_deref() {
-                super::log_usage::usage_event_key(&("response", id))
-            } else if let Some(id) = event.id.as_deref() {
-                super::log_usage::usage_event_key(&("entry", id, event.timestamp, &event.model))
-            } else if event.anonymous_occurrence <= 1 {
-                // Keep the first occurrence's legacy key and its original account ownership.
-                super::log_usage::usage_event_key(&(
-                    &event.session_id,
-                    event.timestamp,
-                    &event.model,
-                ))
-            } else {
-                super::log_usage::usage_event_key(&(
-                    &event.session_id,
-                    event.timestamp,
-                    &event.model,
-                    event.anonymous_occurrence,
-                ))
-            }
+        |content| {
+            let mut images = Vec::new();
+            let result = parse_session_usage(
+                content,
+                exclude_image_usage.then_some(&mut images),
+                &mut evidence.borrow_mut(),
+            )?;
+            storage.record_omp_images(identity_key, &images)?;
+            Ok(result)
         },
-        |event| (!exclude_image_usage || !event.is_image_usage()) && include(event),
+        |path, events| {
+            // Recovered legacy caches may still contain image calls.
+            if exclude_image_usage && events.iter().any(SessionUsageEvent::is_image_usage) {
+                let mut images = Vec::new();
+                for event in events.iter().filter(|event| event.is_image_usage()) {
+                    let end = event.timestamp.timestamp_millis();
+                    images.push((event_key(event)?, event.started_ms.unwrap_or(end), end));
+                }
+                storage.record_omp_images(identity_key, &images)?;
+                events.retain(|event| !event.is_image_usage());
+            }
+            normalize_anonymous_occurrences(events);
+            session::stamp_sources(path, events);
+            Ok(())
+        },
+        event_key,
+        include,
         Some(merge_session_event),
     )
+}
+
+fn record_conflict(event: &SessionUsageEvent, now: DateTime<Utc>, evidence: &mut Evidence) {
+    let (start, end) = event.interval();
+    if event.time_unverified || start <= 0 || end < start || end > now.timestamp_millis() {
+        evidence.complete = false;
+    } else {
+        evidence.conflicts.push((start, end));
+    }
 }
 
 fn select_session_events(
     mut events: Vec<SessionUsageEvent>,
     now: DateTime<Utc>,
     exclude_image_usage: bool,
+    evidence: &mut Evidence,
 ) -> Vec<SessionUsageEvent> {
-    // Keep previously ledgered images intact without putting them back into metering.
-    // Cancelled/error replies with no usage cannot make a priced period partial.
-    events.retain(|event| {
-        event.timestamp <= now
-            && (!exclude_image_usage || !event.is_image_usage())
-            && (event.total != 0
-                || event.input != 0
-                || event.output != 0
-                || event.cache_read != 0
-                || event.cache_write != 0
-                || event.cache_write_1h != 0
-                || event.cache_write_12h != 0)
-    });
-    events.sort_by_key(|event| event.timestamp);
+    // Previously journaled images still veto silence. Keep them out of text
+    // request deduplication, since an image cannot displace a metered call.
+    if exclude_image_usage {
+        let known = evidence.activity.len();
+        events.retain(|event| {
+            if !event.is_image_usage() {
+                return true;
+            }
+            let range = event.interval();
+            if !evidence.activity[..known].contains(&range) {
+                evidence.activity.push(range);
+            }
+            if event.has_dedup_conflict() {
+                record_conflict(event, now, evidence);
+            }
+            false
+        });
+        evidence.complete &= evidence.activity.iter().all(|&(start, end)| {
+            start > 0
+                && start <= now.timestamp_millis()
+                && start <= end
+                && (end == i64::MAX || end <= now.timestamp_millis())
+        });
+    }
+    events.sort_by_key(|event| (event.timestamp, !event.has_tokens()));
+    evidence.activity.reserve(events.len());
     // References keep the response identifiers out of an extra allocation per event.
-    let mut seen_ids = HashSet::new();
-    let mut seen_responses = HashSet::new();
+    let mut seen_ids = HashMap::new();
+    let mut seen_responses = HashMap::new();
     let mut duplicates = Vec::new();
     for (index, event) in events.iter().enumerate() {
+        let (start, end) = event.interval();
+        if event.timestamp > now
+            || event.time_unverified
+            || start <= 0
+            || start > end
+            || end > now.timestamp_millis()
+            || (event.id.is_none() && event.response_id.is_none() && event.session_id.is_none())
+        {
+            evidence.complete = false;
+        }
         // Entry IDs are only eight hex characters. A fork inherits the timestamp and
         // model too, while an unrelated request may legitimately reuse the short ID.
-        let duplicate_id = event
+        let id = event
             .id
             .as_deref()
-            .is_some_and(|id| !seen_ids.insert((id, event.timestamp, event.model.as_str())));
-        let duplicate_response = event
-            .response_id
-            .as_deref()
-            .is_some_and(|id| !seen_responses.insert(id));
-        if duplicate_id || duplicate_response {
-            duplicates.push(index);
+            .map(|id| (id, event.timestamp, event.model.as_str()));
+        let response = event.response_id.as_deref();
+        let prior = id
+            .and_then(|key| seen_ids.get(&key).copied())
+            .or_else(|| response.and_then(|key| seen_responses.get(key).copied()));
+        let primary = prior.unwrap_or(index);
+        if let Some(key) = id {
+            seen_ids.insert(key, primary);
+        }
+        if let Some(key) = response {
+            seen_responses.insert(key, primary);
+        }
+        if prior.is_some() {
+            duplicates.push((index, primary));
         }
     }
     if !duplicates.is_empty() {
+        for &(index, primary) in &duplicates {
+            let (head, tail) = events.split_at_mut(index);
+            tail[0].multiple_sources = true;
+            tail[0].dedup_conflict = true;
+            head[primary] = merge_session_event(&head[primary], &tail[0]);
+        }
         let mut duplicates = duplicates.into_iter().peekable();
         let mut index = 0;
         events.retain(|_| {
-            let keep = duplicates.next_if_eq(&index).is_none();
+            let keep = duplicates
+                .next_if(|&(duplicate, _)| duplicate == index)
+                .is_none();
             index += 1;
             keep
         });
     }
+    for event in &mut events {
+        let (start, end) = event.interval();
+        evidence.activity.push((start, end));
+        if event.has_dedup_conflict() {
+            record_conflict(event, now, evidence);
+        } else if event.inherited_from_fork == Some(false) && start < end {
+            if let Some(link) = event.request_link.take() {
+                evidence.links.push((start, end, link));
+            }
+        }
+    }
+    // Genuine zero-token cancellations are activity only. An unreadable
+    // amount is not a cancellation, even when no numeric bucket survived.
+    events.retain(|event| {
+        event.timestamp <= now
+            && (event.has_tokens()
+                || event.has_pricing_conflict()
+                || (!event.is_memory() && !event.has_complete_usage()))
+    });
     for event in &mut events {
         event.recover_retained_speed();
     }
@@ -445,15 +641,15 @@ fn aggregate_session_events(
         .checked_sub_days(Days::new(29))
         .unwrap_or(NaiveDate::MIN);
     for event in events {
-        let cost = if event.entry_kind.as_deref() == Some("model_usage")
-            && event.purpose.as_deref() == Some("memory")
-        {
+        let cost = if event.has_pricing_conflict() {
+            None
+        } else if event.is_memory() {
             // Exclude memory from display estimates, not from retained usage or requests.
             Some(0.0)
         } else {
             event
                 .speed
-                .filter(|_| event.has_complete_usage())
+                .filter(|_| !event.needs_astra_source() && event.has_complete_usage())
                 .and_then(|speed| {
                     estimate_token_cost(
                         &event.timestamp,
@@ -526,51 +722,27 @@ fn aggregate_session_events(
     !events.is_empty()
 }
 
-fn read_weekly_anchors(
-    connection: &Connection,
-    account_id: &str,
-    now: DateTime<Utc>,
-) -> Result<Vec<QuotaCycleAnchor>, OmpUsageError> {
-    // Older profiles may not have this optional table. Fail on other read errors.
-    let has_history: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                           WHERE name = 'usage_history' COLLATE NOCASE
-                             AND type IN ('table', 'view'))",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| OmpUsageError::Database)?;
-    if !has_history {
-        return Ok(Vec::new());
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT resets_at, COALESCE(used_fraction, 0.0), recorded_at
-             FROM main.usage_history
-             WHERE provider = 'openai-codex' AND label = '7 days'
-               AND account_id = ?1 AND resets_at IS NOT NULL AND recorded_at <= ?2
-             ORDER BY resets_at ASC",
-        )
-        .map_err(|_| OmpUsageError::Database)?;
-    let rows = statement
-        .query_map(params![account_id, now.timestamp_millis()], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })
-        .map_err(|_| OmpUsageError::Database)?;
-
+#[cfg(test)]
+fn weekly_anchors(
+    points: &[crate::providers::codex::observations::Point],
+) -> Vec<QuotaCycleAnchor> {
     let mut clustered: Vec<(i64, f64, Option<DateTime<Utc>>)> = Vec::new();
-    for row in rows {
-        let (reset_ms, used_fraction, recorded_ms) = row.map_err(|_| OmpUsageError::Database)?;
+    let mut previous = None;
+    for point in points {
+        let reset_ms = point.reset_ms;
+        let recorded_ms = point.at_ms;
+        let used_fraction = point.percent / 100.0;
+        // A drop from exhaustion starts a new generation even if the new
+        // scheduled reset falls within the old compatibility jitter bucket.
+        let restarted = previous == Some(100.0) && point.percent < 100.0;
+        previous = Some(point.percent);
         let exhausted_at = (used_fraction >= 1.0)
             .then(|| DateTime::from_timestamp_millis(recorded_ms))
             .flatten();
         if let Some((cluster_reset, cluster_used, cluster_exhausted)) = clustered.last_mut() {
-            if reset_ms.saturating_sub(*cluster_reset) <= ANCHOR_CLUSTER_SECONDS * 1000 {
+            if !restarted
+                && reset_ms.abs_diff(*cluster_reset) <= (ANCHOR_CLUSTER_SECONDS * 1000) as u64
+            {
                 *cluster_reset = (*cluster_reset).min(reset_ms);
                 *cluster_used = cluster_used.max(used_fraction);
                 *cluster_exhausted = (*cluster_exhausted).into_iter().chain(exhausted_at).min();
@@ -580,7 +752,7 @@ fn read_weekly_anchors(
         clustered.push((reset_ms, used_fraction, exhausted_at));
     }
 
-    Ok(clustered
+    clustered
         .into_iter()
         .filter(|(_, used_fraction, _)| *used_fraction > 0.0)
         .filter_map(|(reset_ms, used_fraction, exhausted_at)| {
@@ -594,7 +766,7 @@ fn read_weekly_anchors(
                 exhausted_at,
             })
         })
-        .collect())
+        .collect()
 }
 
 fn add_event(
@@ -635,7 +807,8 @@ fn read_profile(
     home: &Path,
     expected_account_id: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<Option<Vec<QuotaCycleAnchor>>, OmpUsageError> {
+    since_ms: Option<i64>,
+) -> Result<Option<Evidence>, OmpUsageError> {
     let Some(account_id) = expected_account_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -652,14 +825,14 @@ fn read_profile(
     if !same_codex_account(&transaction, account_id)? {
         return Ok(None);
     }
-    match read_weekly_anchors(&transaction, account_id, now) {
+    match history::read(&transaction, account_id, now, since_ms) {
         Ok(anchors) => {
             transaction.commit().map_err(|_| OmpUsageError::Database)?;
             Ok(Some(anchors))
         }
         Err(_) => {
             crate::app_warn!("plugin:omp", "Oh My Pi weekly usage history is unavailable");
-            Ok(Some(Vec::new()))
+            Ok(Some(Evidence::default()))
         }
     }
 }
@@ -738,6 +911,7 @@ fn home_directory() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod evidence;
     mod regression;
 
     use std::{collections::HashMap, fs};
@@ -754,7 +928,7 @@ mod tests {
     }
 
     use super::{
-        parse_jsonl, read_profile, read_weekly_anchors, scan_home_into, scan_sessions_into,
+        parse_jsonl, read_profile, scan_home_into, scan_sessions_into, weekly_anchors,
         OmpScanOutcome, SessionSource,
     };
     use crate::{
@@ -804,13 +978,15 @@ mod tests {
         let directory = tempdir().unwrap();
         create_databases(directory.path(), "account-a");
         let now = Utc.with_ymd_and_hms(2026, 7, 12, 14, 0, 0).unwrap();
-        assert!(read_profile(directory.path(), Some("account-a"), now)
+        assert!(read_profile(directory.path(), Some("account-a"), now, None)
             .unwrap()
             .is_some());
-        assert!(read_profile(directory.path(), Some("account-b"), now)
+        assert!(read_profile(directory.path(), Some("account-b"), now, None)
             .unwrap()
             .is_none());
-        assert!(read_profile(directory.path(), None, now).unwrap().is_none());
+        assert!(read_profile(directory.path(), None, now, None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -818,9 +994,10 @@ mod tests {
         let directory = tempdir().unwrap();
         create_databases(directory.path(), "account-a");
         let now = Utc.with_ymd_and_hms(2026, 7, 12, 14, 0, 0).unwrap();
-        let anchors = read_profile(directory.path(), Some("account-a"), now)
+        let evidence = read_profile(directory.path(), Some("account-a"), now, None)
             .unwrap()
             .unwrap();
+        let anchors = weekly_anchors(&evidence.points);
         assert_eq!(anchors.len(), 1);
         assert_eq!(anchors[0].used_percent, 20.0);
         assert_eq!(anchors[0].exhausted_at, None);
@@ -873,14 +1050,22 @@ mod tests {
                 )
                 .unwrap();
         }
-        let anchors = read_weekly_anchors(&connection, "account-a", now).unwrap();
+        let anchors = weekly_anchors(
+            &super::history::read(&connection, "account-a", now, None)
+                .unwrap()
+                .points,
+        );
         assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].scheduled_reset_at.timestamp_millis(), reset);
         assert_eq!(anchors[0].used_percent, 100.0);
         assert_eq!(anchors[0].exhausted_at, Some(earliest));
         assert_eq!(anchors[1].exhausted_at, None);
         assert_eq!(anchors[1].used_percent, 25.0);
-        let other = read_weekly_anchors(&connection, "account-b", now).unwrap();
+        let other = weekly_anchors(
+            &super::history::read(&connection, "account-b", now, None)
+                .unwrap()
+                .points,
+        );
         assert_eq!(other.len(), 1);
         assert_eq!(
             other[0].exhausted_at,

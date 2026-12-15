@@ -1,6 +1,7 @@
 # Codex
 
-TokenLedger OMP tracks Codex subscription limits and usage recorded by the Codex CLI.
+TokenLedger OMP tracks shared Codex subscription limits and local Codex and Oh My Pi usage.
+Daily totals also include Codex usage from the separate pi client.
 
 ## What it tracks
 
@@ -9,12 +10,20 @@ TokenLedger OMP tracks Codex subscription limits and usage recorded by the Codex
 | Session                          | Usage remaining in the current session window                |
 | Weekly                           | Usage remaining in the weekly window                         |
 | Spark / Spark Weekly             | Model-specific limits when they are reported for the account |
+| Credit Limit                     | Personal workspace credit usage and cap, as reported by Codex |
 | Extra Usage                      | Additional usage credits reported by Codex                   |
 | Rate Limit Resets                | Available reset credits                                      |
-| 5h / Weekly API Value            | Current-cycle spend and inferred allowance at API list price |
+| 5h API Value                     | Current five-hour spend and estimated API list value         |
+| Weekly API Value                 | API list-price subtotal through subscription exhaustion      |
+| Weekly subscription estimate     | Local usage and weekly capacity in cr or equivalent USD      |
 | Weekly cycle history             | Actual server-observed windows, including early resets       |
-| Today / Yesterday / Last 30 Days | Combined Codex and Oh My Pi local usage                      |
+| Today / Yesterday / Last 30 Days | Local Codex, Oh My Pi and pi usage                           |
 | Usage Trend                      | Recent local usage over time                                 |
+
+**Credit Limit** is the read-only `spend_control.individual_limit` from the same quota response.
+It preserves the reported amounts even above the cap. Only the progress bar is capped at 100%.
+It is not an extra balance, subscription window or reset credit and does not affect estimates,
+refresh acceleration, pacing, alerts or redemption.
 
 ## Sign-in and local data
 
@@ -24,9 +33,10 @@ local usage history, but they cannot provide ChatGPT subscription limits.
 
 Spend history is calculated locally from the Codex `sessions` and `archived_sessions` logs. When Oh
 My Pi is authenticated to the same Codex account, TokenLedger OMP also reads its session JSONL files
-under `~/.omp/agent/sessions/**/*.jsonl`, combines both clients, and estimates their tokens at the current
-API list rate, except for the exclusions below. No `/stats` command or `stats.db`
-export is required. Assistant request usage and
+from the default directory and explicitly registered local sessions, including companion subagent
+logs. The separate pi client's Codex usage contributes only to daily totals. API list prices and
+credit rates are applied separately, subject to the exclusions below. No `/stats` command or
+`stats.db` export is required. Assistant request usage and
 `model_usage` entries include real subagent calls; parent `task` aggregate summaries are not added
 again. Parsed results are cached by file changes; a separate compact usage ledger preserves observed
 requests independently of their transcript files. Inherited fork records and archived copies are deduplicated.
@@ -53,9 +63,83 @@ parsed cache. Retained events stay with the account that first observed them; th
 the historical ownership of old logs. Server subscription quotas are fetched separately and are
 shared, so the quota is shown once instead of being added twice.
 
-The cycle allowance estimate divides complete combined local API-value spend by the server-reported
-used percentage. Partial estimates do not infer an allowance. It changes with model mix and is an
-estimate, not an OpenAI invoice or a cash balance.
+## 周订阅估算 / Weekly subscription estimate
+
+### 中文
+
+**进度不做归因调整。** 当前主周的基线是新鲜的服务端 `wham` 读数。`P` 是同一账号、同一重置周期
+共享的原始已用百分比，三个客户端不能相加。进度、节奏、历史百分比图只用 `P`，不改用估算分母。
+本机日志中的同周限额观测可补充时间线，不能拿旧缓存冒充当前读数。重置时间的小幅漂移不另开一周；
+确认提前重置后另起周期，不跨重置计算跳升，也不继承上一周的扣除或耗尽时刻。
+
+**本机用量与 API 牌价分开。** `C` 是同账号 Codex 和 Oh My Pi 请求去重后的本机订阅用量估算，
+单位为 credits（`cr`）。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价
+或 `C`。当周有这类活动，`C` 就无法覆盖全部本机用量，因此不显示该周的整周估算 `Q`。
+周 API 牌价和 `C` 都只计算至该周首次可信的耗尽观测，恰好同一时刻的请求计入，
+之后的请求不计入。它们不是全周总消费；全周 Token、请求数及日／总消费仍保留后续用量。
+耗尽边界不能确定时不据此外推。计量和观测留在本机，不上传会话日志，不把对话正文或凭据存入用量账本。
+
+**如何判断疑似外部用量？** `E` 是共享额度中疑似来自本机以外的增量，单位为百分点，不代表已查明
+使用者或实际扣费。仅比较同一周期内相邻的可信观测。需要检查跳升区间及周边是否存在本机活动，
+包括在途请求；没有计价金额不等于没有活动。`G = 10 分钟` 是暂定的静默保护窗，不是服务器的延迟保证。
+观察尚未结束时先等待。未用不同刷新频率下的实测数据验证上报延迟和误判风险前，静默跳升只做
+**影子评估**，不从 `P` 实扣，`E`、分母和整周估算均未知。只有完成标定且证据充分，才可启用扣除；
+若能确认本周没有需要扣除的跳升，则 `E = 0`，不必等标定才能估算。
+
+**何时能看到整周额度？** 分母 `D = P − E`。只有 `C > 0`、订阅计价与本机覆盖都完整、
+`5 ≤ D ≤ P ≤ 100` 且无其他隐藏原因时，才显示 `Q = 100 × C / D`。门槛是扣除后的 **5 个百分点**，
+不是 5 cr。例：`C = 50 cr`、`P = 10`、`E = 0`，则 `Q = 500 cr`；订阅等值美元把 `C` 和 `Q`
+都除以 25，即 2 美元和 20 美元。它们不是 API 牌价、订阅账单或官方余额。
+
+冷启动时首次读数前的消耗无法拆分、本机与外部用量混合、读数或边界冲突、请求未结算、
+缺价、发现／读取／账号归属／去重或时间证据不全时，不从已知小计猜整周额度。
+未知不当零。当前周和每个历史周分别计算，切换 API／credits 不会改变同一周的订阅估算。
+旧快照缺少估算时仍可查看已有账期和用量，不套用当前周比例或旧 API 金额。
+
+### English
+
+**Progress stays unadjusted.** A fresh server `wham` response anchors the current main week.
+`P` is the raw shared percentage used by one account in one reset cycle. Never sum the clients'
+percentages. Progress, pacing and percentage charts use `P`, not the estimation denominator.
+Local observations can fill in the timeline, but a cached reading is not a current baseline.
+Small reset-time shifts do not start a week. A confirmed early reset does: no jump, deduction
+or exhaustion cutoff carries across that boundary.
+
+**Separate usage from API prices.** `C` estimates local subscription usage in credits (`cr`)
+from deduplicated same-account Codex and Oh My Pi requests. Codex usage from the separate pi client
+counts only toward daily totals, not five-hour or weekly API values or `C`. Any such activity in a
+week leaves local coverage incomplete, so that week's projection `Q` is withheld.
+Both `C` and the weekly API list-price subtotal include requests through the first reliable exhaustion
+observation, including the instant itself. Neither is a full-week bill. Later requests still contribute to cycle tokens,
+request counts and daily/overall consumption. An ambiguous cutoff prevents extrapolation.
+Metering and observations stay local. Session logs are not uploaded; the usage ledger contains
+neither conversation text nor credentials.
+
+**Attribution is uncertain.** `E` is the suspected external increase in percentage points, not a
+confirmed charge or identification of another user. Only adjacent reliable readings within the same
+week can establish a jump. Check the interval and surrounding time for local activity, including
+in-flight requests. Zero cost does not imply inactivity. The provisional guard window `G = 10 minutes`
+is not a server latency guarantee. An unfinished observation stays pending. Until measured reporting
+lag and false positives have been evaluated at multiple refresh rates, quiet jumps run in **shadow
+mode** only: nothing is subtracted from `P`, and `E`, the denominator and the weekly estimate remain
+unknown. Deductions require calibration and sufficient evidence. A week with no qualifying jump
+can still use `E = 0` when the evidence rules out a deduction.
+
+**When is a full allowance shown?** The denominator is `D = P − E`. The estimate `Q = 100 × C / D`
+requires `C > 0`, complete subscription pricing and local coverage, `5 ≤ D ≤ P ≤ 100` and no other
+reason to withhold it. The minimum is **5 percentage points after deductions**, not 5 cr.
+For example, `C = 50 cr`, `P = 10` and `E = 0` yield `Q = 500 cr`. Divide both `C` and `Q` by 25
+for subscription-equivalent USD ($2 and $20), not API list value, a subscription invoice or an
+official balance.
+
+Unattributed usage before the first reading at cold start, inseparable mixed activity, conflicting
+readings or boundaries, pending requests, missing prices and gaps in discovery, reads, account
+matching, deduplication or timing all prevent extrapolation. Unknown is not zero. Each current or
+historical week has its own subscription estimate, identical in API and credit modes. Older snapshots
+without one retain their cycles and usage; neither today's percentage nor an old API amount fills the gap.
+
+## Weekly history and model details
+
 Hover the weekly API-value or Codex-credit row to see reset-cycle history. Hover, focus, or click a
 cycle's Token count to open its complete four-column model table: model, Token usage and cycle
 Token share, consumption and cycle cost share, and deduplicated requests with valid usage. Models
@@ -73,10 +157,9 @@ enter the vertically scrollable table and Escape to close it and return focus to
 Selecting another cycle replaces it. A recovered `Unattributed` balance has an unknown request
 count and incomplete cost; it is not treated as zero cost or as one reconstructed request.
 
-Cycle boundaries come from the reset times saved by Oh My Pi, so a banked reset starts a new window
-instead of being forced into a calendar week. TokenLedger OMP preserves those reconstructed cycles
-in its account-scoped database. It does not guess whether a reset was automatic, global, or banked,
-and does not upload local records or credentials.
+Cycle boundaries follow observed reset times, including matching Oh My Pi anchors, rather than
+calendar weeks. TokenLedger OMP preserves reconstructed cycles in its account-scoped database.
+It does not guess whether a reset was automatic, global or banked.
 
 ## API USD and Codex credits
 
@@ -158,11 +241,13 @@ Producer costs prove speed, not what to charge. Display estimates use their inde
 Some retained requests can recover speed from sufficient producer evidence even without the
 source file. Missing, contradictory, or ambiguous evidence stays unknown.
 
-OMP 19.4.11 and 19.5.1 omit the service tier on some completed GPT-6.3 Astra recap and title-fork
-requests. For original Codex Responses records with complete matching token counts and an
-empty price calculation, the explicit zero premium-request counter identifies Standard.
-A missing counter, conflicting tier, or inherited fork copy cannot establish this rate.
-A refresh reuses unaffected 0.5.20 caches and rereads available logs with these missing tiers.
+GPT-6.3 Astra auxiliary `model_usage` requests, including job captions and widgets, may omit
+the tier. Standard requires an original `openai-codex` / `openai-codex-responses` completion
+(`stop`, `toolUse` or `length`), an explicit `premiumRequests: 0`, complete token buckets matching
+a positive total and consistent cost buckets. Recorded cost may be zero or positive; it is not
+the displayed estimate. Invalid or conflicting tiers, nonstandard branch settings and inherited or
+unverified fork copies block recovery. Refresh rereads available affected logs. Without the
+source, retained tokens survive but missing evidence cannot be invented; pricing stays partial.
 
 Codex's own legacy log format defaults to Standard when no speed is recorded. OMP and pi do not
 inherit that default. For pi Codex requests, only explicit, valid request speed and matching token
@@ -195,8 +280,8 @@ with the reported total, that total is preserved but the estimate remains incomp
 display modes, even with explicit speed. A zero total with nonzero buckets also stays incomplete;
 empty cancelled replies do not affect the estimate. Malformed orchestration likewise cannot
 establish speed or cost outside the explicit memory exclusion.
-Estimates cover locally available Codex and same-account Oh My Pi logs, not unrecorded cloud
-activity or actual billed credit deductions.
+Cycle estimates cover locally available Codex and same-account Oh My Pi logs, not unrecorded
+cloud activity or actual billed credit deductions.
 
 Other unpriced requests retain tokens in daily, model, folded Other and cycle views. Known-cost subtotals
 are marked **partial** in API USD, credits and screenshots; fully unpriced amounts are unavailable,
@@ -234,7 +319,7 @@ An anchor inside an open snapshot's covered range cannot safely split its old ag
 the original boundary is kept and that cycle stays partial rather than inventing a split.
 An anchor after the coverage cutoff can close the old cycle and start a new one. The current
 weekly row and its history entry share the recovered tokens, completeness and live server
-percentage. Partial cycles never extrapolate a full monetary quota from a known-cost subtotal.
+percentage. A partial subscription subtotal never yields a weekly allowance.
 
 The main weekly quota retains the earliest observed exhaustion time per account and cycle in
 storage-only `_exhaustedAt`. Evidence comes from a live main-week response observed at 100% used
@@ -249,7 +334,7 @@ monetary quota extrapolation is excluded in both API USD and credits. Requests a
 observation time remain included. Unknown prices only make the subscription subtotal partial
 when they belong before or at the cutoff; genuinely missing historical facts remain partial.
 Daily/total consumption and raw retained facts are unchanged, as is the main five-hour window.
-New weekly cycles do not inherit the old cutoff. No additional UI marker is added.
+New weekly cycles do not inherit the old cutoff.
 If conflicting retained boundaries leave no authoritative current-week match, an unfiltered
 temporary subtotal cannot replace a cycle with exhaustion evidence; the current row stays
 unavailable rather than reintroducing extra-allowance costs. Stored history and its tokens remain.

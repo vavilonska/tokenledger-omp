@@ -26,7 +26,7 @@ pub(super) fn equivalent_usd_at(
     tokens: TokenBreakdown,
     timestamp: Option<DateTime<Utc>>,
 ) -> Option<f64> {
-    let canonical = pricing.supplement.canonical_name(model).unwrap_or(model);
+    let canonical = pricing.canonical(model);
     let (base, speed) = if let Some(base) = canonical.strip_suffix("-ultrafast") {
         (
             base,

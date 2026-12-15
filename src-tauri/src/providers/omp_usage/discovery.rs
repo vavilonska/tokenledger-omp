@@ -459,6 +459,16 @@ struct Opened {
     path: PathBuf,
 }
 
+pub(super) fn missing_directory(path: &Path) -> io::Result<bool> {
+    let Some(path) = local_absolute_path(path) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        platform::open(&path, Kind::Directory)?,
+        LocalState::Missing
+    ))
+}
+
 pub(super) fn local_directory(path: &Path) -> io::Result<Option<PathBuf>> {
     let Some(path) = local_absolute_path(path) else {
         return Ok(None);
@@ -500,7 +510,18 @@ impl DiscoveryReads {
     }
 
     fn directory(&mut self, path: &Path) -> Option<PathBuf> {
-        self.read(local_directory(path)).flatten()
+        let Some(path) = local_absolute_path(path) else {
+            self.incomplete = true;
+            return None;
+        };
+        match self.read(platform::open(&path, Kind::Directory))? {
+            LocalState::Present(opened) => Some(opened.path),
+            LocalState::Missing => None,
+            LocalState::Rejected => {
+                self.incomplete = true;
+                None
+            }
+        }
     }
 
     fn walk(

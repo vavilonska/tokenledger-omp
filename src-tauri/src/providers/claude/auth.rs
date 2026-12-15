@@ -9,14 +9,14 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{
-    hashing::sha256_hex,
+    hashing::{hex_digest, sha256_hex},
     providers::credential_store::{read_generic_password, write_generic_password},
 };
 
 use super::ClaudeError;
 
 const DEFAULT_API_BASE: &str = "https://api.anthropic.com";
-const DEFAULT_REFRESH_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const DEFAULT_REFRESH_BASE: &str = "https://platform.claude.com";
 const DEFAULT_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const NON_PROD_CLIENT_ID: &str = "22422756-60c9-4084-8eb7-27705fd5cf9a";
 
@@ -85,6 +85,39 @@ impl ClaudeCredentialGeneration {
                 })
                 .collect(),
         }
+    }
+
+    pub(super) fn cache_key(
+        &self,
+        credential: &ClaudeCredential,
+        provider_id: &str,
+        identity: &str,
+    ) -> String {
+        let mut digest = Sha256::new();
+        update_text(&mut digest, provider_id);
+        update_text(&mut digest, identity);
+        digest.update((self.entries.len() as u64).to_le_bytes());
+        for entry in &self.entries {
+            // Mark the active position even if two stores contain the same token pair.
+            digest.update([u8::from(entry.source == credential.source)]);
+            match &entry.source {
+                CredentialSource::File(path) => {
+                    digest.update([0]);
+                    let bytes = path.as_os_str().as_encoded_bytes();
+                    digest.update((bytes.len() as u64).to_le_bytes());
+                    digest.update(bytes);
+                }
+                CredentialSource::Keychain { service, account } => {
+                    digest.update([1]);
+                    update_text(&mut digest, service);
+                    update_text(&mut digest, account);
+                }
+                CredentialSource::Environment => digest.update([2]),
+            }
+            digest.update(entry.oauth_fingerprint);
+        }
+        digest.update(credential.fingerprint());
+        hex_digest(&digest.finalize())
     }
 
     pub fn replacing(&self, credential: &ClaudeCredential) -> Option<Self> {
@@ -401,63 +434,105 @@ fn load_candidates_with_environment(
 }
 
 pub fn oauth_config() -> Result<ClaudeOAuthConfig, ClaudeError> {
-    let (base, refresh_url, default_client_id, _) = resolved_oauth_settings();
-    let usage_url = format!("{base}/api/oauth/usage");
-    validate_http_url(&usage_url)?;
-    validate_http_url(&refresh_url)?;
-    Ok(ClaudeOAuthConfig {
-        usage_url,
-        refresh_url,
-        client_id: env_text("CLAUDE_CODE_OAUTH_CLIENT_ID").unwrap_or(default_client_id),
-    })
+    let (base, refresh_base, default_client_id, _) = resolved_oauth_settings();
+    ClaudeOAuthConfig::from_bases(
+        &base,
+        refresh_base,
+        env_text("CLAUDE_CODE_OAUTH_CLIENT_ID").unwrap_or_else(|| default_client_id.into()),
+    )
 }
 
-fn resolved_oauth_settings() -> (String, String, String, &'static str) {
+impl ClaudeOAuthConfig {
+    pub(super) fn from_bases(
+        base: &str,
+        refresh_base: Option<&str>,
+        client_id: String,
+    ) -> Result<Self, ClaudeError> {
+        let mut usage = parse_oauth_url(base.trim_end_matches('/'))?;
+        let mut refresh = match refresh_base {
+            Some(base) => parse_oauth_url(base.trim_end_matches('/'))?,
+            None => usage.clone(),
+        };
+        usage
+            .path_segments_mut()
+            .map_err(|_| ClaudeError::InvalidOAuthUrl)?
+            .pop_if_empty()
+            .extend(["api", "oauth", "usage"]);
+        refresh
+            .path_segments_mut()
+            .map_err(|_| ClaudeError::InvalidOAuthUrl)?
+            .pop_if_empty()
+            .extend(["v1", "oauth", "token"]);
+        Ok(Self {
+            usage_url: usage.into(),
+            refresh_url: refresh.into(),
+            client_id,
+        })
+    }
+}
+
+fn resolved_oauth_settings() -> (String, Option<&'static str>, &'static str, &'static str) {
     let mut base = DEFAULT_API_BASE.to_owned();
-    let mut refresh = DEFAULT_REFRESH_URL.to_owned();
-    let mut client_id = DEFAULT_CLIENT_ID.to_owned();
+    let mut refresh = Some(DEFAULT_REFRESH_BASE);
+    let mut client_id = DEFAULT_CLIENT_ID;
     let mut suffix = "";
     if env_text("USER_TYPE").as_deref() == Some("ant") && env_flag("USE_LOCAL_OAUTH") {
         base = env_text("CLAUDE_LOCAL_OAUTH_API_BASE")
-            .unwrap_or_else(|| "http://localhost:8000".into())
-            .trim_end_matches('/')
-            .to_owned();
-        refresh = format!("{base}/v1/oauth/token");
-        client_id = NON_PROD_CLIENT_ID.into();
+            .unwrap_or_else(|| "http://localhost:8000".into());
+        refresh = None;
+        client_id = NON_PROD_CLIENT_ID;
         suffix = "-local-oauth";
     } else if env_text("USER_TYPE").as_deref() == Some("ant") && env_flag("USE_STAGING_OAUTH") {
         base = "https://api-staging.anthropic.com".into();
-        refresh = "https://platform.staging.ant.dev/v1/oauth/token".into();
-        client_id = NON_PROD_CLIENT_ID.into();
+        refresh = Some("https://platform.staging.ant.dev");
+        client_id = NON_PROD_CLIENT_ID;
         suffix = "-staging-oauth";
     }
     if let Some(custom) = env_text("CLAUDE_CODE_CUSTOM_OAUTH_URL") {
-        base = custom.trim_end_matches('/').to_owned();
-        refresh = format!("{base}/v1/oauth/token");
+        base = custom;
+        refresh = None;
         suffix = "-custom-oauth";
     }
     (base, refresh, client_id, suffix)
 }
 
-fn validate_http_url(value: &str) -> Result<(), ClaudeError> {
+pub(crate) fn parse_oauth_url(value: &str) -> Result<reqwest::Url, ClaudeError> {
+    // The URL parser normalizes empty userinfo and can repair missing authority delimiters.
+    let (scheme, rest) = value
+        .split_once("://")
+        .ok_or(ClaudeError::InvalidOAuthUrl)?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return Err(ClaudeError::InvalidOAuthUrl);
+    }
     let url = reqwest::Url::parse(value).map_err(|_| ClaudeError::InvalidOAuthUrl)?;
     if !oauth_url_is_secure(&url) {
         return Err(ClaudeError::InvalidOAuthUrl);
     }
-    Ok(())
+    Ok(url)
 }
 
 pub(super) fn oauth_url_is_secure(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    url.scheme() == "https"
-        || (url.scheme() == "http"
-            && (host == "localhost"
-                || host == "[::1]"
-                || host
-                    .parse::<std::net::Ipv4Addr>()
-                    .is_ok_and(|address| address.is_loopback())))
+    url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https" || (url.scheme() == "http" && oauth_loopback(url)))
+}
+
+pub(super) fn oauth_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        matches!(host, "localhost" | "localhost." | "[::1]")
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
 }
 
 fn parse_candidate(
@@ -604,24 +679,78 @@ mod tests {
             "http://127.0.0.1:8000/v1/oauth/token",
             "http://[::1]:8000/v1/oauth/token",
         ] {
-            assert!(super::validate_http_url(url).is_ok(), "{url}");
+            assert!(super::parse_oauth_url(url).is_ok(), "{url}");
         }
         for url in [
             "http://oauth.example.invalid/api/oauth/usage",
             "http://oauth.example.invalid/v1/oauth/token",
             "http://localhost.example.invalid/v1/oauth/token",
-            "http://192.168.1.1/v1/oauth/token",
+            "http://192.0.2.1/v1/oauth/token",
             "http://[::2]/v1/oauth/token",
             "ftp://localhost/v1/oauth/token",
+            "https://@example.invalid",
+            "https://user@example.invalid",
+            "https://user:password@example.invalid",
+            "https://example.invalid/gateway?key=value",
+            "https://example.invalid/gateway?",
+            "https://example.invalid/gateway#fragment",
+            "https://example.invalid/gateway#",
+            "https:///example.invalid",
+            "https:example.invalid/path://other",
+            "https://",
             "not-a-url",
         ] {
             assert!(
                 matches!(
-                    super::validate_http_url(url),
+                    super::parse_oauth_url(url),
                     Err(ClaudeError::InvalidOAuthUrl)
                 ),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn usage_and_refresh_keep_gateway_prefixes_and_distinct_production_origins() {
+        let config = super::ClaudeOAuthConfig::from_bases(
+            "https://example.invalid/a%2Fb/gateway///",
+            None,
+            "client".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.usage_url,
+            "https://example.invalid/a%2Fb/gateway/api/oauth/usage"
+        );
+        assert_eq!(
+            config.refresh_url,
+            "https://example.invalid/a%2Fb/gateway/v1/oauth/token"
+        );
+        let config = super::ClaudeOAuthConfig::from_bases(
+            super::DEFAULT_API_BASE,
+            Some(super::DEFAULT_REFRESH_BASE),
+            super::DEFAULT_CLIENT_ID.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.usage_url,
+            "https://api.anthropic.com/api/oauth/usage"
+        );
+        assert_eq!(
+            config.refresh_url,
+            "https://platform.claude.com/v1/oauth/token"
+        );
+        for (usage, refresh) in [
+            ("https://example.invalid?q", None),
+            (
+                "https://example.invalid",
+                Some("https://user@example.invalid"),
+            ),
+        ] {
+            assert!(matches!(
+                super::ClaudeOAuthConfig::from_bases(usage, refresh, "client".into()),
+                Err(ClaudeError::InvalidOAuthUrl)
+            ));
         }
     }
 
@@ -799,6 +928,45 @@ mod tests {
         assert_eq!(
             replaced,
             ClaudeCredentialGeneration::from_candidates(&[rotated, keychain])
+        );
+    }
+
+    #[test]
+    fn cache_keys_partition_accounts_candidates_and_complete_login_generations() {
+        let file = ClaudeCredential {
+            oauth: ClaudeOAuth {
+                access_token: Some("synthetic-access".into()),
+                refresh_token: Some("synthetic-refresh".into()),
+                ..ClaudeOAuth::default()
+            },
+            source: CredentialSource::File("login.json".into()),
+            document: ClaudeCredentialsFile::default(),
+            inference_only: false,
+        };
+        let keychain = ClaudeCredential {
+            source: CredentialSource::Keychain {
+                service: "service".into(),
+                account: "account".into(),
+            },
+            ..file.clone()
+        };
+        let generation =
+            ClaudeCredentialGeneration::from_candidates(&[file.clone(), keychain.clone()]);
+        let key = generation.cache_key(&file, "card", "identity");
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(key, generation.cache_key(&file, "cardi", "dentity"));
+        assert_ne!(key, generation.cache_key(&file, "card", "other"));
+        assert_ne!(key, generation.cache_key(&keychain, "card", "identity"));
+        let mut changed = keychain;
+        changed.oauth.expires_at = Some(123.0);
+        let updated = generation.replacing(&changed).unwrap();
+        assert_ne!(key, updated.cache_key(&file, "card", "identity"));
+        changed.source = CredentialSource::File("other.json".into());
+        let moved = ClaudeCredentialGeneration::from_candidates(&[file.clone(), changed]);
+        assert_ne!(
+            updated.cache_key(&file, "card", "identity"),
+            moved.cache_key(&file, "card", "identity")
         );
     }
 

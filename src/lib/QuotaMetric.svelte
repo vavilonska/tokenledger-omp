@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { creditLimitReading } from './metricFormat';
   import {
     formatLimit,
     formatReset,
@@ -34,6 +35,7 @@
   }: Props = $props();
   const used = $derived(Math.min(100, Math.max(0, quota.usedPercent)));
   const remaining = $derived(Math.max(0, 100 - used));
+  const creditLimit = $derived(creditLimitReading(quota));
   const countUnit = $derived(quota.unit?.trim() || 'requests');
   const estimateNote = $derived(
     quota.sourceNote?.trim() || 'Estimated from local usage data and may differ from billed usage.',
@@ -143,11 +145,15 @@
           class="metric-estimate"
           data-tooltip={estimateNote}
           aria-label="Estimated quota"
-          role="img"><Icon name="about" size={11} strokeWidth={1.9} /></span
+          role="img"
         >
+          <Icon name="about" size={11} strokeWidth={1.9} />
+        </span>
       {/if}
     </h2>
-    {#if showPace}
+    {#if creditLimit}
+      <span class="metric-credit-limit">{creditLimit}</span>
+    {:else if showPace}
       {#if pace.severity === 'spent' || pace.severity === 'runningOut'}
         {#if pace.severity === 'runningOut' && paceLabel}
           <button
@@ -156,24 +162,26 @@
             data-tooltip={paceDetail ?? undefined}
             aria-label={paceLabel}
             onclick={onToggleReset}
-            ><span class="pace-warning__icon"
-              ><Icon name="flame-filled" size={11} strokeWidth={1.8} /></span
-            >{paceLabel}</button
           >
+            <span class="pace-warning__icon">
+              <Icon name="flame-filled" size={11} strokeWidth={1.8} />
+            </span>{paceLabel}
+          </button>
         {:else}
           <span
             class="pace-warning"
             data-tooltip={paceDetail ?? undefined}
             aria-label={pace.severity === 'spent' ? 'Limit reached' : 'Will reach limit'}
-            ><span class="pace-warning__icon"
-              ><Icon name="flame-filled" size={11} strokeWidth={1.8} /></span
-            >{paceLabel ?? ''}</span
           >
+            <span class="pace-warning__icon">
+              <Icon name="flame-filled" size={11} strokeWidth={1.8} />
+            </span>{paceLabel ?? ''}
+          </span>
         {/if}
       {:else if paceLabel}
-        <span data-tooltip={pace.severity === 'close' ? (paceDetail ?? undefined) : undefined}
-          >{paceLabel}</span
-        >
+        <span data-tooltip={pace.severity === 'close' ? (paceDetail ?? undefined) : undefined}>
+          {paceLabel}
+        </span>
       {/if}
     {/if}
   </div>
@@ -230,6 +238,12 @@
       font: inherit;
       font-size: 13px;
       line-height: 17px;
+    }
+
+    .metric__heading .metric-credit-limit {
+      overflow-wrap: anywhere;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
     }
 
     .metric__heading .metric-estimate {

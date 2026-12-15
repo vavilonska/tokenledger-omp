@@ -1,5 +1,43 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.23 Codex 订阅周额度（源码） / Weekly subscription estimates (source)
+
+- 当前周和历史周分别估算。API／credits 两种显示模式共用同一周的订阅估算，不再从 API 牌价外推。
+  本机同账号 Codex 和 Oh My Pi 的去重用量按 credits 估算为 `C`。独立客户端 pi 的 Codex 用量只计入
+  日汇总，不计入 Codex 5 小时／周 API 牌价或 `C`；有这类活动的周不显示整周估算 `Q`。`C` 与周 API 牌价小计均计至
+  首次可信的耗尽观测（含），不是全周总费用；后续请求仍计入 Token、请求数和总消费。
+- 新鲜的服务端 `wham` 读数提供当前周基线。进度、节奏和图表仍用原始共享已用百分比 `P`。
+  疑似外部增量 `E` 以百分点计。静默保护窗暂定 `G = 10 分钟`；在不同刷新频率下实测并验证
+  上报延迟与误判风险前，静默跳升仅作影子评估，不实扣，也不把未知 `E` 当零。确认无需扣除才用 `E = 0`。
+- 分母 `D = P − E` 至少为 **5 个百分点**。仅当 `C > 0`、`5 ≤ D ≤ P ≤ 100`、计价与覆盖完整且无其他
+  疑点时展示 `Q = 100 × C / D`。订阅等值美元将 `C` 和 `Q` 同除以 25，不是官方余额或 API 账单。
+  冷启动缺基线、混合用量无法拆分、观测冲突、仍在等待或耗尽边界存疑时隐藏整周估算。
+- 真正提前重置另起周期。旧快照缺估算仍保留已有账期和用量，不跨周补值。计量与观测留在本机，
+  不上传会话记录，账本不保存对话正文或凭据。详见 [Codex 估算规则](providers/codex.md)。
+
+Each current or historical week has one subscription estimate across API and credit modes.
+Local usage `C` uses deduplicated same-account Codex and Oh My Pi requests, not API list prices.
+Codex usage from the separate pi client counts only toward daily totals, not five-hour or weekly
+API values or `C`. Any such activity in a week prevents a projection `Q` for that cycle.
+Both `C` and the weekly API subtotal stop at the first reliable exhaustion observation, inclusive.
+Later requests still count toward tokens, requests and overall consumption.
+
+A fresh server `wham` reading anchors the current week. Progress, pacing and charts retain the raw
+shared percentage used `P`. Suspected external usage `E` is in percentage points. Quiet jumps use
+a provisional `G = 10 minutes` guard window in shadow mode. Deductions require measured reporting
+lag and false-positive assessment at multiple refresh rates. Until then a suspected jump leaves `E`
+unknown, not zero. A confirmed absence of deductions allows `E = 0`.
+
+The denominator `D = P − E` must reach **5 percentage points**. `Q = 100 × C / D` requires `C > 0`,
+`5 ≤ D ≤ P ≤ 100`, complete pricing and coverage, and no unresolved uncertainty. Divide both `C` and
+`Q` by 25 for subscription-equivalent USD, not an official balance or API bill. A cold start without a
+baseline, inseparable mixed usage, conflicts, pending evidence or an uncertain exhaustion boundary
+withholds the weekly projection.
+
+Confirmed early resets start new cycles. Older snapshots keep their cycles and usage without borrowing
+estimates from another week. Metering and observations stay local. Session logs are not uploaded;
+the ledger stores neither conversation text nor credentials. See the [Codex guide](providers/codex.md).
+
 ## 0.5.22 Windows 启动与托盘恢复 / Windows startup and tray recovery
 
 - 从开始菜单或桌面快捷方式首次启动就显示面板。再次点击会唤回同一窗口。托盘模式下，登录自启仍在后台运行。
@@ -122,7 +160,7 @@ The unsigned Windows x64 NSIS installer was built locally and was not installed:
   assistant 分支档位。
 - 解析缓存 10→11：普通刷新重解析有源 JSONL，沿用原请求键、账号归属与薄账本 schema，
   不重复累计 tokens。已恢复的档位在删除源文件后仍留存；升级前已删源的旧 unknown 不回填。
-  新回归用合成日志与临时 SQLite，不提交真实日志、私有回放、账号或账本。
+  新回归用合成日志与临时 SQLite，不提交真实日志、账号或账本。
 - 四处应用版本更新为 0.5.16。公开版应用标识、独立数据目录、设置及凭据隔离不变。
 
 ## 0.5.15 GPT-6.2 Astra and Sol
@@ -147,7 +185,7 @@ installer at 10,445,707 bytes with SHA-256
 ## 0.5.14 OMP Luna 辅助请求速度证据修复
 
 四处应用版本更新为 0.5.14。产品名、应用标识、独立数据库、设置、账号／事件身份
-与留存账本 schema 不变；不引入私有业务代码、数据或凭据。
+与留存账本 schema 不变。
 
 - 仅精确模型 `gpt-6-luna` 使用 OMP 18.18.6 已核实的 producer 标准费用：
   每百万 tokens 输入 $0.1、输出 $0.5、缓存读取 $0.01、普通写缓存 $0。
@@ -214,7 +252,7 @@ GitHub 在推送时报告默认分支有 13 项依赖告警（1 critical、5 hig
 ## 0.5.13 OMP Terra 辅助请求速度证据修复
 
 四处应用版本更新为 0.5.13。产品名、应用标识、独立数据库、账号／事件身份、
-留存账本 schema 均不变；不修改 OMP、配置、凭据或用户账本，不引入私有业务代码。
+留存账本 schema 均不变；不修改 OMP、配置、凭据或用户账本。
 
 - 冻结本机 OMP 18.13.2 `models.db` catalog 与内嵌费用计算已核实的 producer 规则，
   仅精确模型 `gpt-6.1-terra`：每百万 tokens 输入 $1、输出 $5、缓存读取 $0.05、
@@ -252,7 +290,7 @@ GitHub 在推送时报告默认分支有 13 项依赖告警（1 critical、5 hig
 ## 0.5.12 GPT-6.1 Terra 与计价核对
 
 四处应用版本更新为 0.5.12，包括 Cargo.lock 的应用条目。保留 TokenLedger OMP 产品名、
-应用标识、独立数据库与凭据目录，不引入私有业务适配器、数据或凭据。
+应用标识、独立数据库与凭据目录。
 
 - Terra canonical `gpt-6.1-terra` 覆盖 `openai/`／`openai-codex/`、日期、官方
   none／low／medium／high／xhigh／max 推理后缀和 Fast 的两种后缀顺序。
@@ -322,7 +360,7 @@ Codex／OMP 正式源发现及 OMP 同账号校验，使用完全隔离的合成
 | 首行再加一条 Terra Ultrafast 110 tokens                            | 564111 | 1.3130002 |        0.8178001 | partial；保留已知金额，Terra 不列为未知模型                                  |
 | OMP 显式 priority、缺速度、真正未知模型各 110 tokens               |    330 |    0.0003 |           0.0003 | partial；只计显式 Fast，缺速度不猜，unknownModels 仅含 `missing-terra-model` |
 
-OMP 模型明细保留 `Oh My Pi` 来源。上述无写／写缓存两组也与私有版相同输入的实际扫描结果一致。
+OMP 模型明细保留 `Oh My Pi` 来源。
 临时 example 初始直接启动缺动态库，补其 GNU debug 根目录的 `WebView2Loader.dll`
 及 Rust sysroot 运行库搜索路径后闭环；没有改生产源码或全局环境。临时 example 源码已移除。
 去敏命令退出、完整 DTO 和日志仅在本地留存。
@@ -377,8 +415,8 @@ event/cycle 键、token 总量及首次观察账号保持不变。新增入账�
 
 ## 0.5.10 滚动周期图与用量明细（源码验收）
 
-四处应用版本一致为 0.5.10；保留 TokenLedger OMP 独立产品、数据与凭据边界，不引入
-私有业务适配器。本次仍为源码交付，不新建 tag／Release、公开安装包或本机安装；
+四处应用版本一致为 0.5.10；保留 TokenLedger OMP 独立产品、数据与凭据边界。
+本次仍为源码交付，不新建 tag／Release、公开安装包或本机安装；
 已有 v0.5.8 下载与历史资产不变。此处不提前声明源码已推送。
 
 - 双图始终只取最近 6 个真实周期，升序、最新在右；不足 6 个不补点。取消分页，
@@ -429,7 +467,7 @@ DTO，不访问 Tauri、真实账号或数据库。两版分别验证 31→32 �
 
 ## 0.5.9 计价与持久账本修复（源码交付）
 
-四处应用版本更新为 0.5.9；保留独立产品、应用标识、数据库与凭据边界，不引入私有适配器。
+四处应用版本更新为 0.5.9；保留独立产品、应用标识、数据库与凭据边界。
 本次推送公开 main 源码，不新建 tag／Release 或公开安装包，也不在本机安装公开版；
 现有 v0.5.8 及其发布资产保持不变。
 
@@ -545,7 +583,7 @@ tag 精确指向该提交，Release 包含上述安装包与校验文件。
   Cursor／Grok 保持原先缺价事件不纳入 Token 总数的规则，缓存也不额外纳入这些事件。
 - 缓存完整性与价格／速度完整性独立。缺桶、旧留存缺证据或零分母显示未知；已知零读取且有输入显示 0%。
   有源日志通过 parser schema 刷新补充证据；源已删除的旧事件不能从默认零恢复真实缓存率。
-- DTO 增加可空 `cacheReadTokens`／`promptTokens`；不改变金额、Token、请求、账号隔离及私有适配器边界。
+- DTO 增加可空 `cacheReadTokens`／`promptTokens`；不改变金额、Token、请求或账号隔离。
   中英文沿既有本地化机制，浮层保持窄窗限宽、滚动及悬浮交互。
 
 Cursor／Grok 凭据安全优先：仅 Cursor 本地 SQLite 凭据自动续期，条件写回保护刷新期间的账号切换和退出。
@@ -865,7 +903,7 @@ these tests on this toolchain; this does not claim a reproduced optimizer miscom
 
 运行 `corepack pnpm build:installer`，产物位于 `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/`。发布前核对版本、前后端契约、类型检查、相关测试和文件哈希。
 
-原私有仓库、历史、数据和安装程序不进入公开仓库。公开版应用、数据库、凭据与自动启动标识独立，不自动迁移。
+应用、数据库、凭据与自动启动标识独立，不自动迁移。
 
 签名更新源尚未配置，updater key 和 endpoints 为空。通过 Releases 手动下载，不使用 OpenQuota 的二进制更新源或密钥。本次 Windows 安装包未做 Authenticode 签名。
 
@@ -877,7 +915,7 @@ Published at https://github.com/vavilonska/tokenledger-omp. Initial public versi
 
 Run `corepack pnpm build:installer`; output is under `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/`. Check versions, frontend/backend contracts, types, relevant tests and hashes before publishing.
 
-The private repository, history, data and installers are excluded. Application, database, credential and autostart identities are independent; no automatic migration is performed.
+Application, database, credential and autostart identities are independent; no automatic migration is performed.
 
 Signed updates are unconfigured; updater key/endpoints are empty. Download manually from Releases, never through OpenQuota's binary feed or key. This Windows package is not Authenticode-signed.
 
@@ -901,10 +939,10 @@ Validation: the real `cargo test --all-targets --locked` run passed all 564 Rust
 
 - 前端：223 项用例覆盖通过；Svelte 0 错误／0 警告；ESLint／Prettier 和前后端契约检查通过。
 - Rust：Clippy 通过；隔离的生产源码核心测试 113 项通过，涵盖 OMP 账号匹配、去重、周重置锚点、API／credits 定价和周期汇总。
-- Windows：NSIS 构建成功；发布 EXE 在独立测试配置中成功初始化托盘和应用。未安装覆盖原私有版，未新增人工 UI 验收。
+- Windows：NSIS 构建成功；发布 EXE 在独立测试配置中成功初始化托盘和应用。未覆盖已有安装，未新增人工 UI 验收。
 - 限制：完整桌面 Rust 测试程序编译成功但启动报 `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`，未记为通过；隔离核心测试不替代整个桌面套件。
 
 - Frontend: 223 cases covered and passing; Svelte 0 errors/warnings; ESLint/Prettier and frontend/backend contracts passed.
 - Rust: Clippy passed; 113 isolated production-source core tests passed, covering OMP account matching, deduplication, weekly anchors, API/credit pricing and cycle aggregation.
-- Windows: NSIS built; the release EXE initialized its tray and application under a separate test profile. The private edition was not replaced and no new manual UI acceptance was performed.
+- Windows: NSIS built; the release EXE initialized its tray and application under a separate test profile. Existing installations were not replaced and no new manual UI acceptance was performed.
 - Limitation: the full desktop Rust test executable compiled but could not start (`0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`); it is not reported as passing. Core tests do not replace the full desktop suite.

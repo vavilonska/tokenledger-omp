@@ -15,6 +15,7 @@ export function isQuotaResetElapsed(resetsAt: string | null, now: number) {
 }
 
 export function projectPace(window: QuotaWindow, now: number): PaceProjection {
+  if (window.id === 'creditLimit' && window.periodSeconds === 0) return level();
   const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
   if (reset <= now) return level();
   const used = clamp(window.usedPercent, 0, 100);

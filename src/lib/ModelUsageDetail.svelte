@@ -102,17 +102,17 @@
       <div class="model-usage-row">
         <div class="model-usage-primary">
           <strong title={model.model}>{model.model}</strong>
-          <span title={costTooltip(model.costUsd, credits)}
-            >{model.costUsd === null ? '—' : costReading(model.costUsd, credits)}{model.costUsd !==
+          <span title={costTooltip(model.costUsd, credits)}>
+            {model.costUsd === null ? '—' : costReading(model.costUsd, credits)}{model.costUsd !==
               null && !estimateComplete
               ? ' partial'
-              : ''}</span
-          >
+              : ''}
+          </span>
         </div>
         <div class="model-usage-secondary">
-          <span>{percents[index]}%</span><span
-            >{formatMetricValue(model.totalTokens, 'count', 'row', 'tokens')}</span
-          >
+          <span>{percents[index]}%</span><span>
+            {formatMetricValue(model.totalTokens, 'count', 'row', 'tokens')}
+          </span>
         </div>
         <div class="model-usage-cache" title={cacheRateTitle}>
           <span>Cache rate</span><span>{cacheRate(model.cacheReadTokens, model.promptTokens)}</span>
@@ -126,18 +126,18 @@
               <div>
                 <span title={variant.model}>{variant.model}</span>
                 <span>{formatMetricValue(variant.totalTokens, 'count', 'row', 'tokens')}</span>
-                <span title={costTooltip(variant.costUsd, credits)}
-                  >{variant.costUsd === null
+                <span title={costTooltip(variant.costUsd, credits)}>
+                  {variant.costUsd === null
                     ? '—'
                     : costReading(variant.costUsd, credits)}{variant.costUsd !== null &&
                   !estimateComplete
                     ? ' partial'
-                    : ''}</span
-                >
+                    : ''}
+                </span>
                 <div class="model-usage-variant-cache" title={cacheRateTitle}>
-                  <span>Cache rate</span><span
-                    >{cacheRate(variant.cacheReadTokens, variant.promptTokens)}</span
-                  >
+                  <span>Cache rate</span><span>
+                    {cacheRate(variant.cacheReadTokens, variant.promptTokens)}
+                  </span>
                 </div>
               </div>
             {/each}

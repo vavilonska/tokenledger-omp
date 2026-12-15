@@ -1,6 +1,7 @@
 <script lang="ts">
   import { usageSourceNote, type ProviderCatalogIndex } from './metrics';
   import { creditHistory, usagePeriod, usagePeriodLabel } from './costDisplay';
+  import { supportsCodexCredits } from './providerIconPaths';
   import QuotaHistoryTrigger from './QuotaHistoryTrigger.svelte';
   import QuotaMetric from './QuotaMetric.svelte';
   import StatusMetric from './StatusMetric.svelte';
@@ -29,9 +30,8 @@
     catalog,
     onSettingsChange,
   }: Props = $props();
-  const credits = $derived(
-    snapshot.usage.creditUsage != null && settings.costDisplay === 'codexCredits',
-  );
+  const codex = $derived(supportsCodexCredits(snapshot.providerId));
+  const credits = $derived(codex && settings.costDisplay === 'codexCredits');
   const usage = $derived(credits ? creditHistory(snapshot.usage) : snapshot.usage);
   const definition = $derived(catalog.metric(layout.id));
   const quota = $derived(catalog.currentQuota(snapshot, definition, now));
@@ -44,20 +44,39 @@
     (definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue') &&
       definition.source.sessionWindow,
   );
+  const windowExpired = $derived(
+    definition?.source.kind === 'usage' &&
+      catalog.usageWindowExpired(snapshot, definition.source.period, now),
+  );
   const period = $derived.by(() => {
-    if (definition?.source.kind !== 'usage') return null;
+    if (definition?.source.kind !== 'usage' || windowExpired) return null;
     return usagePeriod(usage, definition.source.period);
   });
   const usageLabel = $derived(
     definition?.source.kind === 'usage'
-      ? usagePeriodLabel(definition.label, definition.source.period, credits)
+      ? usagePeriodLabel(definition.label, definition.source.period, credits, period)
       : (definition?.label ?? ''),
   );
-  const cycles = $derived(
-    definition?.source.kind === 'usage' && definition.source.period === 'weeklyCycle'
-      ? (usage.weeklyCycles ?? [])
-      : [],
+  const cycles = $derived.by(() => {
+    if (definition?.source.kind !== 'usage' || definition.source.period !== 'weeklyCycle')
+      return [];
+    const windows = usage.weeklyCycles ?? [];
+    return windowExpired ? windows.filter((cycle) => cycle.endedAt != null) : windows;
+  });
+  const localOnly = $derived(
+    usage.observedResetWindows != null &&
+      definition?.source.kind === 'usage' &&
+      (definition.source.period === 'sessionCycle' || definition.source.period === 'weeklyCycle'),
   );
+  const emptyCycleNote = $derived.by(() => {
+    if (!localOnly || period || definition?.source.kind !== 'usage') return undefined;
+    const anchors = usage.observedResetWindows;
+    const observed =
+      definition.source.period === 'sessionCycle' ? anchors?.session : anchors?.weekly;
+    return observed && !windowExpired
+      ? 'No local usage was observed in this window.'
+      : 'An observed reset time is required for this window.';
+  });
   const valueMetric = $derived.by(() => {
     const source = definition?.source;
     if (source?.kind !== 'value' && source?.kind !== 'quotaOrValue') return null;
@@ -68,7 +87,7 @@
     if (source?.kind !== 'status') return null;
     return snapshot.statusMetrics.find((item) => item.id === source.sourceId) ?? null;
   });
-  const resolvedUsageSourceNote = $derived(usageSourceNote(catalog, snapshot));
+  const resolvedUsageSourceNote = $derived(usageSourceNote(catalog, snapshot, usage));
 </script>
 
 {#if (definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue') && quota}
@@ -121,7 +140,15 @@
 {:else if definition?.source.kind === 'status'}
   <StatusMetric label={definition.label} metric={statusMetric} />
 {:else if definition?.source.kind === 'usage'}
-  <UsageMetric label={usageLabel} {period} {cycles} {credits} />
+  <UsageMetric
+    label={usageLabel}
+    {period}
+    {cycles}
+    {credits}
+    allowLegacyQuota={!codex || definition.source.period === 'sessionCycle'}
+    {localOnly}
+    {emptyCycleNote}
+  />
 {/if}
 
 {#if definition && quotaHistory?.length}

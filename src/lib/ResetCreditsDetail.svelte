@@ -197,23 +197,26 @@
                   aria-describedby={`reset-confirm-message-${index}`}
                 >
                   <strong id={`reset-confirm-title-${index}`}>Use this reset?</strong>
-                  <span id={`reset-confirm-message-${index}`}
-                    >Immediately reset your usage limits. This can't be undone.</span
-                  >
+                  <span id={`reset-confirm-message-${index}`}>
+                    Immediately reset your usage limits. This can't be undone.
+                  </span>
                   <div>
                     <button
                       class="reset-confirm-primary"
                       type="button"
                       disabled={pendingExpiry !== null}
                       onclick={() => confirmClaim(entry.expiry)}
-                      >{pendingExpiry === entry.expiry ? 'Resetting…' : 'Use reset'}</button
                     >
+                      {pendingExpiry === entry.expiry ? 'Resetting…' : 'Use reset'}
+                    </button>
                     <button
                       bind:this={cancelButton}
                       type="button"
                       disabled={pendingExpiry !== null}
-                      onclick={() => void cancelClaim()}>Cancel</button
+                      onclick={() => void cancelClaim()}
                     >
+                      Cancel
+                    </button>
                   </div>
                 </div>
               {:else}
@@ -227,8 +230,10 @@
                       data-reset-trigger={index}
                       aria-label={`Use reset expiring ${entry.exact}`}
                       disabled={pendingExpiry !== null}
-                      onclick={() => void beginClaim(entry.expiry, index)}>Use</button
+                      onclick={() => void beginClaim(entry.expiry, index)}
                     >
+                      Use
+                    </button>
                   </div>
                 </div>
               {/if}

@@ -93,11 +93,11 @@
       {#if detailVisible}
         <aside class="trend-detail" onmouseenter={revealDetail} onmouseleave={concealDetail}>
           <header>
-            <strong>Usage Trend</strong><span
-              >{hoveredDate
+            <strong>Usage Trend</strong><span>
+              {hoveredDate
                 ? `${dayLabel(highlightedPoint.date)} · ${compact(highlightedPoint.tokens)} tokens`
-                : `peak ${compact(peak.tokens)} tokens`}</span
-            >
+                : `peak ${compact(peak.tokens)} tokens`}
+            </span>
           </header>
           <div
             class="trend-detail__bars"
@@ -114,9 +114,9 @@
             {/each}
           </div>
           <div class="trend-detail__axis">
-            <span>{dayLabel(points[0]?.date ?? '')}</span><span
-              >{dayLabel(points.at(-1)?.date ?? '')}</span
-            >
+            <span>{dayLabel(points[0]?.date ?? '')}</span><span>
+              {dayLabel(points.at(-1)?.date ?? '')}
+            </span>
           </div>
           <small class="trend-detail__source">{sourceNote}</small>
         </aside>

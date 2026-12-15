@@ -1,3 +1,4 @@
+import { supportsCodexCredits } from './providerIconPaths';
 import type { AppSettings, UsageHistory, UsagePeriod } from './types';
 
 export interface SpendProvider {
@@ -12,6 +13,7 @@ export interface SpendSlice {
 }
 
 export interface SpendProjection {
+  credits: boolean;
   slices: SpendSlice[];
   centerValue: number | null;
   totalTokens: number;
@@ -46,26 +48,37 @@ export function projectSpend(
   providers: SpendProvider[],
   periodSelection: AppSettings['totalSpendPeriod'],
   metric: AppSettings['totalSpendMetric'],
+  display: AppSettings['costDisplay'] = 'apiUsd',
 ): SpendProjection {
-  const periods = providers
-    .map((provider) => selectedPeriod(provider.usage, periodSelection))
-    .filter((period): period is UsagePeriod => period !== null);
-  const totalTokens = periods.reduce((sum, period) => sum + period.tokens, 0);
-  const estimateComplete = periods.every(
-    (period) =>
-      period.estimateComplete && (period.tokens === 0 || isKnownCost(period.estimatedCostUsd)),
-  );
-  const slices = providers
-    .flatMap((provider) => {
-      const period = selectedPeriod(provider.usage, periodSelection);
-      if (!period) return [];
-      const value = valueFor(period, metric);
-      return value === null ? [] : [{ id: provider.id, value, period }];
-    })
-    .sort((left, right) => right.value - left.value || left.id.localeCompare(right.id));
+  const credits = display === 'codexCredits' && metric !== 'tokens';
+  const slices: SpendSlice[] = [];
+  let totalTokens = 0;
+  let estimateComplete = true;
+  for (const { id, usage } of providers) {
+    if (credits && !supportsCodexCredits(id)) continue;
+    const history = credits ? usage.creditUsage : usage;
+    const period = history && selectedPeriod(history, periodSelection);
+    if (!period) {
+      if (credits && selectedPeriod(usage, periodSelection)) estimateComplete = false;
+      continue;
+    }
+    totalTokens += period.tokens;
+    if (!period.estimateComplete || (period.tokens > 0 && !isKnownCost(period.estimatedCostUsd)))
+      estimateComplete = false;
+    const value = valueFor(period, metric);
+    if (value !== null) slices.push({ id, value, period });
+  }
+  slices.sort((left, right) => right.value - left.value || left.id.localeCompare(right.id));
 
   if (slices.length === 0) {
-    return { slices, centerValue: null, totalTokens, costEstimated: false, estimateComplete };
+    return {
+      credits,
+      slices,
+      centerValue: null,
+      totalTokens,
+      costEstimated: false,
+      estimateComplete,
+    };
   }
 
   const centerValue =
@@ -81,6 +94,7 @@ export function projectSpend(
       : slices.reduce((sum, slice) => sum + slice.value, 0);
 
   return {
+    credits,
     slices,
     centerValue,
     totalTokens,

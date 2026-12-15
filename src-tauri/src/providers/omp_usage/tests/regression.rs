@@ -1,4 +1,5 @@
 mod forks;
+mod metering;
 mod native_sessions;
 
 use chrono::{DateTime, Days, Local};
@@ -1585,6 +1586,96 @@ fn codex_62_schema_ten_refresh_reprices_auxiliary_calls_and_retains_tiers() {
                 );
                 assert_eq!(event.speed_evidence.is_some(), source_present);
             }
+        };
+        assert_refresh(&storage);
+        if source_present {
+            fs::remove_file(&source).unwrap();
+        }
+        drop(storage);
+        assert_refresh(&Storage::open(&database).unwrap());
+    }
+}
+
+#[test]
+fn codex_63_schema_fourteen_reprices_only_jobs_with_source_evidence() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 12, 3, 40, 0).unwrap();
+    let account = "account-a";
+    for (source_present, counter, unproven_speed) in [
+        (true, 0, false),
+        (false, 0, false),
+        (true, 1, false),
+        (true, 1, true),
+        (false, 0, true),
+    ] {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let database = home.join("cache.db");
+        let storage = Storage::open(&database).unwrap();
+        let job = json!({"type":"model_usage","id":"job","purpose":"job-widget",
+            "timestamp":"2026-12-12T03:35:00Z","provider":"openai-codex","model":"gpt-6.3-astra",
+            "api":"openai-codex-responses","stopReason":"toolUse",
+            "usage":{"input":300000,"output":1000,"cacheRead":10000,"cacheWrite":0,
+                "totalTokens":311000,"premiumRequests":counter,
+                "cost":{"input":0.3,"output":0.1,"cacheRead":0.01,"cacheWrite":0,"total":0.41}}});
+        write_session(home, "job.jsonl", &[job]);
+        let source = fs::canonicalize(home.join("agent/sessions/job.jsonl")).unwrap();
+        let mut old =
+            serde_json::to_value(parse_jsonl(&fs::read_to_string(&source).unwrap())).unwrap();
+        old[0]["speed"] = json!(unproven_speed.then_some("standard"));
+        old[0]["speed_evidence"] = Value::Null;
+        let key = entry_key(&old[0]).unwrap();
+        storage
+            .record_usage_events("omp", account, 1, old.as_array().unwrap(), entry_key)
+            .unwrap();
+        let fingerprint =
+            LogFileFingerprint::from_metadata(&fs::metadata(&source).unwrap()).unwrap();
+        storage
+            .save_log_events(
+                "omp",
+                &source,
+                fingerprint.size,
+                fingerprint.modified_nanos,
+                &json!({"schema_version":14,
+                    "identity_hash":crate::hashing::sha256_hex(account.as_bytes()),
+                    "events":old})
+                .to_string(),
+            )
+            .unwrap();
+        if !source_present {
+            fs::remove_file(&source).unwrap();
+        }
+
+        let priced = source_present && counter == 0;
+        let assert_refresh = |storage: &Storage| {
+            // The catalog is not the estimate. Only the API basis adds long-context pricing.
+            for (credits, expected) in [(false, 4.868), (true, 2.444)] {
+                let mut pricing = crate::pricing::test_bundled_pricing();
+                pricing.codex_credit_mode = credits;
+                let (outcome, histories) = source_scan_at(storage, home, account, &pricing, now);
+                let assert_cost = |cost: Option<f64>| {
+                    if priced {
+                        assert!((cost.unwrap() - expected).abs() < 1e-12);
+                    } else {
+                        assert_eq!(cost, None);
+                    }
+                };
+                assert_eq!(outcome.events.len(), 1);
+                assert_cost(outcome.events[0].cost);
+                for history in histories {
+                    let period = history.last_30_days.unwrap();
+                    assert_eq!(period.tokens, 311_000);
+                    assert_eq!(period.estimate_complete, priced);
+                    assert!(period.unknown_models.is_empty());
+                    assert_cost(period.estimated_cost_usd);
+                }
+            }
+            let facts: Vec<Value> = storage.load_usage_events("omp", account, 1).unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(entry_key(&facts[0]).unwrap(), key);
+            assert_eq!(
+                facts[0]["speed_evidence"],
+                json!(priced.then_some("codex63_premium_requests"))
+            );
         };
         assert_refresh(&storage);
         if source_present {

@@ -1,7 +1,8 @@
 # Antigravity 配额 / Antigravity quotas
 
-TokenLedger OMP 只显示 Antigravity 报告的 Gemini 与第三方模型共享配额，不统计会话历史、token 用量或费用。
-TokenLedger OMP shows only the shared Gemini and third-party quota pools reported by Antigravity, not conversation history, token usage, or costs.
+启用 Antigravity 卡后，默认读取这台设备的用量日志。额度百分比来自 Antigravity；Token 和 API 正价估算来自本机。两者不能证明属于同一账号，也不是云端用量总计或实际账单。
+
+Enabling the Antigravity card turns on local metering by default. Antigravity reports quota percentages; this device supplies token counts and API list-price estimates. These sources do not establish a common account, cloud-wide usage or a bill.
 
 | 指标 / Metric | 配额窗口 / Pool and window                                    |
 | ------------- | ------------------------------------------------------------- |
@@ -10,11 +11,29 @@ TokenLedger OMP shows only the shared Gemini and third-party quota pools reporte
 | Claude        | 第三方模型，滚动 5 小时 / third-party models, rolling 5 hours |
 | Claude Weekly | 第三方模型，每周 / third-party models, weekly                 |
 
+## 本机计量与估算 / Local metering and estimates
+
+仅检查用户主目录 `.gemini` 下 `antigravity`、`antigravity-ide` 和 `antigravity-cli` 的标准会话 `transcript.jsonl` 与同会话生成元数据。另纳入 pi 日志中提供商明确为 `google-antigravity` 的助手请求，不纳入其他 Gemini API 或 Gemini CLI 记录。原生日志路径不能经过符号链接或 Windows 重解析点。只提取时间、模型、计量桶和用于去重的标识摘要；不保存对话正文、工具参数或登录凭据。缺失模型只在同一步骤和用量唯一匹配时补全。已采集的计量事实保存在本机，移走日志不会清空历史。
+
+The native reader checks standard session `transcript.jsonl` files and matching generation metadata only under `antigravity`, `antigravity-ide` and `antigravity-cli` in the user's `.gemini` directory. It also counts pi assistant requests explicitly attributed to `google-antigravity`, not other Gemini API or Gemini CLI records. Native paths must not traverse symlinks or Windows reparse points. Only timestamps, model names, metering buckets and digests for deduplication are needed. Conversation text, tool arguments and sign-in credentials are not retained. A missing model is recovered only from a unique step and counter match. Moving logs does not erase previously collected local facts.
+
+原生日志与 pi 没有通用请求编号。时间相近且模型和计量证据无法排除重叠时，不重复加算 pi 副本，受影响的统计标为部分估算。两边可用的计量证据仍留在本机。
+
+Native logs and pi do not share a universal request ID. When nearby observations cannot be distinguished by model and counters, pi is not added a second time and the affected estimates are marked partial. Both sets of metering evidence remain local.
+
+**今天／昨天／最近 30 天**按本地自然日汇总。**5 小时／每周 API 正价**仅使用观测到重置时间的 Gemini 窗口。第三方模型不并入 Gemini，Argon 仅在有共享池证据的时段计入。完整、正数的本机 API 正价除以同窗口的正数已用比例，得到整窗 API 价值估算。例如 `$25 ÷ 25% ≈ $100` 表示整窗价值，不是剩余金额。多设备或切换账号会造成偏差。已用 0%、缺失观测、金额为零、计价不全或无法排除重复时不外推；不用本周比例填补旧周。周用量明细和下方两池观测历史是两种不同记录。
+
+**Today / Yesterday / Last 30 Days** use local calendar dates. **5h / Weekly API Value** uses only Gemini windows with an observed reset. Third-party models stay separate; Argon counts only where shared-pool membership is evidenced. Divide a positive, fully priced local API value by the positive share used in that same window. For example, `$25 ÷ 25% ≈ $100` estimates the whole window, not its remaining balance. Other devices or account switches can skew it. Zero or missing observations, zero cost, partial pricing or unresolved overlap do not support extrapolation. Current percentages never fill gaps in earlier weeks. Weekly usage details are separate from the two pools' quota histories below.
+
 ## 周配额历史 / Weekly quota history
 
 在 **Weekly** 或 **Claude Weekly** 配额行点击 **History**（历史），可查看该池已结束的周窗。历史保存在本机，显示 TokenLedger OMP 对每个窗口最后一次观测到的配额占用比例及观测时间。它不代表窗口结束时的最终占用，不是消费记录或实际账单；有历史也不代表当前配额可用。
 
 Choose **History** on the **Weekly** or **Claude Weekly** quota row to see completed weekly windows for that pool. History stays on this device and shows the last quota percentage that TokenLedger OMP observed for each window and when it saw it. It is not necessarily the percentage at the end of the window, a usage record, or a bill. History does not substitute for current quota.
+
+每池最多保留 16 周观测。读取用量不要求配置 statusline；配额来源均失败时，本机用量仍可显示，但不会用旧值补当前配额。应用不直接调用 Antigravity OAuth 或私有 RPC。
+
+Up to 16 weeks of observations are kept per pool. Local metering does not require a statusline setup. If both quota sources fail, local history can still appear, never as a substitute for current quotas. The app does not call Antigravity OAuth or private RPCs.
 
 ## 数据来源 / Sources
 

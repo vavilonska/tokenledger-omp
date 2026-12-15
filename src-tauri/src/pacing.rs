@@ -29,6 +29,9 @@ pub struct PaceProjection {
 
 pub fn project(window: &QuotaWindow, now: DateTime<Utc>) -> PaceProjection {
     let used = window.used_percent.clamp(0.0, 100.0);
+    if window.id == "creditLimit" && window.period_seconds == 0 {
+        return level_projection(used);
+    }
     if is_visibly_spent(window, used) {
         return PaceProjection {
             severity: PaceSeverity::Spent,
@@ -236,7 +239,10 @@ impl NotificationEvaluator {
             }) else {
                 continue;
             };
-            if !enabled.contains(metric_definition.id.as_str()) {
+            // A workspace allocation is read-only, including at the low-balance threshold.
+            if metric_definition.id == "codex.creditLimit"
+                || !enabled.contains(metric_definition.id.as_str())
+            {
                 continue;
             }
             let metric_id = metric_definition.id.clone();

@@ -14,7 +14,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     apply_shortcut_change, autostart_is_enabled, child_process,
     desktop_integration::DesktopIntegration,
-    models::{AppSettings, SettingsViewState},
+    models::{AppSettings, SettingsViewState, WindowMode},
     notifications::{finish_refresh, permission as notification_permission},
     pacing::NotificationEvaluator,
     providers::{detect_local_credentials, ProviderRegistry},
@@ -27,8 +27,65 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum SettingsSaveMode {
-    Normal,
+    Normal { launch_at_login_changed: bool },
     ResetAll,
+}
+
+fn persist_with_desktop_changes(
+    previous: &AppSettings,
+    mut settings: AppSettings,
+    mode: SettingsSaveMode,
+    current_autostart: Result<bool, ()>,
+    mut write_autostart: impl FnMut(bool) -> Result<(), String>,
+    mut apply_window: impl FnMut(WindowMode, bool) -> Result<(), String>,
+    persist: impl FnOnce(AppSettings) -> Result<AppSettings, String>,
+) -> Result<AppSettings, String> {
+    // A saved preference is not evidence of an OS entry. Only an observed
+    // state followed by a successful write can supply a rollback target.
+    let restore_autostart = match mode {
+        SettingsSaveMode::Normal {
+            launch_at_login_changed: false,
+        } => {
+            settings.launch_at_login = current_autostart.unwrap_or(previous.launch_at_login);
+            None
+        }
+        SettingsSaveMode::Normal {
+            launch_at_login_changed: true,
+        }
+        | SettingsSaveMode::ResetAll => {
+            let observed = current_autostart
+                .map_err(|()| "Launch at login status could not be read.".to_owned())?;
+            if settings.launch_at_login == observed {
+                None
+            } else {
+                write_autostart(settings.launch_at_login)?;
+                Some(observed)
+            }
+        }
+    };
+
+    let window_mode_changed = settings.window_mode != previous.window_mode;
+    let window_result = if window_mode_changed {
+        apply_window(settings.window_mode, true)
+    } else {
+        Ok(())
+    };
+    let result = window_result.and_then(|()| {
+        let persisted = persist(settings);
+        if persisted.is_err() && window_mode_changed {
+            let _ = apply_window(previous.window_mode, false);
+        }
+        persisted
+    });
+    if let Err(error) = result {
+        if let Some(observed) = restore_autostart {
+            if let Err(rollback_error) = write_autostart(observed) {
+                return Err(format!("{error} {rollback_error}"));
+            }
+        }
+        return Err(error);
+    }
+    result
 }
 
 #[tauri::command]
@@ -40,6 +97,7 @@ pub fn get_app_settings(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn save_app_settings(
     app: AppHandle,
     service: State<'_, Arc<ProviderService>>,
@@ -48,6 +106,7 @@ pub async fn save_app_settings(
     settings: AppSettings,
     expected_settings_revision: u64,
     expected_account_revision: u64,
+    launch_at_login_changed: bool,
 ) -> Result<SettingsViewState, String> {
     let (state, _, _) = save_app_settings_inner(
         app,
@@ -57,7 +116,9 @@ pub async fn save_app_settings(
         settings,
         expected_settings_revision,
         expected_account_revision,
-        SettingsSaveMode::Normal,
+        SettingsSaveMode::Normal {
+            launch_at_login_changed,
+        },
     )
     .await?;
     Ok(state)
@@ -77,76 +138,50 @@ async fn save_app_settings_inner(
     let command_guard = settings_service.lock_command_mutation().await;
     let previous = settings_service.get();
     let next_shortcut = settings.global_shortcut.clone();
-    let autostart_changed = previous.launch_at_login != settings.launch_at_login;
-    let window_mode_changed = previous.window_mode != settings.window_mode;
     apply_shortcut_change(
         &app,
         previous.global_shortcut.as_deref(),
         settings.global_shortcut.as_deref(),
     )?;
-    if autostart_changed {
-        if let Err(error) = set_autostart(&app, settings.launch_at_login) {
-            let _ = apply_shortcut_change(
-                &app,
-                settings.global_shortcut.as_deref(),
-                previous.global_shortcut.as_deref(),
-            );
-            return Err(error);
-        }
-    }
-    if window_mode_changed {
-        let Some(window) = app.get_webview_window(crate::window::MAIN_WINDOW) else {
-            if autostart_changed {
-                let _ = set_autostart(&app, previous.launch_at_login);
+    let result = persist_with_desktop_changes(
+        &previous,
+        settings,
+        mode,
+        autostart_is_enabled(&app),
+        |enabled| set_autostart(&app, enabled),
+        |mode, center| {
+            let window = app
+                .get_webview_window(crate::window::MAIN_WINDOW)
+                .ok_or_else(|| "TokenLedger OMP window is unavailable.".to_owned())?;
+            crate::window::apply_window_mode(&window, mode, center)
+        },
+        |settings| {
+            let persisted = match mode {
+                SettingsSaveMode::Normal { .. } => settings_service.update_from_view(
+                    settings,
+                    expected_settings_revision,
+                    expected_account_revision,
+                ),
+                SettingsSaveMode::ResetAll => settings_service.reset_all_from_view(
+                    settings,
+                    expected_settings_revision,
+                    expected_account_revision,
+                ),
+            };
+            if persisted.is_err() {
+                crate::app_error!("config", "settings could not be persisted");
             }
-            let _ = apply_shortcut_change(
-                &app,
-                settings.global_shortcut.as_deref(),
-                previous.global_shortcut.as_deref(),
-            );
-            return Err("TokenLedger OMP window is unavailable.".to_owned());
-        };
-        if let Err(error) = crate::window::apply_window_mode(&window, settings.window_mode, true) {
-            if autostart_changed {
-                let _ = set_autostart(&app, previous.launch_at_login);
-            }
-            let _ = apply_shortcut_change(
-                &app,
-                settings.global_shortcut.as_deref(),
-                previous.global_shortcut.as_deref(),
-            );
-            return Err(error);
-        }
-    }
-    let persisted = match mode {
-        SettingsSaveMode::Normal => settings_service.update_from_view(
-            settings,
-            expected_settings_revision,
-            expected_account_revision,
-        ),
-        SettingsSaveMode::ResetAll => settings_service.reset_all_from_view(
-            settings,
-            expected_settings_revision,
-            expected_account_revision,
-        ),
-    };
-    let updated = match persisted {
+            persisted
+        },
+    );
+    let updated = match result {
         Ok(settings) => settings,
         Err(error) => {
-            crate::app_error!("config", "settings could not be persisted");
-            if autostart_changed {
-                let _ = set_autostart(&app, previous.launch_at_login);
-            }
             let _ = apply_shortcut_change(
                 &app,
                 next_shortcut.as_deref(),
                 previous.global_shortcut.as_deref(),
             );
-            if window_mode_changed {
-                if let Some(window) = app.get_webview_window(crate::window::MAIN_WINDOW) {
-                    let _ = crate::window::apply_window_mode(&window, previous.window_mode, false);
-                }
-            }
             return Err(error);
         }
     };
@@ -184,7 +219,7 @@ async fn save_app_settings_inner(
     let newly_enabled = newly_enabled_provider_ids(&previous, &updated);
     let credential_detection_plan = settings_service.reset_detection_plan();
     drop(command_guard);
-    if matches!(mode, SettingsSaveMode::Normal) && !newly_enabled.is_empty() {
+    if matches!(mode, SettingsSaveMode::Normal { .. }) && !newly_enabled.is_empty() {
         let progress_app = app.clone();
         service
             .refresh_enabled_with_progress(&newly_enabled, true, move |state| {
@@ -369,8 +404,247 @@ fn newly_enabled_provider_ids(previous: &AppSettings, next: &AppSettings) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::newly_enabled_provider_ids;
-    use crate::models::{AppSettings, ProviderLayout};
+    use super::{newly_enabled_provider_ids, persist_with_desktop_changes, SettingsSaveMode};
+    use crate::models::{AppSettings, LogLevel, ProviderLayout, WindowMode};
+
+    const UNRELATED: SettingsSaveMode = SettingsSaveMode::Normal {
+        launch_at_login_changed: false,
+    };
+    const TOGGLE: SettingsSaveMode = SettingsSaveMode::Normal {
+        launch_at_login_changed: true,
+    };
+
+    #[test]
+    fn unrelated_saves_follow_external_autostart_changes_without_writing() {
+        for current in [false, true] {
+            let previous = AppSettings {
+                launch_at_login: !current,
+                ..AppSettings::default()
+            };
+            // The form can still show the old value or already reflect the missing entry.
+            for requested in [false, true] {
+                let settings = AppSettings {
+                    launch_at_login: requested,
+                    log_level: LogLevel::Debug,
+                    ..AppSettings::default()
+                };
+                let saved = persist_with_desktop_changes(
+                    &previous,
+                    settings,
+                    UNRELATED,
+                    Ok(current),
+                    |_| panic!("unrelated save tried to change autostart"),
+                    |_, _| unreachable!(),
+                    Ok,
+                )
+                .unwrap();
+                assert_eq!(saved.launch_at_login, current);
+                assert_eq!(saved.log_level, LogLevel::Debug);
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_autostart_keeps_the_saved_preference_on_unrelated_saves() {
+        let previous = AppSettings {
+            launch_at_login: true,
+            ..AppSettings::default()
+        };
+        let saved = persist_with_desktop_changes(
+            &previous,
+            AppSettings::default(),
+            UNRELATED,
+            Err(()),
+            |_| panic!("unrelated save tried to change autostart"),
+            |_, _| unreachable!(),
+            Ok,
+        )
+        .unwrap();
+        assert!(saved.launch_at_login);
+    }
+
+    #[test]
+    fn unreadable_startup_never_invents_a_write_or_rollback_on_persistence_failure() {
+        for (mode, requested) in [
+            (SettingsSaveMode::ResetAll, false),
+            (TOGGLE, false),
+            (TOGGLE, true),
+            (UNRELATED, false),
+        ] {
+            for saved in [true, false] {
+                let previous = AppSettings {
+                    launch_at_login: saved,
+                    ..AppSettings::default()
+                };
+                let mut writes = Vec::new();
+                let mut persisted = None;
+                let result = persist_with_desktop_changes(
+                    &previous,
+                    AppSettings {
+                        launch_at_login: requested,
+                        ..AppSettings::default()
+                    },
+                    mode,
+                    Err(()),
+                    |enabled| {
+                        writes.push(enabled);
+                        Ok(())
+                    },
+                    |_, _| unreachable!(),
+                    |settings| {
+                        persisted = Some(settings.launch_at_login);
+                        Err("revision conflict".to_owned())
+                    },
+                );
+                assert!(writes.is_empty());
+                if matches!(
+                    mode,
+                    SettingsSaveMode::Normal {
+                        launch_at_login_changed: false
+                    }
+                ) {
+                    assert_eq!(persisted, Some(saved));
+                    assert_eq!(result.unwrap_err(), "revision conflict");
+                } else {
+                    assert_eq!(persisted, None);
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "Launch at login status could not be read."
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_skips_a_missing_startup_entry_and_disables_an_active_one() {
+        for current in [false, true] {
+            let previous = AppSettings {
+                launch_at_login: !current,
+                ..AppSettings::default()
+            };
+            let mut writes = Vec::new();
+            let saved = persist_with_desktop_changes(
+                &previous,
+                AppSettings::default(),
+                SettingsSaveMode::ResetAll,
+                Ok(current),
+                |enabled| {
+                    writes.push(enabled);
+                    Ok(())
+                },
+                |_, _| unreachable!(),
+                Ok,
+            )
+            .unwrap();
+            assert!(!saved.launch_at_login);
+            assert_eq!(writes, if current { vec![false] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn explicit_toggles_only_write_when_the_system_differs() {
+        for requested in [false, true] {
+            for current in [false, true] {
+                let previous = AppSettings {
+                    launch_at_login: !current,
+                    ..AppSettings::default()
+                };
+                let mut writes = Vec::new();
+                let saved = persist_with_desktop_changes(
+                    &previous,
+                    AppSettings {
+                        launch_at_login: requested,
+                        ..AppSettings::default()
+                    },
+                    TOGGLE,
+                    Ok(current),
+                    |enabled| {
+                        writes.push(enabled);
+                        Ok(())
+                    },
+                    |_, _| unreachable!(),
+                    Ok,
+                )
+                .unwrap();
+                assert_eq!(saved.launch_at_login, requested);
+                if requested == current {
+                    assert!(writes.is_empty());
+                } else {
+                    assert_eq!(writes, [requested]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn autostart_failure_stops_before_window_changes_or_persistence() {
+        let result = persist_with_desktop_changes(
+            &AppSettings::default(),
+            AppSettings {
+                launch_at_login: true,
+                window_mode: WindowMode::Floating,
+                ..AppSettings::default()
+            },
+            TOGGLE,
+            Ok(false),
+            |_| Err("autostart unavailable".to_owned()),
+            |_, _| panic!("window changed after autostart failed"),
+            |_| panic!("saved after autostart failed"),
+        );
+        assert_eq!(result.unwrap_err(), "autostart unavailable");
+    }
+
+    #[test]
+    fn window_and_persistence_failures_restore_observed_autostart_not_the_database() {
+        for (mode, current) in [(TOGGLE, false), (SettingsSaveMode::ResetAll, true)] {
+            for window_fails in [false, true] {
+                let previous = AppSettings {
+                    launch_at_login: !current,
+                    window_mode: WindowMode::Floating,
+                    ..AppSettings::default()
+                };
+                let mut writes = Vec::new();
+                let mut window_changes = Vec::new();
+                let result = persist_with_desktop_changes(
+                    &previous,
+                    AppSettings {
+                        launch_at_login: !current,
+                        ..AppSettings::default()
+                    },
+                    mode,
+                    Ok(current),
+                    |enabled| {
+                        writes.push(enabled);
+                        Ok(())
+                    },
+                    |window, center| {
+                        window_changes.push((window, center));
+                        if window_fails {
+                            Err("window unavailable".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| {
+                        assert!(!window_fails);
+                        Err("revision conflict".to_owned())
+                    },
+                );
+                assert_eq!(writes, [!current, current]);
+                if window_fails {
+                    assert_eq!(result.unwrap_err(), "window unavailable");
+                    assert_eq!(window_changes, [(WindowMode::Popup, true)]);
+                } else {
+                    assert_eq!(result.unwrap_err(), "revision conflict");
+                    assert_eq!(
+                        window_changes,
+                        [(WindowMode::Popup, true), (WindowMode::Floating, false)]
+                    );
+                }
+            }
+        }
+    }
 
     fn provider(id: &str, enabled: bool) -> ProviderLayout {
         ProviderLayout {

@@ -166,7 +166,7 @@ impl ApiKeyStore {
             Ok(None) => Ok(self.external_key().map(|(value, _)| value)),
             Err(error) => match self.external_key() {
                 Some((value, _)) => {
-                    report_external_fallback(&self.provider_id, &error);
+                    report_external_fallback(&self.provider_id);
                     Ok(Some(value))
                 }
                 None => Err(error),
@@ -178,8 +178,8 @@ impl ApiKeyStore {
         let external = self.external_key().map(|(_, status)| status);
         let saved = match self.saved_key() {
             Ok(value) => value.is_some(),
-            Err(error) if external.is_some() => {
-                report_external_fallback(&self.provider_id, &error);
+            Err(_) if external.is_some() => {
+                report_external_fallback(&self.provider_id);
                 return Ok(external.expect("external source checked above"));
             }
             Err(error) => return Err(error),
@@ -240,10 +240,10 @@ impl ApiKeyStore {
     }
 }
 
-fn report_external_fallback(provider_id: &str, error: &str) {
+fn report_external_fallback(provider_id: &str) {
     crate::app_warn!(
         &format!("auth:{provider_id}"),
-        "system credential store unavailable; using external API key source ({error})"
+        "system credential store unavailable; using external API key source"
     );
 }
 

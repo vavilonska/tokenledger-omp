@@ -140,6 +140,46 @@ mod bundled_resource_tests {
     }
 
     #[test]
+    fn carbon_and_argon_use_the_request_utc_day_and_neon_stays_at_list_price() {
+        let pricing = test_bundled_pricing();
+        let before = "2026-11-30T23:59:59.999Z".parse().unwrap();
+        let after = "2026-12-01T00:00:00Z".parse().unwrap();
+        for (input, cache_read, output, regular, neon) in [
+            (1_000_000, 0, 0, 4.0, 3.0),
+            (0, 1_000_000, 0, 0.2, 0.15),
+            (0, 0, 1_000_000, 20.0, 15.0),
+        ] {
+            let tokens = TokenBreakdown {
+                input,
+                cache_read,
+                output,
+                ..Default::default()
+            };
+            for model in [
+                "gemini-4-carbon",
+                "models/gemini-4-carbon",
+                "Gemini 4 Carbon (Medium)",
+                "gemini-4-argon",
+                "gemini-4-argon-high",
+            ] {
+                assert_eq!(
+                    pricing.estimated_cost_at(model, tokens, true, before),
+                    Some(regular / 2.0),
+                    "{model}"
+                );
+                assert_eq!(
+                    pricing.estimated_cost_at(model, tokens, true, after),
+                    Some(regular)
+                );
+            }
+            assert_eq!(
+                pricing.estimated_cost_at("gemini-4-neon", tokens, true, before),
+                Some(neon)
+            );
+        }
+    }
+
+    #[test]
     fn hydrogen_tiered_thinking_levels_use_standard_text_rates() {
         let pricing = test_bundled_pricing();
         let tokens = TokenBreakdown {

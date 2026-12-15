@@ -62,11 +62,9 @@ pub fn map_quota(body: &Value) -> Result<Vec<QuotaWindow>, ZaiError> {
 
     let mut session = None;
     let mut weekly = None;
-    for entry in limits
-        .iter()
-        .copied()
-        .filter(|entry| matches_limit(entry, "TOKENS_LIMIT"))
-    {
+    for entry in limits.iter().copied().filter(|entry| {
+        matches_limit(entry, "TOKENS_LIMIT") || matches_limit(entry, "CREDIT_LIMIT")
+    }) {
         let Some(window) = classify_token_window(entry)? else {
             continue;
         };
@@ -298,6 +296,11 @@ mod tests {
             json!({"data":{"limits":{}}}),
             json!({"data":{"limits":[null]}}),
             json!({"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5}]}}),
+            json!({"data":{"limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5}]}}),
+            json!({"limits":[
+                {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10},
+                {"name":"CREDIT_LIMIT","unit":3,"number":5,"percentage":20}
+            ]}),
             json!({"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":0,"percentage":5}]}}),
             json!({"data":{"limits":[{"type":"TIME_LIMIT","usage":1000}]}}),
             json!({"data":{"limits":[{"type":"TIME_LIMIT","currentValue":0}]}}),

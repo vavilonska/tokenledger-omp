@@ -104,9 +104,17 @@ impl Measurement {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ArgonPools {
+    pub(super) session: bool,
+    // Only an explicit separate meter can close a weekly confirmation span.
+    pub(super) weekly: Option<bool>,
+}
+
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct QuotaReport {
     pub(super) windows: Vec<QuotaWindow>,
+    pub(super) shared_argon: ArgonPools,
     expired_buckets: u8,
 }
 
@@ -121,6 +129,11 @@ impl QuotaReport {
             }
             Some(_) => {
                 self.expired_buckets |= bucket_mask(&window.id);
+                match window.id.as_str() {
+                    "geminiPro" => self.shared_argon.session = false,
+                    "geminiWeekly" => self.shared_argon.weekly = None,
+                    _ => {}
+                }
                 false
             }
         });
@@ -164,7 +177,7 @@ fn quota_report(
     } else {
         Ok(QuotaReport {
             windows,
-            expired_buckets: 0,
+            ..QuotaReport::default()
         })
     }
 }
@@ -310,17 +323,22 @@ pub(super) fn parse_cli_quota_summary(bytes: &[u8]) -> Result<QuotaReport, Quota
     }
 
     let mut measurements = [const { None }; BUCKETS.len()];
-    for bucket in response
+    let mut shared_argon = ArgonPools::default();
+    let mut separate_argon = false;
+    for (group, bucket) in response
         .command
         .data
         .groups
         .iter()
-        .filter_map(|group| group.get("buckets")?.as_array())
-        .flatten()
+        .filter_map(|group| Some((group, group.get("buckets")?.as_array()?)))
+        .flat_map(|(group, buckets)| buckets.iter().map(move |bucket| (group, bucket)))
     {
         let Some(key) = bucket.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if key.starts_with("gemini-argon-") || key.starts_with("gemini-4-argon-") {
+            separate_argon = true;
+        }
         let Some(index) = BUCKETS.iter().position(|spec| spec.key == key) else {
             continue;
         };
@@ -330,9 +348,42 @@ pub(super) fn parse_cli_quota_summary(bytes: &[u8]) -> Result<QuotaReport, Quota
                     .as_f64()
                     .or_else(|| value.as_str()?.parse::<f64>().ok())
             });
+            if measurements[index].is_some() {
+                match key {
+                    "gemini-5h" => shared_argon.session = group_reports_argon(group),
+                    "gemini-weekly" if group_reports_argon(group) => {
+                        shared_argon.weekly = Some(true)
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    quota_report(measurements)
+    let mut report = quota_report(measurements)?;
+    report.shared_argon = if separate_argon {
+        ArgonPools {
+            session: false,
+            weekly: Some(false),
+        }
+    } else {
+        shared_argon
+    };
+    Ok(report)
+}
+
+#[cfg(any(windows, test))]
+fn group_reports_argon(group: &Value) -> bool {
+    group
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|text| text.strip_prefix("Models within this group:"))
+        .is_some_and(|models| {
+            models.split(',').any(|name| {
+                let name = name.trim();
+                name.eq_ignore_ascii_case("Gemini 4 Argon")
+                    || name.eq_ignore_ascii_case("gemini-4-argon")
+            })
+        })
 }
 
 pub(super) fn parse_statusline(
@@ -418,6 +469,50 @@ mod tests {
         assert_eq!(quotas[1].used_percent, 100.0);
         assert_eq!(quotas[1].period_seconds, 18_000);
         assert_eq!(quotas[1].resets_at, None);
+    }
+
+    #[test]
+    fn argon_membership_requires_the_winning_cli_group_and_no_separate_meter() {
+        let mut response = json!({
+            "status": "SUCCESS", "num_turns": 0, "conversation_id": "",
+            "command": {"name": "usage", "data": {"groups": [
+                {"description": "Models within this group: Gemini 4 Neon, Gemini 4 Argon",
+                 "buckets": [{"id":"gemini-5h","remaining_fraction":0.7,"reset_time":now()}]},
+                {"description": "Models within this group: Gemini 4 Argon Image",
+                 "buckets": [{"id":"gemini-weekly","remaining_fraction":"0.8","reset_time":"2026-12-01T12:00:00Z"}]},
+                {"description": "Models within this group: Gemini 4 Argon",
+                 "buckets": [{"id":"gemini-weekly","remaining_fraction":0.1}]}
+            ]}}
+        });
+        let parse =
+            |value: &Value| parse_cli_quota_summary(&serde_json::to_vec(value).unwrap()).unwrap();
+        let mut report = parse(&response);
+        assert!(report.shared_argon.session);
+        assert_eq!(report.shared_argon.weekly, None);
+        report.retain_current_at(now()).unwrap();
+        assert_eq!(report.shared_argon, ArgonPools::default());
+
+        response["command"]["data"]["groups"][1]["description"] =
+            json!("Models within this group: gemini-4-argon");
+        assert_eq!(parse(&response).shared_argon.weekly, Some(true));
+        for id in ["gemini-argon-wtu-weekly", "gemini-4-argon-5h"] {
+            response["command"]["data"]["groups"][2]["buckets"][0]["id"] = json!(id);
+            let report = parse(&response);
+            assert!(!report.shared_argon.session);
+            assert_eq!(report.shared_argon.weekly, Some(false));
+            assert_eq!(report.windows.len(), 2);
+            assert_eq!(report.windows[1].used_percent, 20.0);
+        }
+
+        let (_, statusline) = parse_statusline(
+            br#"{
+            "plan_tier":"Pro","model":{"display_name":"Gemini 4 Argon"},
+            "quota":{"gemini-weekly":{"remaining_fraction":0.2,
+                "description":"Models within this group: Gemini 4 Argon"}}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(statusline.shared_argon, ArgonPools::default());
     }
 
     #[test]

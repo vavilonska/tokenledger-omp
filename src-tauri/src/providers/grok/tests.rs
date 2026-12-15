@@ -351,6 +351,7 @@ fn local_scan_failure_keeps_cached_history_and_live_limits() {
             estimated_cost_usd: Some(0.5),
             estimated_limit_usd: None,
             quota_used_percent: None,
+            subscription_estimate: None,
             cost_estimated: true,
             estimate_complete: true,
             model_breakdown: None,

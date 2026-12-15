@@ -45,6 +45,32 @@ impl RecordedCost {
     fn buckets(&self) -> [Option<f64>; 4] {
         [self.input, self.output, self.cache_read, self.cache_write]
     }
+
+    // Fork imports can strip the producer rates by writing an all-zero
+    // cost. This supplies no counterevidence to a priced original.
+    pub(super) fn zeroed(&self) -> bool {
+        self.valid
+            && self.total == Some(0.0)
+            && self.buckets().into_iter().flatten().all(|v| v == 0.0)
+    }
+
+    // The producer's catalog may be unpriced. Only check its arithmetic, not its rates.
+    fn is_consistent(&self, tokens: [u64; 4]) -> bool {
+        let Some(total) = self.total.filter(|_| self.valid) else {
+            return false;
+        };
+        let mut sum = 0.0;
+        for (count, amount) in tokens.into_iter().zip(self.buckets()) {
+            let Some(amount) = amount else {
+                return false;
+            };
+            if count == 0 && amount != 0.0 {
+                return false;
+            }
+            sum += amount;
+        }
+        (sum - total).abs() <= total * 1e-12
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,10 +140,8 @@ pub(super) fn resolve_speed(
         })
 }
 
-/// OMP 19.4.11 and 19.5.1 drop serviceTier from ephemeral model_usage, but the
-/// Codex Responses handler records one premium request for served priority or
-/// ultrafast. Only Standard and Fast are offered for Codex 6.3 Astra. The
-/// all-zero cost is an unpriced catalog entry, never a free call or tier proof.
+/// Codex Responses counts served premium requests independently of the catalog
+/// price. On completed 6.3 Astra jobs, an explicit zero identifies Standard.
 pub(super) fn standard_astra_side_request(
     event: &super::SessionUsageEvent,
     entry: &Value,
@@ -125,19 +149,19 @@ pub(super) fn standard_astra_side_request(
 ) -> bool {
     event.is_astra_63_side_request()
         && event.inherited_from_fork == Some(false)
-        && matches!(
-            entry.pointer("/runtime/version").and_then(Value::as_str),
-            Some("19.4.11" | "19.5.1")
-        )
         && entry["api"] == "openai-codex-responses"
-        && entry["stopReason"] == "stop"
+        && matches!(
+            entry["stopReason"].as_str(),
+            Some("stop" | "toolUse" | "length")
+        )
         && usage.get("premiumRequests").and_then(Value::as_u64) == Some(0)
         && usage.get("totalTokens").and_then(Value::as_u64) == Some(event.total)
         && event.total > 0
         && event.has_complete_usage()
-        && event.recorded_cost.as_ref().is_some_and(|cost| {
-            cost.valid && cost.total == Some(0.0) && cost.buckets() == [Some(0.0); 4]
-        })
+        && event
+            .recorded_cost
+            .as_ref()
+            .is_some_and(|cost| cost.is_consistent(event.token_buckets()))
 }
 
 fn historical_speed(

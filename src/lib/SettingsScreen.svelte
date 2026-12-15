@@ -150,20 +150,20 @@
         onChange={(value) => patch({ language: value as AppSettings['language'] })}
       />
     </div>
-    <label class="setting-row"
-      ><span><b>Show Total Spend</b></span><input
+    <label class="setting-row">
+      <span><b>Show Total Spend</b></span><input
         type="checkbox"
         checked={settings.showTotalSpend}
         onchange={(event) => patch({ showTotalSpend: event.currentTarget.checked })}
-      /></label
-    >
-    <label class="setting-row"
-      ><span><b>Launch at Login</b></span><input
+      />
+    </label>
+    <label class="setting-row">
+      <span><b>Launch at Login</b></span><input
         type="checkbox"
         checked={settings.launchAtLogin}
         onchange={(event) => patch({ launchAtLogin: event.currentTarget.checked })}
-      /></label
-    >
+      />
+    </label>
     <div class="setting-row">
       <span><b>Global Shortcut</b></span>
       <div class="shortcut-field">
@@ -176,18 +176,20 @@
           onclick={() => (recording = !recording)}
           onkeydown={record}
           onblur={() => (recording = false)}
-          >{recording ? 'Type Shortcut…' : (settings.globalShortcut ?? 'Record Shortcut')}</button
-        >{#if settings.globalShortcut}<button
+        >
+          {recording ? 'Type Shortcut…' : (settings.globalShortcut ?? 'Record Shortcut')}
+        </button>{#if settings.globalShortcut}<button
             type="button"
             aria-label="Clear global shortcut"
             onclick={() => patch({ globalShortcut: null })}
-            ><Icon name="close" size={10} strokeWidth={2.2} /></button
-          >{/if}
+          >
+            <Icon name="close" size={10} strokeWidth={2.2} />
+          </button>{/if}
       </div>
-      <small id="shortcut-recording-help" class="sr-only"
-        >Activate to record. While recording, press a modifier shortcut to save it, Delete to clear
-        it, or Escape to cancel.</small
-      >
+      <small id="shortcut-recording-help" class="sr-only">
+        Activate to record. While recording, press a modifier shortcut to save it, Delete to clear
+        it, or Escape to cancel.
+      </small>
     </div>
   </div>
 
@@ -229,13 +231,13 @@
         onChange={(value) => patch({ density: value as AppSettings['density'] })}
       />
     </div>
-    <label class="setting-row"
-      ><span><b>Reduce Animations</b></span><input
+    <label class="setting-row">
+      <span><b>Reduce Animations</b></span><input
         type="checkbox"
         checked={settings.reduceAnimations}
         onchange={(event) => patch({ reduceAnimations: event.currentTarget.checked })}
-      /></label
-    >
+      />
+    </label>
     {#if settingsView.trayAvailable}
       <div class="setting-row">
         <span><b>Window Mode</b></span><SelectMenu
@@ -277,11 +279,11 @@
   <div class="settings-section">
     <h2>Usage Display</h2>
     <div class="setting-row">
-      <span
-        ><b>Cost Display</b><small
-          >Codex credits use a separate rate card. 2,500 credits = $100.</small
-        ></span
-      >
+      <span>
+        <b>Cost Display</b><small>
+          Codex credits use a separate rate card. 2,500 credits = $100.
+        </small>
+      </span>
       <SelectMenu
         label="Cost Display"
         value={settings.costDisplay ?? 'apiUsd'}
@@ -314,90 +316,95 @@
         onChange={(value) => patch({ resetDisplay: value as AppSettings['resetDisplay'] })}
       />
     </div>
-    <label class="setting-row"
-      ><span
-        ><b>Always Show Pacing</b><i
+    <label class="setting-row">
+      <span>
+        <b>Always Show Pacing</b><i
           class="setting-info"
           data-tooltip="Show how you're pacing on every metric, not just ones near their limit"
           aria-label="Show how you're pacing on every metric, not just ones near their limit"
-          ><Icon name="about" size={12} strokeWidth={1.8} /></i
-        ></span
-      ><input
+        >
+          <Icon name="about" size={12} strokeWidth={1.8} />
+        </i>
+      </span><input
         type="checkbox"
         checked={settings.alwaysShowPacing}
         onchange={(event) => patch({ alwaysShowPacing: event.currentTarget.checked })}
-      /></label
-    >
+      />
+    </label>
   </div>
 
   <div class="settings-section">
     <h2>
       Notifications {#if notificationsNeedAttention}<span class="permission-warning">!</span>{/if}
     </h2>
-    <label class="setting-row"
-      ><span
-        ><b>Almost Out</b><i
+    <label class="setting-row">
+      <span>
+        <b>Almost Out</b><i
           class="setting-info"
           data-tooltip="Alert when a limit drops below 10% remaining."
           aria-label="Alert when a limit drops below 10% remaining."
-          ><Icon name="about" size={12} strokeWidth={1.8} /></i
-        ></span
-      ><input
+        >
+          <Icon name="about" size={12} strokeWidth={1.8} />
+        </i>
+      </span><input
         type="checkbox"
         checked={settings.notifications.almostOut}
         onchange={(event) => patchNotification('almostOut', event.currentTarget.checked)}
-      /></label
-    >
-    <label class="setting-row"
-      ><span
-        ><b>Cutting It Close</b><i
+      />
+    </label>
+    <label class="setting-row">
+      <span>
+        <b>Cutting It Close</b><i
           class="setting-info"
           data-tooltip="Alert when a limit is projected to finish with little left."
           aria-label="Alert when a limit is projected to finish with little left."
-          ><Icon name="about" size={12} strokeWidth={1.8} /></i
-        ></span
-      ><input
+        >
+          <Icon name="about" size={12} strokeWidth={1.8} />
+        </i>
+      </span><input
         type="checkbox"
         checked={settings.notifications.cuttingItClose}
         onchange={(event) => patchNotification('cuttingItClose', event.currentTarget.checked)}
-      /></label
-    >
-    <label class="setting-row"
-      ><span
-        ><b>Will Run Out</b><i
+      />
+    </label>
+    <label class="setting-row">
+      <span>
+        <b>Will Run Out</b><i
           class="setting-info"
           data-tooltip="Alert when a limit is projected to finish before it resets."
           aria-label="Alert when a limit is projected to finish before it resets."
-          ><Icon name="about" size={12} strokeWidth={1.8} /></i
-        ></span
-      ><input
+        >
+          <Icon name="about" size={12} strokeWidth={1.8} />
+        </i>
+      </span><input
         type="checkbox"
         checked={settings.notifications.willRunOut}
         onchange={(event) => patchNotification('willRunOut', event.currentTarget.checked)}
-      /></label
-    >
+      />
+    </label>
     {#if notificationsNeedAttention}
       <div class="notification-actions">
         <div class="notification-attention" role="status">
-          <span
-            ><b
-              >{settingsView.notificationPermission === 'denied'
+          <span>
+            <b>
+              {settingsView.notificationPermission === 'denied'
                 ? 'Notifications are blocked'
-                : 'Permission is required'}</b
-            ><small
-              >{settingsView.notificationPermission === 'denied'
+                : 'Permission is required'}
+            </b><small>
+              {settingsView.notificationPermission === 'denied'
                 ? 'Enable TokenLedger OMP notifications in system settings.'
-                : 'Allow notifications to receive the alerts selected above.'}</small
-            ></span
-          >
+                : 'Allow notifications to receive the alerts selected above.'}
+            </small>
+          </span>
           <button
             class="secondary-button"
             type="button"
             onclick={settingsView.notificationPermission === 'denied'
               ? onOpenNotificationSettings
               : onRequestNotifications}
-            >{settingsView.notificationPermission === 'denied' ? 'Open Settings' : 'Allow'}</button
           >
+            {settingsView.notificationPermission === 'denied' ? 'Open Settings' : 'Allow'}
+          </button>
         </div>
       </div>
     {/if}
@@ -419,14 +426,14 @@
       />
     </div>
     <div class="setting-row setting-row--button">
-      <button class="secondary-button settings-wide-button" type="button" onclick={copyLogPath}
-        >Copy Log Path</button
-      >
+      <button class="secondary-button settings-wide-button" type="button" onclick={copyLogPath}>
+        Copy Log Path
+      </button>
     </div>
     <div class="setting-row setting-row--button">
-      <button class="secondary-button settings-wide-button" type="button" onclick={revealLogFile}
-        >{revealLogLabel}</button
-      >
+      <button class="secondary-button settings-wide-button" type="button" onclick={revealLogFile}>
+        {revealLogLabel}
+      </button>
     </div>
     {#if logActionError}<p class="settings-note log-action-error" role="alert">
         {logActionError}
@@ -435,27 +442,31 @@
       <button
         class="secondary-button settings-wide-button settings-reset-button"
         type="button"
-        onclick={onResetAllSettings}>Reset All Settings…</button
+        onclick={onResetAllSettings}
       >
+        Reset All Settings…
+      </button>
     </div>
   </div>
 
   <div class="settings-section">
     <h2>Updates</h2>
-    <label class="setting-row"
-      ><span><b>Check for Updates Automatically</b></span><input
+    <label class="setting-row">
+      <span><b>Check for Updates Automatically</b></span><input
         type="checkbox"
         checked={settings.autoCheckUpdates}
         onchange={(event) => patch({ autoCheckUpdates: event.currentTarget.checked })}
-      /></label
-    >
+      />
+    </label>
     <div class="setting-row setting-row--button">
       <button
         type="button"
         class="secondary-button settings-wide-button"
         disabled={checkingUpdate}
-        onclick={onCheckForUpdates}>{checkingUpdate ? 'Checking…' : 'Check for Updates…'}</button
+        onclick={onCheckForUpdates}
       >
+        {checkingUpdate ? 'Checking…' : 'Check for Updates…'}
+      </button>
     </div>
     {#if updateError}<div class="settings-update-error" role="alert">
         <b>{updateError.message}</b><small>{updateError.action}</small>

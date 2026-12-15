@@ -141,6 +141,114 @@ mod tests {
         })
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn antigravity_detects_local_logs_and_refreshes_default_windows_in_an_isolated_profile() {
+        use crate::{
+            pricing::PricingStore, providers::antigravity::AntigravityProvider,
+            service::ProviderService, storage::Storage,
+        };
+        use chrono::{Duration as Span, Utc};
+        use std::{env, fs, path::PathBuf};
+
+        // Run the actual discovery and refresh paths without changing the environment of
+        // parallel tests or requiring an installed CLI. The profile contains only fixtures.
+        const CHILD: &str = "TOKENLEDGER_TEST_LOCAL_OBSERVATIONS";
+        let Some(root) = env::var_os(CHILD) else {
+            let home = tempfile::tempdir().unwrap();
+            let logs = home.path().join(".gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000001/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let at = Utc::now() - Span::minutes(1);
+            let record = serde_json::json!({
+                "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":3, "created_at":at,
+                "model":"gemini-4-neon", "input_tokens":80, "cache_read_tokens":12,
+                "output_tokens":8, "content":"fixture-body-never-export"
+            });
+            fs::write(logs.join("transcript.jsonl"), record.to_string()).unwrap();
+            let pi = home.path().join(".pi/agent/sessions");
+            fs::create_dir_all(&pi).unwrap();
+            let request = serde_json::json!({
+                "type":"message","id":"fixture-request-never-export","timestamp":at,
+                "message":{"role":"assistant","provider":"google-antigravity","model":"gemini-4-carbon",
+                    "usage":{"input":10,"cacheRead":0,"cacheWrite":0,"output":1,"totalTokens":11}}
+            });
+            fs::write(pi.join("session.jsonl"), request.to_string()).unwrap();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!("{module}::antigravity_detects_local_logs_and_refreshes_default_windows_in_an_isolated_profile");
+            let output = crate::child_process::background_command(
+                &env::current_exe().unwrap().to_string_lossy(),
+            )
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("LOCALAPPDATA", home.path())
+            .env("ANTIGRAVITY_CLI_PATH", home.path().join("missing/agy.exe"))
+            .env_remove("ANTIGRAVITY_STATUSLINE_SNAPSHOT_PATH")
+            .env_remove("PI_CODING_AGENT_SESSION_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .output()
+            .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert_eq!(env::home_dir().unwrap(), PathBuf::from(root));
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&temp.path().join("usage.db")).unwrap());
+        let statusline = temp.path().join("statusline.json");
+        let runtime = AntigravityProvider::new(
+            statusline.clone(),
+            temp.path().join("tools"),
+            storage.clone(),
+            Arc::new(
+                PricingStore::new_without_refresh_for_test(temp.path().join("pricing")).unwrap(),
+            ),
+        );
+        let registry = Arc::new(
+            ProviderRegistry::new(vec![
+                Arc::new(runtime),
+                provider("fallback", false, Arc::new(Barrier::new(1))),
+            ])
+            .unwrap(),
+        );
+        let detected = tauri::async_runtime::block_on(detect_local_credentials(
+            registry.clone(),
+            &["antigravity".into()],
+        ));
+        assert_eq!(detected["antigravity"], CredentialProbeStatus::Detected);
+        let now = Utc::now();
+        let report = serde_json::json!({"quota":{
+            "gemini-5h":{"remaining_fraction":0.5,"reset_time":now + Span::hours(3)},
+            "gemini-weekly":{"remaining_fraction":0.75,"reset_time":now + Span::days(6)}
+        }});
+        fs::write(&statusline, report.to_string()).unwrap();
+        let service = Arc::new(ProviderService::new(registry, storage));
+        for _ in 0..2 {
+            let state = tauri::async_runtime::block_on(service.refresh("antigravity", true));
+            assert!(state.error.is_none(), "{:?}", state.error);
+            let public = serde_json::to_string(&state).unwrap();
+            assert!(!public.contains("never-export") && !public.contains(".gemini"));
+            let history = state.snapshot.unwrap().usage;
+            for (period, share) in [
+                (history.session_cycle.unwrap(), 0.5),
+                (history.weekly_cycle.unwrap(), 0.25),
+            ] {
+                assert_eq!(period.tokens, 111);
+                assert!(period.estimate_complete);
+                let cost = period.estimated_cost_usd.unwrap();
+                assert!(
+                    cost > 0.0
+                        && (period.estimated_limit_usd.unwrap() * share - cost).abs() < 1e-12
+                );
+            }
+        }
+    }
+
     #[test]
     fn credential_probes_run_concurrently_and_return_only_hits() {
         let barrier = Arc::new(Barrier::new(2));

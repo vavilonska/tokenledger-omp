@@ -30,6 +30,10 @@ export function providerFamily(providerId: string) {
   return providerId.split('@', 1)[0];
 }
 
+export function supportsCodexCredits(providerId: string) {
+  return providerFamily(providerId) === 'codex';
+}
+
 export function providerIconPath(providerId: string) {
   const source = visuals[providerFamily(providerId)]?.source;
   if (!source) return '';

@@ -1,0 +1,256 @@
+//! The main ChatGPT account is also the workspace pool sent in ChatGPT-Account-Id.
+//! Source times and reset generations are UTC milliseconds, not poll buckets.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::{models::SubscriptionEstimate, providers::omp_usage::QuotaCycleAnchor};
+
+mod coverage;
+mod journal;
+pub(super) use coverage::wham_loss;
+pub(crate) use journal::initialize;
+#[cfg(test)]
+pub(super) use journal::observe;
+pub(super) use journal::observe_from;
+#[cfg(test)]
+mod tests;
+
+const WEEK: i64 = 604_800_000;
+const GUARD: i64 = 600_000;
+const POLL_GAP: i64 = 330_000;
+// Arithmetic noise in fraction * 100 is not a metering event. Never use
+// this tolerance for exhaustion, explicit zero, or the display threshold.
+const PP_EPSILON: f64 = 1e-9;
+fn equal_percent(a: f64, b: f64) -> bool {
+    a == b || (a > 0. && b > 0. && a < 100. && b < 100. && (a - b).abs() <= PP_EPSILON)
+}
+// No device-labelled multi-rate validation yet. Retain the candidate in the
+// journal for replay, never present a shadow deduction as a measured debit.
+const SHADOW: bool = true;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Point {
+    pub at_ms: i64,
+    pub reset_ms: i64,
+    pub percent: f64,
+}
+
+impl Point {
+    fn valid(self, now: i64) -> bool {
+        self.at_ms > 0
+            && self.at_ms <= now
+            && self.reset_ms > self.at_ms
+            && self.reset_ms - self.at_ms <= WEEK
+            && (0.0..=100.0).contains(&self.percent)
+            && DateTime::from_timestamp_millis(self.reset_ms).is_some()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Evidence {
+    pub points: Vec<Point>,
+    pub activity: Vec<(i64, i64)>,
+    /// Explicitly linked request intervals only: start, end (MAX if open),
+    /// and a non-sensitive session/request digest. Times alone prove no link.
+    pub links: Vec<(i64, i64, String)>,
+    /// Disproved intervals are not a failure of the entire current poll.
+    /// They remain vetoes even after the original files disappear.
+    pub conflicts: Vec<(i64, i64)>,
+    pub complete: bool,
+}
+
+pub(super) struct Scan<'a> {
+    pub now: i64,
+    pub live: &'a [Point],
+    pub codex: &'a Evidence,
+    pub omp: &'a Evidence,
+    pub pi: &'a Evidence,
+}
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    pub anchors: Vec<QuotaCycleAnchor>,
+    pub current_reset: Option<i64>,
+    pub estimates: BTreeMap<i64, Assessment>,
+}
+
+pub(super) struct Assessment {
+    pub cutoff: i64,
+    pub external: Option<f64>,
+    pub reason: Option<&'static str>,
+}
+
+pub(super) fn project(
+    cost: Option<f64>,
+    p: Option<f64>,
+    pricing_complete: bool,
+    assessment: Option<&Assessment>,
+    cutoff: i64,
+    boundary_conflict: bool,
+) -> SubscriptionEstimate {
+    let c = cost.map(|usd| usd * 25.0).filter(|c| c.is_finite());
+    let coverage_reason = if boundary_conflict {
+        Some("conflict")
+    } else if let Some(state) = assessment {
+        state.reason
+    } else {
+        Some("incompleteCoverage")
+    };
+    let external = assessment.and_then(|state| state.external).filter(|e| {
+        coverage_reason.is_none()
+            && e.is_finite()
+            && *e >= 0.0
+            && p.is_some_and(|p| *e <= p && p <= 100.0)
+    });
+    let denominator = p.zip(external).map(|(used, e)| used - e);
+    let reason = if !pricing_complete {
+        Some("incompletePricing")
+    } else if let Some(reason) = coverage_reason {
+        Some(reason)
+    } else if external.is_none() {
+        Some("incompleteCoverage")
+    } else if !c.is_some_and(|amount| amount > 0.0) {
+        Some("noUsage")
+    } else if !denominator.is_some_and(|d| d >= 5.0) {
+        Some("lowDenominator")
+    } else {
+        None
+    };
+    SubscriptionEstimate {
+        local_credits: c,
+        shared_used_percent: p,
+        suspected_external_pp: external,
+        denominator_percent: denominator,
+        weekly_credits: c
+            .zip(denominator)
+            .filter(|_| reason.is_none())
+            .map(|(c, d)| c * (100.0 / d))
+            .filter(|q| q.is_finite()),
+        pricing_complete,
+        coverage_complete: external.is_some(),
+        hidden_reason: reason.map(str::to_owned),
+        algorithm_version: (if SHADOW {
+            "silent-v1-shadow"
+        } else {
+            "silent-v1"
+        })
+        .to_owned(),
+        cutoff_ms: assessment.map_or(cutoff, |s| s.cutoff.min(cutoff)),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    at: i64,
+    value: f64,
+    sources: u8,
+    conflict: bool,
+}
+
+// Closed activity ranges, including in-flight requests. A prefix maximum
+// makes both late overlaps and long-running requests visible in logarithmic time.
+struct Activity(Vec<(i64, i64)>);
+impl Activity {
+    fn crosses(&self, at: i64) -> bool {
+        let n = self.0.partition_point(|&(start, _)| start <= at);
+        n > 0 && self.0[n - 1].1 > at
+    }
+
+    fn new(mut ranges: Vec<(i64, i64)>) -> Self {
+        let mut through = i64::MIN;
+        for (_, end) in &mut ranges {
+            through = through.max(*end);
+            *end = through;
+        }
+        Self(ranges)
+    }
+
+    fn overlaps(&self, from: i64, to: i64) -> bool {
+        let n = self.0.partition_point(|&(start, _)| start <= to);
+        n != 0 && self.0[n - 1].1 >= from
+    }
+}
+
+#[derive(Debug, Default)]
+struct Step {
+    high: f64,
+    candidate: f64,
+    issue: Option<&'static str>,
+}
+
+struct Gate {
+    activity: Activity,
+    conflicts: Activity,
+    through: Option<i64>,
+    gaps: coverage::Gaps,
+}
+
+impl Gate {
+    /// Only a complete, endpoint-matched auxiliary trace may subdivide a
+    /// server interval. All traces contribute to the same ordered partition.
+    fn evaluate(&self, points: &[Reading], high: f64, exhausted: Option<i64>) -> Step {
+        let first = points[0];
+        let last = points[points.len() - 1];
+        let mut step = Step {
+            high: high.max(last.value),
+            ..Step::default()
+        };
+        if self.conflicts.overlaps(first.at - GUARD, last.at + GUARD)
+            || points.iter().any(|p| p.conflict)
+            || points
+                .windows(2)
+                .any(|w| w[1].value < w[0].value && !equal_percent(w[1].value, w[0].value))
+        {
+            step.issue = Some("conflict");
+            return step;
+        }
+        let common = first.sources & last.sources;
+        let mut a = first;
+        let mut level = high;
+        for &b in points[1..].iter().filter(|r| r.sources & common != 0) {
+            if b.value > level && !equal_percent(b.value, level) {
+                let delta = b.value - level;
+                let end = exhausted
+                    .filter(|_| b.value >= 100.0)
+                    .map_or(b.at, |t| t.min(b.at));
+                let local = self.activity.overlaps(a.at + 1, end);
+                if b.value >= 100.0
+                    && (end <= a.at
+                        || end - a.at > POLL_GAP
+                        || !local
+                        || self.activity.crosses(end)
+                        || self.activity.overlaps(end + 1, (end + GUARD).max(b.at)))
+                {
+                    step.issue = Some("exhaustionBoundary");
+                } else if local {
+                    if b.at - a.at > POLL_GAP {
+                        step.issue = Some("mixed");
+                    }
+                } else if self.activity.overlaps(a.at - GUARD, b.at + GUARD) {
+                    step.issue = Some("mixed");
+                } else if self.through.is_none_or(|t| t < b.at + GUARD) {
+                    step.issue.get_or_insert("pending");
+                } else {
+                    step.candidate += delta;
+                }
+                level = b.value;
+            }
+            a = b;
+        }
+        if self.gaps.overlaps(first.at - GUARD, last.at + GUARD) {
+            step.candidate = 0.0;
+            step.issue.get_or_insert("incompleteCoverage");
+        }
+        step
+    }
+}
+
+fn anchor(reset: i64, percent: f64, exhausted: Option<i64>) -> Option<QuotaCycleAnchor> {
+    Some(QuotaCycleAnchor {
+        started_at: DateTime::<Utc>::from_timestamp_millis(reset - WEEK)?,
+        scheduled_reset_at: DateTime::from_timestamp_millis(reset)?,
+        used_percent: percent,
+        exhausted_at: exhausted.and_then(DateTime::from_timestamp_millis),
+    })
+}

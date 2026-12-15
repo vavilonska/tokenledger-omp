@@ -8,6 +8,8 @@ pub struct ModelPricing {
     pub primary: PricingCatalog,
     pub secondary: PricingCatalog,
     memo: Mutex<HashMap<String, Option<ModelRates>>>,
+    aliases: Mutex<HashMap<String, Option<usize>>>,
+    pub(crate) archive_key: std::sync::OnceLock<String>,
 }
 
 impl ModelPricing {
@@ -22,7 +24,28 @@ impl ModelPricing {
             primary,
             secondary,
             memo: Mutex::new(HashMap::new()),
+            aliases: Mutex::new(HashMap::new()),
+            archive_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The rate card is immutable for a refresh. Reuse the matched rule,
+    /// including negative matches, without cloning the model per request.
+    pub(crate) fn canonical<'a>(&'a self, model: &'a str) -> &'a str {
+        let mut memo = self.aliases.lock().unwrap_or_else(|err| err.into_inner());
+        let index = match memo.get(model) {
+            Some(index) => *index,
+            None => {
+                let index = self
+                    .supplement
+                    .alias_rules
+                    .iter()
+                    .position(|rule| rule.pattern.is_match(model));
+                memo.insert(model.to_owned(), index);
+                index
+            }
+        };
+        index.map_or(model, |i| self.supplement.alias_rules[i].canonical.as_str())
     }
 
     pub fn resolve(&self, model: &str) -> Option<ModelRates> {
@@ -55,7 +78,7 @@ impl ModelPricing {
         if timestamp.timestamp() < GPT_62_ULTRAFAST_LIST_START
             && (tokens.speed == RequestSpeed::Ultrafast || model.contains("-ultrafast"))
         {
-            let canonical = self.supplement.canonical_name(model).unwrap_or(model);
+            let canonical = self.canonical(model);
             let base = canonical
                 .strip_suffix("-ultrafast")
                 .or_else(|| canonical.strip_suffix("-fast"))
@@ -89,7 +112,7 @@ impl ModelPricing {
         if self.codex_credit_mode {
             return super::codex_credits::equivalent_usd_at(self, model, tokens, timestamp);
         }
-        let canonical = self.supplement.canonical_name(model).unwrap_or(model);
+        let canonical = self.canonical(model);
         if canonical.ends_with("-ultrafast") {
             self.resolve(canonical)?;
         }
@@ -129,6 +152,14 @@ impl ModelPricing {
     ) -> ModelRates {
         use super::codex_credits::{LUNA_TERRA_PRICE_CUT, SOL_PROMOTION_START};
 
+        // Google publishes a calendar date without a time zone. Use the request's UTC day.
+        const GEMINI_STANDARD_START: chrono::NaiveDate =
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        if matches!(model, "gemini-4-carbon" | "gemini-4-argon")
+            && timestamp.date_naive() < GEMINI_STANDARD_START
+        {
+            return rates.scaled(0.5);
+        }
         let base = model.strip_suffix("-fast").unwrap_or(model);
         if !matches!(base, "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra") {
             return rates;
@@ -171,7 +202,7 @@ impl ModelPricing {
     /// variant. Alias rules are the same source of truth used for pricing; fast variants fold into
     /// their base family without guessing at otherwise unknown names.
     pub fn display_family(&self, model: &str) -> String {
-        let canonical = self.supplement.canonical_name(model).unwrap_or(model);
+        let canonical = self.canonical(model);
         canonical
             .strip_suffix("-ultrafast")
             .or_else(|| canonical.strip_suffix("-fast"))
