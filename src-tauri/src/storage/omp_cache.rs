@@ -72,7 +72,17 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
               OR NEW.schema_version != OLD.schema_version) BEGIN
            DELETE FROM omp_log_receipts;
          END;",
-    )
+    )?;
+    // A pre-summary receipt still proves retention for a deleted file, but
+    // cannot answer a live activity query. Upgrade it on the next stable read.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('omp_log_receipts') WHERE name='activity_json')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE omp_log_receipts ADD COLUMN activity_json TEXT")?;
+    }
+    Ok(())
 }
 
 type UnlistedLogs = Vec<(PathBuf, Option<i64>)>;
@@ -249,16 +259,18 @@ impl Storage {
         Ok((screened || accept(json)).then(|| json.to_owned()))
     }
 
-    pub(crate) fn omp_receipt_matches(
+    /// No row permits legacy recovery. A row without matching evidence
+    /// requires a fresh parse, even if size and mtime happen to agree.
+    pub(crate) fn omp_receipt(
         &self,
         path: &Path,
         owner: &str,
         parser: u8,
         fingerprint: &[u8],
-    ) -> Result<Option<bool>, StorageError> {
+    ) -> Result<Option<Option<String>>, StorageError> {
         let db = self.connection()?;
         let mut statement = db.prepare(
-            "SELECT owner=?2 AND parser=?3 AND fingerprint=?4
+            "SELECT CASE WHEN owner=?2 AND parser=?3 AND fingerprint=?4 THEN activity_json END
              FROM omp_log_receipts WHERE path=?1",
         )?;
         Ok(statement
@@ -269,6 +281,7 @@ impl Storage {
             .optional()?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_omp_log(
         &self,
         path: &Path,
@@ -277,6 +290,7 @@ impl Storage {
         metadata: (u64, i64),
         fingerprint: &[u8],
         json: &str,
+        activity: &str,
     ) -> Result<(), StorageError> {
         let mut db = self.connection()?;
         let transaction = db.transaction()?;
@@ -287,8 +301,9 @@ impl Storage {
             params![path, metadata.0 as i64, metadata.1, json],
         )?;
         transaction.execute(
-            "INSERT INTO omp_log_receipts(path,owner,parser,fingerprint) VALUES (?1,?2,?3,?4)",
-            params![path, owner, parser, fingerprint],
+            "INSERT INTO omp_log_receipts(path,owner,parser,fingerprint,activity_json)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![path, owner, parser, fingerprint, activity],
         )?;
         transaction.commit()?;
         Ok(())

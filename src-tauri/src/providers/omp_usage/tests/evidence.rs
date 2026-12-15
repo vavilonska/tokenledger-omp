@@ -234,6 +234,74 @@ fn committed_omp_receipt_reuses_zero_activity_without_a_second_ledger_write() {
 }
 
 #[test]
+fn receipts_replay_uncertainty_and_expire_only_inactive_historical_turns() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let db = home.join("ledger.db");
+    create_databases(home, "a");
+    let at = 1783864800000_i64;
+    let now = DateTime::from_timestamp_millis(at + 1000).unwrap();
+    let question = json!({"type":"message","id":"question","timestamp":at,
+        "message":{"role":"user","provider":"openai-codex"}});
+    let path = home.join("agent/sessions/old.jsonl");
+    write_session(home, "old.jsonl", std::slice::from_ref(&question));
+    let set_mtime = |ms: i64| {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(ms as u64))
+            .unwrap();
+    };
+    set_mtime(at);
+    let scan = |when| {
+        retain_home(&Storage::open(&db).unwrap(), home, when, Some("a"), None)
+            .unwrap()
+            .evidence
+    };
+    let first = scan(now);
+    assert!(first.activity.contains(&(at, i64::MAX)));
+    assert_eq!(first.links.len(), 1);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_reparse BEFORE INSERT ON omp_log_receipts
+         BEGIN SELECT RAISE(ABORT,'unexpected receipt rewrite'); END;",
+    )
+    .unwrap();
+    let warm = scan(now + chrono::Duration::days(6));
+    assert_eq!(warm.links, first.links);
+    assert_eq!(warm.activity, first.activity);
+    let later = now + chrono::Duration::days(60);
+    let old = scan(later);
+    assert!(old.complete && old.links.is_empty());
+    assert!(old.activity.iter().all(|&(_, end)| end != i64::MAX));
+    assert!(old.conflicts.iter().any(|&(a, b)| a == at && b > at));
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM omp_open_activity", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    conn.execute_batch("DROP TRIGGER no_reparse").unwrap();
+    set_mtime(later.timestamp_millis());
+    assert!(scan(later).activity.contains(&(at, i64::MAX)));
+
+    let mut uncertain = question;
+    uncertain["timestamp"] = json!(later.timestamp_millis());
+    uncertain["message"] = json!({"role":"user"});
+    write_session(home, "old.jsonl", &[uncertain]);
+    set_mtime(at);
+    for _ in 0..2 {
+        let current = scan(later);
+        assert!(!current.complete);
+        assert!(current
+            .activity
+            .contains(&(later.timestamp_millis(), i64::MAX)));
+    }
+}
+
+#[test]
 fn same_size_same_mtime_replacement_cannot_hide_an_open_turn() {
     let directory = tempdir().unwrap();
     let home = directory.path();
@@ -743,6 +811,12 @@ fn late_omp_open_intervals_revoke_only_overlapping_archives_before_replay() {
             "message":{"role":"assistant","provider":"openai-codex","model":"text-model",
                 "stopReason":"streaming","usage":{"input":500,"totalTokens":500}}});
         write_session(home, "pending.jsonl", &[question, pending]);
+        fs::File::options()
+            .write(true)
+            .open(home.join("agent/sessions/pending.jsonl"))
+            .unwrap()
+            .set_modified(now.into())
+            .unwrap();
     };
     let store = Storage::open(&db).unwrap();
     assert_eq!(scan(&store).replay_from, None);
@@ -849,6 +923,7 @@ fn unrelated_assistant_cannot_erase_a_stream_on_first_scan_or_v18_receipt_replay
                 (fp.size, fp.modified_nanos),
                 &stamp,
                 &json!({"schema_version":18,"identity_hash":owner,"events":[]}).to_string(),
+                "{}",
             )
             .unwrap();
         check(&store);

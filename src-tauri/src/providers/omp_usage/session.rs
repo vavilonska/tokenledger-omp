@@ -14,7 +14,7 @@ mod regression;
 
 use super::activity::{timestamp as parse_timestamp, JournalActivity};
 
-use crate::providers::codex::observations::Evidence;
+use crate::providers::log_usage::JournalSummary;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SessionUsageEvent {
@@ -333,10 +333,22 @@ pub(super) fn merge_session_event(
             .as_deref()
             .zip(incoming.request_link.as_deref())
             .is_some_and(|(a, b)| a != b);
+    // A pre-tree scan may have recorded only the assistant's inner clock.
+    // Widening that unlinked span from the very same source is new evidence,
+    // not a contradictory copy. Never retract an earlier witnessed start.
     let starts_disagree = existing
         .started_ms
         .zip(incoming.started_ms)
-        .is_some_and(|(a, b)| a != b);
+        .is_some_and(|(a, b)| {
+            a != b
+                && !(b < a
+                    && !independent
+                    && existing.source.is_some()
+                    && existing.id == incoming.id
+                    && existing.response_id == incoming.response_id
+                    && existing.request_link.is_none()
+                    && !incoming.time_unverified)
+        });
     let (a, b) = existing.interval();
     let (c, d) = incoming.interval();
     let at = selected.timestamp.timestamp_millis();
@@ -430,17 +442,14 @@ impl OrchestrationUsage {
 
 #[cfg(test)]
 pub(super) fn parse_jsonl(content: &str) -> Vec<SessionUsageEvent> {
-    parse_session_usage(content, None, &mut Evidence::default())
-        .unwrap()
-        .0
+    parse_session_usage(content, None).unwrap().0
 }
 
 pub(super) fn parse_session_usage(
     content: &str,
     mut images: Option<&mut Vec<(String, i64, i64)>>,
-    evidence: &mut Evidence,
-) -> Result<(Vec<SessionUsageEvent>, bool, bool), serde_json::Error> {
-    let previous_pending = evidence.activity.len();
+) -> Result<(Vec<SessionUsageEvent>, JournalSummary), serde_json::Error> {
+    let mut evidence = JournalSummary::default();
     let mut activity = JournalActivity::default();
     let mut complete = true;
     let mut events = Vec::new();
@@ -452,7 +461,7 @@ pub(super) fn parse_session_usage(
     let mut branch_tiers = HashMap::<String, Option<Option<RequestSpeed>>>::new();
 
     for line in content.lines() {
-        let Ok(entry) = crate::providers::log_usage::parse_usage_json(line) else {
+        let Ok(entry) = crate::providers::log_usage::parse_omp_json(line) else {
             // A damaged entry or an in-progress append must not hide later complete entries.
             if !line.trim().is_empty() {
                 activity.invalid();
@@ -513,6 +522,15 @@ pub(super) fn parse_session_usage(
             continue;
         }
         let span = activity.observe(&entry);
+        // A recent entry or stream update keeps the entire file live, even
+        // after restoration from a backup carrying an older filesystem time.
+        if let Some(at) = span
+            .map(|(at, _)| at)
+            .or_else(|| entry.get("timestamp").and_then(parse_timestamp))
+            .or_else(|| entry["message"].get("timestamp").and_then(parse_timestamp))
+        {
+            evidence.latest_ms = evidence.latest_ms.max(at.timestamp_millis());
+        }
         let message = match entry_type {
             Some("message") => match entry.get("message") {
                 Some(message)
@@ -704,11 +722,8 @@ pub(super) fn parse_session_usage(
         .links
         .extend(activity.pending_link(session_id.as_deref()));
     complete &= activity.finish(&mut evidence.activity);
-    Ok((
-        events,
-        complete,
-        evidence.activity.len() == previous_pending,
-    ))
+    evidence.incomplete = !complete;
+    Ok((events, evidence))
 }
 
 pub(super) fn normalize_anonymous_occurrences(events: &mut [SessionUsageEvent]) {
@@ -750,6 +765,26 @@ mod tests {
             .map(|entry| entry.to_string())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn same_journal_can_widen_an_unlinked_assistant_clock_but_not_move_a_proven_start() {
+        let mut reply = call("answer", Some("meta"));
+        reply["message"]["timestamp"] = json!("2026-09-08T01:02:02Z");
+        let mut inner = parse_jsonl(&journal(std::slice::from_ref(&reply))).remove(0);
+        let prompt = json!({"type":"message","id":"ask","timestamp":"2026-09-08T01:02:00Z",
+            "message":{"role":"user","provider":"openai-codex"}});
+        let meta = json!({"type":"custom_message","id":"meta","parentId":"ask"});
+        let mut full = parse_jsonl(&journal(&[prompt, meta, reply])).remove(0);
+        inner.source = Some([1, 2]);
+        full.source = inner.source;
+        let merged = super::merge_session_event(&inner, &full);
+        assert!(!merged.has_dedup_conflict());
+        assert_eq!(merged.interval(), full.interval());
+        assert!(merged.interval().0 < inner.interval().0);
+        assert!(super::merge_session_event(&merged, &inner).has_dedup_conflict());
+        inner.source = Some([3, 4]);
+        assert!(super::merge_session_event(&inner, &full).has_dedup_conflict());
     }
 
     #[test]

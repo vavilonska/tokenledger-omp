@@ -92,8 +92,20 @@ pub(super) fn build(
     };
     let (past_api, api_saved) = split(api_saved);
     let (past_credit, credit_saved) = split(credit_saved);
-    let (mut dollars, mut api_cycles) = scan_usage_basis(inputs, api, &api_saved);
-    let (mut credit, mut credit_cycles) = scan_usage_basis(inputs, credits, &credit_saved);
+    // Large OMP histories are priced twice. Both passes read the same
+    // immutable facts; keep all database reads and writes on this thread.
+    let api_pass = || scan_usage_basis(inputs, api, &api_saved);
+    let credit_pass = || scan_usage_basis(inputs, credits, &credit_saved);
+    let ((mut dollars, mut api_cycles), (mut credit, mut credit_cycles)) =
+        if inputs.omp.evidence.activity.len() >= 4096 {
+            std::thread::scope(|scope| {
+                let pending = scope.spawn(api_pass);
+                let priced = credit_pass();
+                (pending.join().expect("API pricing thread panicked"), priced)
+            })
+        } else {
+            (api_pass(), credit_pass())
+        };
     let current = inputs.timeline.current_reset;
     for record in &mut credit_cycles {
         let period = &mut record.cycle.usage;
@@ -1085,6 +1097,14 @@ mod tests {
                     let pending = json!({"type":"message","timestamp":start+10,"id":"stream","parentId":"question",
                       "message":{"role":"assistant","provider":"openai-codex","model":"gpt-6-astra","stopReason":"streaming","usage":{"input":500}}});
                     fs::write(&file, format!("{header}\n{question}\n{pending}\n")).unwrap();
+                    // The old turn just appeared in a live journal. Use the
+                    // simulated poll clock for mtime, not the test host's date.
+                    fs::File::options()
+                        .write(true)
+                        .open(&file)
+                        .unwrap()
+                        .set_modified(at(START + 9 * WEEK + t).into())
+                        .unwrap();
                 } else if t == 60000 {
                     fs::remove_file(&file).unwrap();
                 }

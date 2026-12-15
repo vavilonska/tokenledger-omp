@@ -416,7 +416,11 @@ pub(super) fn retain_codex_in(
     }
     storage.sync_pi_open(
         identity,
-        evidence.activity.iter().map(|&(start, _)| start).min(),
+        evidence
+            .activity
+            .iter()
+            .filter_map(|&(start, end)| (end == i64::MAX).then_some(start))
+            .min(),
     )?;
 
     // Both newly journaled rows and an open turn can invalidate a checkpoint

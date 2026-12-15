@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -33,8 +35,17 @@ fn consistent_id<'a>(
     Ok(result)
 }
 
-/// Borrow the current row's identifiers. Only open turns need to own them;
-/// a retained completion carries a digest, never these raw association fields.
+fn parent_id<'a>(entry: &'a Value, message: &'a Value) -> Result<Option<&'a str>, ()> {
+    consistent_id([
+        entry.get("parentId"),
+        entry.get("parent_id"),
+        message.get("parentId"),
+        message.get("parent_id"),
+    ])
+}
+
+/// Only open turns retain request/response identifiers. A completion
+/// carries a digest, never the raw association fields.
 #[derive(Default)]
 struct Keys<T> {
     parent: Option<T>,
@@ -48,12 +59,7 @@ impl<'a> Keys<&'a str> {
             parent: if initiator {
                 consistent_id([entry.get("id")])?
             } else {
-                consistent_id([
-                    entry.get("parentId"),
-                    entry.get("parent_id"),
-                    message.get("parentId"),
-                    message.get("parent_id"),
-                ])?
+                parent_id(entry, message)?
             },
             request: consistent_id([
                 entry.get("request_id"),
@@ -106,19 +112,44 @@ impl<'a> Keys<&'a str> {
     }
 }
 
+enum Source {
+    User,
+    Tool,
+    Stream,
+}
+
 struct OpenTurn {
+    serial: usize,
+    previous: Option<usize>,
     start: i64,
     last: i64,
-    time_verified: bool,
+    verified: bool,
     codex: bool,
     auxiliary: bool,
-    user: bool,
+    source: Source,
     origin: Keys<String>,
     stream: Option<Keys<String>>,
 }
 
 impl OpenTurn {
-    fn matches(&self, reply: &Keys<&str>) -> bool {
+    fn on_branch(&self, ancestor: Option<usize>) -> bool {
+        ancestor == Some(self.serial)
+            || (matches!(self.source, Source::Stream)
+                && ancestor.is_some()
+                && self.previous == ancestor)
+    }
+
+    fn matches(&self, reply: &Keys<&str>, on_branch: bool) -> bool {
+        if on_branch {
+            // The tree proves the parent relation even when the immediate
+            // parent is a label or a stream snapshot, not the initiator.
+            let ids = Keys {
+                parent: None,
+                request: reply.request,
+                response: reply.response,
+            };
+            return ids.agrees(&self.origin) && self.stream.as_ref().is_none_or(|s| ids.agrees(s));
+        }
         match &self.stream {
             Some(stream) => reply.identifies(stream) && reply.agrees(&self.origin),
             None => reply.identifies(&self.origin),
@@ -135,7 +166,7 @@ impl OpenTurn {
     }
 
     fn digest(&self, session: Option<&str>) -> Option<String> {
-        if !self.user
+        if !matches!(self.source, Source::User)
             || !self.codex
             || (self.origin.parent.is_none() && self.origin.request.is_none())
         {
@@ -208,10 +239,23 @@ impl Times {
     }
 }
 
+/// Transparent entries inherit a branch by value. Serials never move or get
+/// reused when another branch completes and its pending slot is swapped out.
+#[derive(Clone, Copy, Default)]
+struct Branch {
+    codex: Option<bool>,
+    turn: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct JournalActivity {
+    // A duplicate id is not a unique parent, even if both rows have the
+    // same provider. Legacy rows without parent fields use the linear hint.
+    branches: HashMap<String, Option<Branch>>,
+    next_turn: usize,
     codex: Option<bool>,
     pending: Vec<OpenTurn>,
+    unmetered: Vec<(i64, i64)>,
     closed: Option<OpenTurn>,
     incomplete: bool,
     time_verified: bool,
@@ -242,8 +286,10 @@ impl JournalActivity {
         self.closed.take()?.digest(session_id)
     }
 
-    fn begin(&mut self, entry: &Value, message: &Value, user: bool) {
-        let provider = is_codex(message).or(self.codex);
+    fn begin(&mut self, entry: &Value, message: &Value, user: bool, branch: &mut Branch) {
+        branch.codex = is_codex(message).or(branch.codex);
+        let previous = branch.turn.take();
+        let provider = branch.codex;
         if provider == Some(false) {
             return;
         }
@@ -254,16 +300,20 @@ impl JournalActivity {
         let keys = Keys::read(entry, message, true);
         self.incomplete |= !times.verified || keys.is_err();
         let start = times.at.timestamp_millis();
+        branch.turn = Some(self.next_turn);
         self.pending.push(OpenTurn {
+            serial: self.next_turn,
+            previous,
             start,
             last: start,
-            time_verified: times.verified,
+            verified: times.verified && keys.is_ok(),
             codex: provider == Some(true),
             auxiliary: false,
-            user,
+            source: if user { Source::User } else { Source::Tool },
             origin: keys.unwrap_or_default().owned(),
             stream: None,
         });
+        self.next_turn += 1;
     }
 
     /// Match one specific open turn, not the most recently appended row.
@@ -275,10 +325,13 @@ impl JournalActivity {
         auxiliary: bool,
         times: &Times,
         streaming: bool,
+        parent: Option<Branch>,
     ) -> Option<(usize, bool)> {
         let mut found = None;
         let mut count = 0;
         let mut only = None;
+        let ancestor = parent.and_then(|branch| branch.turn);
+        let mut on_branch = false;
         for (index, turn) in self
             .pending
             .iter()
@@ -287,23 +340,30 @@ impl JournalActivity {
         {
             count += 1;
             only = Some(index);
-            if turn.matches(keys) && found.replace(index).is_some() {
+            let related = turn.on_branch(ancestor);
+            on_branch |= related;
+            if turn.matches(keys, related) && found.replace(index).is_some() {
                 self.invalid();
                 return None;
             }
         }
         let linked = found.is_some();
         if !linked && !streaming && count == 1 {
+            // Legacy pi journals also spell an absent parent as JSON null.
+            // Adjacency establishes a span, never a linked completion.
             found = only.filter(|&i| self.pending[i].legacy_pair(keys));
         }
         let Some(index) = found else {
-            if count != 0 && !streaming {
+            if count != 0 && !streaming && (parent.is_none() || keys.parent.is_none() || on_branch)
+            {
                 self.invalid();
             }
             return None;
         };
         let turn = &self.pending[index];
-        if times.at.timestamp_millis() < turn.last || times.start.is_some_and(|ms| ms < turn.start)
+        if !turn.verified
+            || times.at.timestamp_millis() < turn.last
+            || times.start.is_some_and(|ms| ms < turn.start)
         {
             self.invalid();
             return None;
@@ -311,50 +371,140 @@ impl JournalActivity {
         Some((index, linked))
     }
 
+    /// A batch of tool results or queued prompts is one request only along
+    /// the answered path. Wait for the reply before folding: an earlier
+    /// prompt may still acquire its own stream or a sibling branch.
+    fn close(&mut self, index: usize, keys: &Keys<&str>, codex: bool) -> (OpenTurn, bool) {
+        let mut turn = self.pending.swap_remove(index);
+        if matches!(turn.source, Source::Stream) {
+            return (turn, false);
+        }
+        let mut grouped = false;
+        let request = keys
+            .request
+            .or(turn.origin.request.as_deref())
+            .or_else(|| turn.stream.as_ref()?.request.as_deref());
+        while let Some(serial) = turn.previous {
+            let Some(i) = self.pending.iter().rposition(|t| t.serial == serial) else {
+                break;
+            };
+            let prior = &self.pending[i];
+            if prior.stream.is_some()
+                || (!codex && prior.codex)
+                || (prior.origin.request.is_some() && prior.origin.request.as_deref() != request)
+            {
+                break;
+            }
+            if !prior.verified || prior.last > turn.start {
+                self.invalid();
+                break;
+            }
+            turn.start = prior.start;
+            turn.previous = prior.previous;
+            self.pending.swap_remove(i);
+            grouped = true;
+        }
+        (turn, grouped)
+    }
+
     pub(crate) fn observe(&mut self, entry: &Value) -> Option<(DateTime<Utc>, Option<i64>)> {
         self.closed = None;
         self.time_verified = false;
         let kind = entry.get("type")?.as_str()?;
-        let auxiliary = kind == "model_usage";
-        let message = match kind {
+        let message = if kind == "message" {
+            let Some(message) = entry.get("message") else {
+                self.invalid();
+                return None;
+            };
+            message
+        } else {
+            entry
+        };
+        let parent = parent_id(entry, message);
+        let inherited = parent
+            .ok()
+            .flatten()
+            .and_then(|id| self.branches.get(id).copied());
+        let ambiguous = parent.is_err() || matches!(inherited, Some(None));
+        let root = parent == Ok(None)
+            && (entry.get("parentId").is_some() || entry.get("parent_id").is_some());
+        let inherited = inherited.flatten().or_else(|| root.then(Branch::default));
+        let mut branch = inherited.unwrap_or_default();
+        if parent == Ok(None) && !root {
+            branch.codex = self.codex;
+        }
+        let role = message.get("role").and_then(Value::as_str);
+        let span = match kind {
             "model_change" => {
                 self.codex = is_codex(entry);
+                branch.codex = self.codex;
+                None
+            }
+            "message" if matches!(role, Some("user" | "toolResult")) => {
+                self.incomplete |= ambiguous;
+                self.begin(entry, message, role == Some("user"), &mut branch);
+                None
+            }
+            "message" if role == Some("assistant") => {
+                self.codex = is_codex(message);
+                branch.codex = self.codex;
+                branch.turn = None;
+                self.reply(entry, message, inherited, ambiguous, &mut branch)
+            }
+            "model_usage" => self.reply(entry, entry, None, ambiguous, &mut Branch::default()),
+            "message" if role.is_none() => {
+                self.invalid();
                 return None;
             }
-            "message" => {
-                let Some(message) = entry.get("message") else {
-                    self.invalid();
-                    return None;
-                };
-                match message.get("role").and_then(Value::as_str) {
-                    Some(role @ ("user" | "toolResult")) => {
-                        self.begin(entry, message, role == "user");
-                        return None;
-                    }
-                    Some("assistant") => self.codex = is_codex(message),
-                    _ => return None,
-                }
-                message
-            }
-            "model_usage" => entry,
-            _ => return None,
+            // OMP extensions and non-initiating roles (e.g. developer)
+            // advance the tree without replacing the active request.
+            _ => None,
         };
+        if let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_id(s))
+        {
+            self.branches
+                .entry(id.to_owned())
+                .and_modify(|prior| *prior = None)
+                .or_insert((!ambiguous).then_some(branch));
+        }
+        span
+    }
+
+    fn reply(
+        &mut self,
+        entry: &Value,
+        message: &Value,
+        parent: Option<Branch>,
+        ambiguous: bool,
+        branch: &mut Branch,
+    ) -> Option<(DateTime<Utc>, Option<i64>)> {
+        let auxiliary = entry.get("type")?.as_str()? == "model_usage";
+        let reason = message.get("stopReason").and_then(Value::as_str);
+        let pending = matches!(reason, Some("pending" | "streaming" | "in_progress"));
         match is_codex(message) {
             Some(false) => {
-                if self.pending.iter().any(|turn| turn.auxiliary == auxiliary) {
-                    // A user with no provider context may belong to a different
-                    // provider. Never discard other outstanding requests.
-                    let matched = Times::read(entry, message, !auxiliary)
-                        .filter(|times| times.verified)
-                        .and_then(|times| {
-                            let keys = Keys::read(entry, message, false).ok()?;
-                            self.matching(&keys, auxiliary, &times, false)
-                        });
-                    match matched {
-                        Some((i, _)) if !self.pending[i].codex => {
-                            self.pending.swap_remove(i);
+                if !pending && self.pending.iter().any(|turn| turn.auxiliary == auxiliary) {
+                    // Only an unassigned prompt can turn out to belong to a
+                    // foreign provider. A known separate branch is unrelated.
+                    let times = Times::read(entry, message, !auxiliary);
+                    let keys = Keys::read(entry, message, false);
+                    let (Some(times), Ok(keys)) = (times.filter(|t| t.verified), keys) else {
+                        self.invalid();
+                        return None;
+                    };
+                    if ambiguous {
+                        self.invalid();
+                    } else if let Some((i, _)) =
+                        self.matching(&keys, auxiliary, &times, false, parent)
+                    {
+                        if self.pending[i].codex {
+                            self.invalid();
+                        } else {
+                            self.close(i, &keys, false);
                         }
-                        _ => self.invalid(),
                     }
                 }
                 return None;
@@ -372,51 +522,61 @@ impl JournalActivity {
         let end = times.at.timestamp_millis();
         self.time_verified = times.verified;
         let mut start = times.start;
-        let pending = matches!(
-            message.get("stopReason").and_then(Value::as_str),
-            Some("pending" | "streaming" | "in_progress")
+        let terminal = matches!(
+            reason,
+            Some("stop" | "length" | "toolUse" | "aborted" | "error")
         );
         let missing = !message.get("usage").is_some_and(Value::is_object);
-        if !pending && !missing && self.pending.is_empty() {
-            self.incomplete |= !times.verified;
-            return Some((times.at, start.filter(|ms| *ms < end)));
-        }
+        let streaming = pending || (missing && !terminal);
         let keys = Keys::read(entry, message, false);
-        let certain = times.verified && keys.is_ok();
+        let known_state =
+            pending || terminal || message.get("stopReason").is_none_or(Value::is_null);
+        let certain = times.verified && keys.is_ok() && !ambiguous && known_state;
         self.incomplete |= !certain;
         let keys = keys.unwrap_or_default();
         let matched = if certain {
-            self.matching(&keys, auxiliary, &times, pending || missing)
+            self.matching(&keys, auxiliary, &times, streaming, parent)
         } else {
             None
         };
-        if pending || missing {
+        if streaming {
             self.incomplete |= !pending;
             if let Some((i, _)) = matched {
                 let turn = &mut self.pending[i];
                 turn.codex = true;
                 turn.stream(&keys, end);
+                branch.turn = Some(turn.serial);
             } else {
+                branch.turn = Some(self.next_turn);
                 self.pending.push(OpenTurn {
+                    serial: self.next_turn,
+                    previous: parent.and_then(|branch| branch.turn),
                     start: start.unwrap_or(end),
                     last: end,
-                    time_verified: times.verified,
+                    verified: certain,
                     auxiliary,
                     codex: true,
-                    user: false,
+                    source: Source::Stream,
                     origin: Keys::default(),
                     stream: Some(keys.owned()),
                 });
+                self.next_turn += 1;
             }
             return None;
         }
         if let Some((index, linked)) = matched {
-            let turn = self.pending.swap_remove(index);
-            self.time_verified &= turn.time_verified;
-            start = Some(start.map_or(turn.start, |ms| ms.min(turn.start)));
-            if linked && !self.incomplete && start == Some(turn.start) && turn.start < end {
+            let (turn, grouped) = self.close(index, &keys, true);
+            start = Some(turn.start);
+            if linked && !grouped && !missing && !self.incomplete && turn.start < end {
                 self.closed = Some(turn);
             }
+        }
+        if missing {
+            // A terminal cancellation/error can have no usage object. It is
+            // still activity, but cannot become a metered fact or repair.
+            self.incomplete |= message.get("usage").is_some_and(|v| !v.is_null());
+            self.unmetered.push((start.unwrap_or(end), end));
+            return None;
         }
         Some((times.at, start.filter(|ms| *ms < end)))
     }
@@ -425,6 +585,7 @@ impl JournalActivity {
     /// intervals remain vetoes, even when more than one prevents a repair.
     pub(crate) fn finish(self, activity: &mut Vec<(i64, i64)>) -> bool {
         let mut complete = !self.incomplete;
+        activity.extend(self.unmetered);
         for turn in self.pending {
             activity.push((turn.start, i64::MAX));
             complete &= turn.codex && turn.start >= 1_000_000_000_000;
@@ -434,5 +595,9 @@ impl JournalActivity {
 }
 
 fn is_codex(message: &Value) -> Option<bool> {
-    Some(message.get("provider")?.as_str()? == "openai-codex")
+    let provider = message.get("provider")?.as_str()?;
+    valid_id(provider).then_some(provider == "openai-codex")
 }
+
+#[cfg(test)]
+mod tests;

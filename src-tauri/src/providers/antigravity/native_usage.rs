@@ -141,6 +141,35 @@ struct NativeEvent {
 }
 
 impl NativeEvent {
+    // Both layouts shipped as schema 1. Decode the UUID directly as u128:
+    // a JSON Value or an untagged enum can lose precision before hashing it.
+    fn from_legacy(json: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct LegacyEvent {
+            session: u128,
+            step_index: u64,
+            observation: Option<Observation>,
+        }
+
+        let legacy: LegacyEvent = serde_json::from_str(json)?;
+        let session = hash_session(legacy.session);
+        let step = match u32::try_from(legacy.step_index) {
+            Ok(index) => step_digest(&session, index),
+            // A legacy-only wide index must neither disappear nor alias a live u32 step.
+            Err(_) => {
+                let mut key = [0; 40];
+                key[..32].copy_from_slice(&session);
+                key[32..].copy_from_slice(&legacy.step_index.to_be_bytes());
+                sha256_hex(&key)
+            }
+        };
+        Ok(Self {
+            session,
+            step,
+            observation: legacy.observation,
+        })
+    }
+
     fn merge(existing: &Self, incoming: &Self) -> Self {
         let observation = existing
             .observation
@@ -312,8 +341,14 @@ fn scan_at(
             storage.prune_log_events(PROVIDER_ID, &receipts)?;
         }
     }
-    let mut retained: Vec<NativeEvent> =
-        storage.load_usage_events(PROVIDER_ID, IDENTITY_KEY, LEDGER_SCHEMA)?;
+    let mut retained = storage.load_usage_events_rekeyed(
+        PROVIDER_ID,
+        IDENTITY_KEY,
+        LEDGER_SCHEMA,
+        NativeEvent::from_legacy,
+        |event| &event.step,
+        NativeEvent::merge,
+    )?;
     // Only lost observations have no date to scope the uncertainty to. Model
     // conflicts still carry their counters and timestamp as unattributed usage.
     partial |= retained.iter().any(|event| event.observation.is_none());
@@ -485,7 +520,11 @@ fn session_uuid(name: &str) -> Option<u128> {
 }
 
 fn session_digest(name: &str) -> Option<Session> {
-    Some(Sha256::digest(session_uuid(name)?.to_be_bytes()).into())
+    session_uuid(name).map(hash_session)
+}
+
+fn hash_session(uuid: u128) -> Session {
+    Sha256::digest(uuid.to_be_bytes()).into()
 }
 
 fn step_digest(session: &Session, step: u32) -> String {
@@ -710,6 +749,135 @@ mod tests {
         fs::remove_dir_all(home.join(".gemini")).unwrap();
         let storage = Storage::open(&db).unwrap();
         assert_events(scan_home(&storage, Some(home)).unwrap());
+    }
+
+    #[derive(Serialize)]
+    struct CostEvent {
+        session: u128,
+        step_index: u64,
+        observation: Option<Observation>,
+    }
+
+    fn cost_event(index: u64, output: u64) -> CostEvent {
+        CostEvent {
+            session: session_uuid(SESSION).unwrap(),
+            step_index: index,
+            observation: Some(Observation {
+                timestamp: TIME.parse().unwrap(),
+                source: Source::Cli,
+                model: Some("gemini-4-neon".into()),
+                model_from_generation: false,
+                usage: UsageBuckets {
+                    input_tokens: Some(2),
+                    cache_read_tokens: Some(11),
+                    output_tokens: Some(output),
+                },
+            }),
+        }
+    }
+
+    fn seed_cost(storage: &Storage, events: &[CostEvent]) {
+        storage
+            .record_usage_events(PROVIDER_ID, IDENTITY_KEY, LEDGER_SCHEMA, events, |event| {
+                usage_event_key(&(event.session, event.step_index))
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrades_deleted_cost_history_without_truncating_uuid_or_wide_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("ledger.sqlite");
+        let storage = Storage::open(&db).unwrap();
+        seed_cost(&storage, &[cost_event(1, 3), cost_event((1 << 32) + 1, 4)]);
+        let mut other = cost_event(1, 5);
+        other.session = session_uuid(OTHER_SESSION).unwrap();
+        seed_cost(&storage, &[other]);
+        let assert_history = |storage: &Storage| {
+            let events = scan_home(storage, None).unwrap();
+            let mut totals: Vec<_> = events.iter().map(|event| event.total).collect();
+            totals.sort_unstable();
+            assert_eq!(totals, [16, 17, 18]);
+            assert!(events.iter().all(|event| event.model == "gemini-4-neon"));
+        };
+        assert_history(&storage);
+        let ledger: Vec<NativeEvent> = storage
+            .load_usage_events(PROVIDER_ID, IDENTITY_KEY, LEDGER_SCHEMA)
+            .unwrap();
+        let session = session_digest(SESSION).unwrap();
+        assert!(ledger
+            .iter()
+            .any(|event| { event.session == session && event.step == step_digest(&session, 1) }));
+        let stored = serde_json::to_string(&ledger).unwrap();
+        assert!(!stored.contains("step_index"));
+        assert!(!stored.contains(&session_uuid(SESSION).unwrap().to_string()));
+        drop(storage);
+        assert_history(&Storage::open(&db).unwrap());
+    }
+
+    #[test]
+    fn merges_cost_and_digest_rows_before_projection_and_preserves_conflicts_on_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let db = home.join("ledger.sqlite");
+        let storage = Storage::open(&db).unwrap();
+        let lines = [line(1, 3, None), line(2, 4, None), line(3, 3, None)].join("\n");
+        write_transcript(&home, "antigravity", SESSION, &lines);
+        assert_eq!(scan_home(&storage, Some(&home)).unwrap().len(), 3);
+        let mut partial = cost_event(1, 3);
+        partial.observation.as_mut().unwrap().usage.input_tokens = None;
+        let mut conflict = cost_event(3, 3);
+        conflict.observation = None;
+        seed_cost(
+            &storage,
+            &[partial, cost_event(2, 3), conflict, cost_event(4, 5)],
+        );
+        fs::remove_dir_all(home.join(".gemini")).unwrap();
+        let assert_merged = |storage: &Storage| {
+            let (events, partial) = scan_at(storage, Some(&home)).unwrap();
+            assert!(partial);
+            assert_eq!(events.len(), 2);
+            let merged = events.iter().find(|event| event.total == 16).unwrap();
+            assert_eq!(merged.source, "Antigravity App");
+            assert_eq!(merged.model, "gemini-4-neon");
+            assert!(merged.pricing_complete);
+            assert!(events.iter().any(|event| event.total == 18));
+            let rows: Vec<NativeEvent> = storage
+                .load_usage_events(PROVIDER_ID, IDENTITY_KEY, LEDGER_SCHEMA)
+                .unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.iter().filter(|e| e.observation.is_none()).count(), 2);
+        };
+        assert_merged(&storage);
+        drop(storage);
+        write_transcript(&home, "antigravity-ide", SESSION, &line(4, 5, None));
+        write_transcript(&home, "antigravity-cli", SESSION, &lines);
+        assert_merged(&Storage::open(&db).unwrap());
+    }
+
+    #[test]
+    fn rolls_back_rekeying_if_canonical_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("ledger.sqlite");
+        let storage = Storage::open(&db).unwrap();
+        seed_cost(&storage, &[cost_event(1, 3), cost_event(2, 4)]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_upgrade BEFORE INSERT ON local_usage_events
+             BEGIN SELECT RAISE(ABORT, 'failed write'); END;",
+        )
+        .unwrap();
+        assert!(scan_home(&storage, None).is_err());
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM local_usage_events WHERE instr(event_json, 'step_index') > 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        conn.execute_batch("DROP TRIGGER reject_upgrade").unwrap();
+        assert_eq!(scan_home(&storage, None).unwrap().len(), 2);
     }
 
     #[test]

@@ -173,7 +173,8 @@ impl Storage {
                 let mut stmt = db.prepare(
                     "SELECT event_json FROM local_usage_events INDEXED BY omp_ledger_time
                     WHERE provider_id='omp' AND schema_version=1 AND identity_key=?1
-                    AND unixepoch(json_extract(event_json,'$.timestamp'))>=?2 ORDER BY event_key",
+                    AND unixepoch(json_extract(event_json,'$.timestamp'))>=?2
+                    ORDER BY unixepoch(json_extract(event_json,'$.timestamp')),event_key",
                 )?;
                 let mut rows = stmt.query(params![owner, from.div_euclid(1000) - 600])?;
                 let mut events = Vec::new();

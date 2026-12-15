@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
@@ -26,7 +25,7 @@ mod discovery;
 mod history;
 mod session;
 
-use super::log_usage::LogCacheError;
+use super::log_usage::{JournalSummary, LogCacheError};
 use discovery::{discover_omp_files, local_directory, local_file_state, LocalFileState};
 use session::{
     merge_session_event, normalize_anonymous_occurrences, parse_session_usage, SessionUsageEvent,
@@ -49,9 +48,8 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
-// v24 preserves duplicate-key counterevidence and scopes disputes to their origin.
-// Older caches can recover facts, not prove a live scan is complete.
-const SESSION_CACHE_SCHEMA_VERSION: u8 = 24;
+// v25 binds branch-aware activity evidence to the same file as the usage receipt.
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 25;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
 #[cfg(test)]
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -204,6 +202,7 @@ pub(super) fn retain_home(
         |path| discovered.open(path),
         |path| discovered.accepts_legacy_path(path),
         discovery_complete,
+        now,
         &mut evidence,
         |_| true,
     )?;
@@ -326,6 +325,7 @@ pub(super) fn scan_sessions_into(
         },
         |path| path.starts_with(&directory) || path.starts_with(source.directory),
         true,
+        now,
         &mut evidence,
         |event| {
             source.allowed_models.is_empty()
@@ -405,19 +405,46 @@ fn event_key(event: &SessionUsageEvent) -> Result<String, serde_json::Error> {
     )
 }
 
+impl JournalSummary {
+    fn replay(self, now: DateTime<Utc>, evidence: &mut Evidence) {
+        // Neither an old start in a still-written journal nor a recent turn
+        // in a restored file can expire. Keep a full weekly window plus the
+        // silence guard on BOTH sides of the historical uncertainty bound.
+        const WINDOW: i64 = 604_800_000 + 600_000;
+        let through = self.latest_ms.saturating_add(WINDOW);
+        let archived = self.latest_ms > 0 && through < now.timestamp_millis() - WINDOW;
+        if !archived {
+            evidence.complete &= !self.incomplete;
+            evidence.links.extend(self.links);
+        } else if self.incomplete {
+            // A damaged entry has no trustworthy lower bound. Its history
+            // cannot certify silence, but must not poison every future poll.
+            evidence.conflicts.push((1, through));
+        }
+        for (start, end) in self.activity {
+            if archived && end == i64::MAX && start <= self.latest_ms {
+                // Not a witnessed completion: never emit a repair link.
+                evidence.conflicts.push((start, through));
+            } else {
+                evidence.activity.push((start, end));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn retain_session_events(
     storage: &Storage,
     cache_key: &str,
     identity_key: &str,
     paths: &[PathBuf],
-    opener: impl Fn(&Path) -> io::Result<Option<fs::File>>,
-    accepts_legacy_path: impl Fn(&Path) -> bool,
+    opener: impl Fn(&Path) -> io::Result<Option<fs::File>> + Sync,
+    accepts_legacy_path: impl Fn(&Path) -> bool + Sync,
     discovery_complete: bool,
+    now: DateTime<Utc>,
     evidence: &mut Evidence,
     include: impl Fn(&SessionUsageEvent) -> bool,
 ) -> Result<bool, LogCacheError> {
-    let evidence = RefCell::new(evidence);
     let exclude_image_usage = cache_key == OMP_CACHE_KEY;
     super::log_usage::retain_log_usage_with_normalization(
         storage,
@@ -434,14 +461,12 @@ fn retain_session_events(
         discovery_complete,
         |content| {
             let mut images = Vec::new();
-            let result = parse_session_usage(
-                content,
-                exclude_image_usage.then_some(&mut images),
-                &mut evidence.borrow_mut(),
-            )?;
-            storage.record_omp_images(identity_key, &images)?;
-            Ok(result)
+            let (events, mut summary) =
+                parse_session_usage(content, exclude_image_usage.then_some(&mut images))?;
+            summary.images = images;
+            Ok((events, summary))
         },
+        |summary| summary.replay(now, evidence),
         |path, events| {
             // Recovered legacy caches may still contain image calls.
             if exclude_image_usage && events.iter().any(SessionUsageEvent::is_image_usage) {
@@ -502,11 +527,22 @@ fn select_session_events(
                 && (end == i64::MAX || end <= now.timestamp_millis())
         });
     }
-    events.sort_by_key(|event| (event.timestamp, !event.has_tokens()));
+    // The archive index already orders the suffix by second and event key.
+    // Only sort within those seconds, preserving stable ties. A full replay
+    // or a legacy cache still needs the ordinary chronological sort.
+    let order = |event: &SessionUsageEvent| (event.timestamp, !event.has_tokens());
+    if events.is_sorted_by_key(|event| event.timestamp.timestamp()) {
+        for second in events.chunk_by_mut(|a, b| a.timestamp.timestamp() == b.timestamp.timestamp())
+        {
+            second.sort_by_key(order);
+        }
+    } else {
+        events.sort_by_key(order);
+    }
     evidence.activity.reserve(events.len());
     // References keep the response identifiers out of an extra allocation per event.
     let mut seen_ids = HashMap::new();
-    let mut seen_responses = HashMap::new();
+    let mut seen_responses = HashMap::with_capacity(events.len());
     let mut duplicates = Vec::new();
     for (index, event) in events.iter().enumerate() {
         let (start, end) = event.interval();
@@ -521,10 +557,10 @@ fn select_session_events(
         }
         // Entry IDs are only eight hex characters. A fork inherits the timestamp and
         // model too, while an unrelated request may legitimately reuse the short ID.
-        let id = event
-            .id
-            .as_deref()
-            .map(|id| (id, event.timestamp, event.model.as_str()));
+        if index != 0 && events[index - 1].timestamp != event.timestamp {
+            seen_ids.clear();
+        }
+        let id = event.id.as_deref().map(|id| (id, event.model.as_str()));
         let response = event.response_id.as_deref();
         let prior = id
             .and_then(|key| seen_ids.get(&key).copied())

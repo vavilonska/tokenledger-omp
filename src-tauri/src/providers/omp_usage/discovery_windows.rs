@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io,
@@ -48,6 +49,53 @@ const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 pub(super) fn open(path: &Path, kind: Kind) -> io::Result<LocalState<Opened>> {
+    open_inner(path, kind, None)
+}
+
+/// Only the last path's ancestors survive. Sorted journals and depth-first
+/// directory walks can share prefixes without keeping a handle per directory.
+#[derive(Debug, Default)]
+pub(super) struct ParentChain {
+    volume: OsString,
+    path: PathBuf,
+    handles: Vec<File>,
+}
+
+impl ParentChain {
+    pub(super) fn open_known(&mut self, path: &Path, kind: Kind) -> io::Result<LocalState<Opened>> {
+        let Some(parent) = path.parent() else {
+            return open(path, kind);
+        };
+        while !self.handles.is_empty() && !parent.starts_with(&self.path) {
+            self.handles.pop();
+            self.path.pop();
+        }
+        let reused = !self.handles.is_empty();
+        let result = open_inner(path, kind, Some(self));
+        if matches!(result, Ok(LocalState::Present(_))) {
+            if parent.as_os_str() != self.path.as_os_str() {
+                parent.clone_into(&mut self.path);
+            }
+        } else {
+            self.handles.clear();
+            // A relative miss may be from a renamed directory. Only a fresh,
+            // independent walk can establish that a listed file disappeared.
+            if reused && kind == Kind::File && matches!(result, Ok(LocalState::Missing)) {
+                return Ok(match open(path, kind)? {
+                    LocalState::Missing => LocalState::Missing,
+                    _ => LocalState::Rejected,
+                });
+            }
+        }
+        result
+    }
+}
+
+fn open_inner(
+    path: &Path,
+    kind: Kind,
+    mut parents: Option<&mut ParentChain>,
+) -> io::Result<LocalState<Opened>> {
     let mut parts = path.components().peekable();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return Ok(LocalState::Rejected);
@@ -61,21 +109,47 @@ pub(super) fn open(path: &Path, kind: Kind) -> io::Result<LocalState<Opened>> {
     let Some(root) = local_volume_root(drive)? else {
         return Ok(LocalState::Rejected);
     };
-    let mut file = OpenOptions::new()
-        .access_mode(
-            DIRECTORY_ACCESS
-                | if parts.peek().is_none() {
-                    FILE_LIST_DIRECTORY
-                } else {
-                    0
-                },
-        )
-        .share_mode(SHARE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(root)?;
-    if !matches_kind(&file, Kind::Directory)? {
-        return Ok(LocalState::Rejected);
-    }
+    let mut file = if let Some(chain) = parents.as_deref_mut().filter(|c| !c.handles.is_empty()) {
+        // The DOS mapping and directory attributes can change in place.
+        // Never resume from an alias, a reparse point or a moved parent.
+        if chain.volume != root {
+            return Ok(LocalState::Rejected);
+        }
+        for directory in &chain.handles {
+            if !matches_kind(directory, Kind::Directory)? {
+                return Ok(LocalState::Rejected);
+            }
+        }
+        let directory = chain.handles.pop().expect("nonempty parent chain");
+        if matching_final_path(&directory, &chain.path)?.as_deref() != Some(chain.path.as_path()) {
+            return Ok(LocalState::Rejected);
+        }
+        let Ok(relative) = path.strip_prefix(&chain.path) else {
+            return Ok(LocalState::Rejected);
+        };
+        parts = relative.components().peekable();
+        directory
+    } else {
+        let directory = OpenOptions::new()
+            .access_mode(
+                DIRECTORY_ACCESS
+                    | if parts.peek().is_none() {
+                        FILE_LIST_DIRECTORY
+                    } else {
+                        0
+                    },
+            )
+            .share_mode(SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&root)?;
+        if !matches_kind(&directory, Kind::Directory)? {
+            return Ok(LocalState::Rejected);
+        }
+        if let Some(chain) = parents.as_deref_mut() {
+            chain.volume = root;
+        }
+        directory
+    };
 
     let mut wide_name = Vec::new();
     while let Some(part) = parts.next() {
@@ -86,11 +160,15 @@ pub(super) fn open(path: &Path, kind: Kind) -> io::Result<LocalState<Opened>> {
         let expected_kind = if final_part { kind } else { Kind::Directory };
         wide_name.clear();
         wide_name.extend(name.encode_wide());
-        file = match open_child(&file, &mut wide_name, expected_kind, final_part)? {
+        let child = match open_child(&file, &mut wide_name, expected_kind, final_part)? {
             LocalState::Present(child) => child,
             LocalState::Missing => return Ok(LocalState::Missing),
             LocalState::Rejected => return Ok(LocalState::Rejected),
         };
+        if let Some(chain) = parents.as_deref_mut() {
+            chain.handles.push(file);
+        }
+        file = child;
         if !matches_kind(&file, expected_kind)? {
             return Ok(LocalState::Rejected);
         }
@@ -102,7 +180,10 @@ pub(super) fn open(path: &Path, kind: Kind) -> io::Result<LocalState<Opened>> {
     let Some(actual) = matching_final_path(&file, path)? else {
         return Ok(LocalState::Rejected);
     };
-    Ok(LocalState::Present(Opened { file, path: actual }))
+    Ok(LocalState::Present(Opened {
+        file,
+        path: actual.into_owned(),
+    }))
 }
 
 fn open_child(
@@ -189,7 +270,7 @@ fn matches_kind(file: &File, kind: Kind) -> io::Result<bool> {
         && (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) == (kind == Kind::Directory))
 }
 
-fn matching_final_path(file: &File, path: &Path) -> io::Result<Option<PathBuf>> {
+fn matching_final_path<'a>(file: &File, path: &'a Path) -> io::Result<Option<Cow<'a, Path>>> {
     let mut buffer = [0; 512];
     let mut len = final_path(file, &mut buffer)?;
     let mut large;
@@ -209,7 +290,7 @@ fn matching_final_path(file: &File, path: &Path) -> io::Result<Option<PathBuf>> 
             })?
     };
     if path.as_os_str().encode_wide().eq(actual.iter().copied()) {
-        return Ok(Some(path.to_path_buf()));
+        return Ok(Some(Cow::Borrowed(path)));
     }
     let expected: Vec<_> = path.as_os_str().encode_wide().collect();
     // SAFETY: CompareStringOrdinal accepts counted UTF-16 slices.
@@ -218,7 +299,7 @@ fn matching_final_path(file: &File, path: &Path) -> io::Result<Option<PathBuf>> 
     }
     local_absolute_path(Path::new(&OsString::from_wide(actual)))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid OMP handle path"))
-        .map(Some)
+        .map(|path| Some(Cow::Owned(path)))
 }
 
 fn final_path(file: &File, buffer: &mut [u16]) -> io::Result<usize> {

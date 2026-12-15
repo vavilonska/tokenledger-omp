@@ -1,5 +1,14 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.24 本地用量热修 / Local usage hotfix
+
+- Antigravity 首次刷新时将旧步骤转为摘要键，与已有记录合并。已删除会话的历史用量仍保留，重复扫描不重复计数。
+- Oh My Pi 沿会话分支匹配回复，包括工具并发返回和穿插的设置变更。已读会话可复用；仍在进行或归属不明的请求不会被视为静默。长期停写的旧会话只限制历史区间。
+
+Antigravity merges old and current step records under hashed keys, including usage from deleted transcripts.
+Oh My Pi follows reply branches through settings changes and parallel tool results. Unchanged files can be reused
+without treating open or ambiguous activity as silence. Long-inactive journals no longer block every future week.
+
 ## 0.5.23 Codex 订阅周额度（源码） / Weekly subscription estimates (source)
 
 - 当前周和历史周分别估算。API／credits 两种显示模式共用同一周的订阅估算，不再从 API 牌价外推。

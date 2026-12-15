@@ -16,6 +16,8 @@
 
 基于 [OpenQuota](https://github.com/deviffyy/OpenQuota) 的独立桌面用量面板。集中查看 AI 编程工具的额度、重置时间、Token 用量和费用估算，支持 **Oh My Pi 与 Codex 同账号用量合并、周额度估算和重置周期历史**。
 
+**0.5.24 热修**：Antigravity 自动合并新旧账本，保留已删除会话的历史用量。Oh My Pi 刷新会复用未变化的会话，并保留未结束请求对周额度估算的限制。
+
 **0.5.23 源码：Codex 订阅周额度**。进度、节奏和历史图仍看服务端的共享已用比例。周额度改用本机同账号的 Codex 和 Oh My Pi 用量估算，不再拿 API 牌价外推。证据不足时仍可看已知小计，额度显示未知。详见 [Codex 估算规则](docs/providers/codex.md)。
 
 **当前源码**：启用 [Antigravity](docs/providers/antigravity.md) 后，默认从本机标准 `.gemini` 目录和明确标记为 `google-antigravity` 的 pi 记录提取计量数据。Gemini 5 小时／周额度用本机 API 正价和服务器报告的已用比例估算，不是云端账号余额。额度仍优先使用 statusline，必要时整份切换到官方 CLI `/usage`，不直接读取登录凭据，不调用 OAuth 或私有 RPC。
@@ -112,6 +114,8 @@ corepack pnpm build:installer
 ## English
 
 An independent desktop usage dashboard based on [OpenQuota](https://github.com/deviffyy/OpenQuota), showing AI coding quotas, resets, tokens and estimated costs. It supports **same-account Oh My Pi/Codex usage merging, weekly quota estimates and reset-cycle history**.
+
+**0.5.24 hotfix.** Antigravity merges legacy and current ledger entries without losing usage from deleted sessions. Oh My Pi reuses unchanged journals while keeping open requests visible to weekly estimates.
 
 **0.5.23 source: Codex weekly subscription estimates.** Progress, pacing and history charts still use the server's shared percentage. The allowance now uses local same-account Codex and Oh My Pi usage, not API list prices. If the evidence is insufficient, known subtotals remain available without a projected allowance. See the [Codex estimation guide](docs/providers/codex.md).
 

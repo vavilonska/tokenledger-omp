@@ -82,7 +82,26 @@ impl DiscoveredFiles {
             return Err(rejected_path());
         }
 
-        let opened = match platform::open(path, Kind::File)? {
+        #[cfg(windows)]
+        let result = if listed {
+            // Each reader checks out its own ancestor chain. Never hold
+            // the pool lock while opening or validating a file.
+            let pool = &self.discovery.parents;
+            let mut chain = pool
+                .lock()
+                .map_err(|_| rejected_path())?
+                .pop()
+                .unwrap_or_default();
+            let result = chain.open_known(path, Kind::File);
+            pool.lock().map_err(|_| rejected_path())?.push(chain);
+            result
+        } else {
+            // Recovery must prove absence from the volume, never from an old handle.
+            platform::open(path, Kind::File)
+        };
+        #[cfg(not(windows))]
+        let result = platform::open(path, Kind::File);
+        let opened = match result? {
             LocalState::Missing => return Ok(None),
             LocalState::Rejected => return Err(rejected_path()),
             LocalState::Present(opened) if listed && opened.path == path => opened,
@@ -496,6 +515,8 @@ pub(super) fn local_file_state(path: &Path) -> io::Result<LocalFileState> {
 #[derive(Debug, Default)]
 struct DiscoveryReads {
     incomplete: bool,
+    #[cfg(windows)]
+    parents: std::sync::Mutex<Vec<platform::ParentChain>>,
 }
 
 impl DiscoveryReads {
@@ -529,10 +550,20 @@ impl DiscoveryReads {
         path: &Path,
         mut visit: impl FnMut(&mut Self, PathBuf, Kind) -> io::Result<()>,
     ) {
-        let Some(Opened { file, path }) = self
-            .read(platform::open(path, Kind::Directory))
-            .and_then(LocalState::present)
-        else {
+        #[cfg(windows)]
+        let result = self
+            .parents
+            .get_mut()
+            .map_err(|_| rejected_path())
+            .and_then(|parents| {
+                if parents.is_empty() {
+                    parents.push(platform::ParentChain::default());
+                }
+                parents[0].open_known(path, Kind::Directory)
+            });
+        #[cfg(not(windows))]
+        let result = platform::open(path, Kind::Directory);
+        let Some(Opened { file, path }) = self.read(result).and_then(LocalState::present) else {
             // This was a known directory. It may have changed since discovery.
             self.incomplete = true;
             return;
@@ -867,6 +898,47 @@ mod tests {
         assert!(files.open(&root.join("unlisted.jsonl")).is_err());
         journal(&legacy, "not-discovered", None, false);
         assert!(files.open(&legacy).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_parent_cannot_supply_journals_or_prove_absence() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let project = home.join("agent/sessions/project");
+        let first = project.join("first.jsonl");
+        let second = project.join("second.jsonl");
+        let legacy = project.join("legacy.jsonl");
+        journal(&first, "first", None, false);
+        journal(&second, "second", None, false);
+        let files = discover_omp_files(&home, &[]).unwrap();
+        assert!(files.open(&first).unwrap().is_some());
+        assert!(files.open(&legacy).unwrap().is_none());
+
+        fs::rename(&project, home.join("moved")).unwrap();
+        fs::write(&project, "not a directory").unwrap();
+        assert!(files.open(&legacy).is_err());
+        assert!(files.open(&second).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cached_parent_does_not_authorize_replacement_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let project = home.join("agent/sessions/project");
+        let first = project.join("first.jsonl");
+        let second = project.join("second.jsonl");
+        journal(&first, "first", None, false);
+        journal(&second, "second", None, false);
+        let files = discover_omp_files(&home, &[]).unwrap();
+        assert!(files.open(&first).unwrap().is_some());
+        fs::remove_file(&second).unwrap();
+        fs::create_dir(&second).unwrap();
+        assert!(files.open(&second).is_err());
+        fs::remove_dir(&second).unwrap();
+        assert!(files.open(&first).unwrap().is_some());
+        assert!(files.open(&second).unwrap().is_none());
     }
 
     #[cfg(windows)]

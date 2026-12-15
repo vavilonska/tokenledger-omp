@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod strict_fields;
+pub(super) use strict_fields::parse_omp_json;
 
 pub(super) fn parse_usage_json(line: &str) -> serde_json::Result<serde_json::Value> {
     serde_json::from_str::<strict_fields::Record>(line).map(|record| record.0)
@@ -414,6 +415,19 @@ where
     ))
 }
 
+/// Per-snapshot evidence that cannot be reconstructed from metered rows.
+/// Links contain digests, never raw request IDs or message payloads.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct JournalSummary {
+    pub incomplete: bool,
+    pub latest_ms: i64,
+    pub activity: Vec<(i64, i64)>,
+    pub links: Vec<(i64, i64, String)>,
+    // Committed with the checked snapshot, not part of the receipt payload.
+    #[serde(skip)]
+    pub images: Vec<(String, i64, i64)>,
+}
+
 /// Retains guarded logs and normalizes both newly parsed and recovered events. The opener must
 /// return a readable file positioned at its start, or `Ok(None)` only for a proven missing path.
 /// An untrusted path or a read error must return `Err`.
@@ -422,42 +436,40 @@ where
 /// explicit compatibility for the cached events. Stamped caches carry their own owner proof
 /// and are written only after retention.
 #[allow(clippy::too_many_arguments)]
-pub fn retain_log_usage_with_normalization<T>(
+pub(super) fn retain_log_usage_with_normalization<T>(
     storage: &Storage,
     provider_id: &str,
     identity_key: &str,
     identity_provider: &str,
     schema_version: u8,
-    compatible_cache: impl Fn(u8, &[T]) -> bool,
+    compatible_cache: impl Fn(u8, &[T]) -> bool + Sync,
     oldest_cache_schema: u8,
     paths: &[std::path::PathBuf],
-    opener: impl Fn(&Path) -> io::Result<Option<File>>,
-    accept_legacy_path: impl Fn(&Path) -> bool,
+    opener: impl Fn(&Path) -> io::Result<Option<File>> + Sync,
+    accept_legacy_path: impl Fn(&Path) -> bool + Sync,
     prune_unlisted_stamped: bool,
     discovery_complete: bool,
-    parse: impl Fn(&str) -> Result<(Vec<T>, bool, bool), StorageError>,
+    parse: impl Fn(&str) -> Result<(Vec<T>, JournalSummary), StorageError> + Sync,
+    mut replay: impl FnMut(JournalSummary),
     normalize: impl Fn(&Path, &mut Vec<T>) -> Result<(), StorageError>,
     event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
     include: impl Fn(&T) -> bool,
     merge: Option<fn(&T, &T) -> T>,
 ) -> Result<bool, LogCacheError>
 where
-    T: Serialize + DeserializeOwned,
+    T: Serialize + DeserializeOwned + Send,
 {
     let record = |path: &Path, events: &mut Vec<T>| {
         normalize(path, events)?;
         events.retain(&include);
         if let Some(merge) = merge {
-            storage.record_usage_events_with_reconciliation(
+            storage.record_usage_events_merged(
                 provider_id,
                 identity_key,
                 1,
                 events,
                 &event_key,
-                &event_key,
-                |_| Ok(None),
-                |_, _| None,
-                merge,
+                |incoming, retained| Some(merge(retained, incoming)),
             )
         } else {
             storage.record_usage_events(provider_id, identity_key, 1, events, &event_key)
@@ -528,30 +540,73 @@ where
             }
         }
     }
-    for path in paths {
-        let retained = match opener(path) {
-            Ok(Some(file)) => retain_guarded_log(
+    let read = |path: &Path| match opener(path) {
+        Ok(Some(file)) => read_guarded_snapshot(
+            storage,
+            provider_id,
+            path,
+            file,
+            schema_version,
+            &compatible_cache,
+            &identity_hash,
+            || legacy(path),
+            &parse,
+        ),
+        _ => Ok(None),
+    };
+    let mut commit = |path: &Path, snapshot: Option<GuardedLog<T>>| -> Result<(), LogCacheError> {
+        if let Some(snapshot) = snapshot {
+            let summary = snapshot.commit(
                 storage,
                 provider_id,
                 path,
-                file,
                 schema_version,
-                &compatible_cache,
                 &identity_hash,
-                || legacy(path),
-                &parse,
-                |events| record(path, events),
-            )?,
-            _ => false,
-        };
-        if retained {
+                |events, images| {
+                    storage.record_omp_images(identity_key, images)?;
+                    record(path, events)
+                },
+            )?;
+            replay(summary);
             crate::logging::local_usage_file_recovered(provider_id, path);
-            continue;
+        } else {
+            // Only missing, unreadable or unstable snapshots block pruning.
+            crate::logging::local_usage_file_failed(provider_id, path);
+            complete = false;
         }
-        // Discovery overlapped a removal or a file could not be read as a single snapshot.
-        // Keep its older cache and defer all pruning until a complete scan.
-        crate::logging::local_usage_file_failed(provider_id, path);
-        complete = false;
+        Ok(())
+    };
+    // Concurrent reads and parsing, but a single ordered writer: neither
+    // duplicate ownership nor merge order may depend on worker scheduling.
+    // Each lane holds only a few parsed results, never queued file contents.
+    let readers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6)
+        .min(paths.len().div_ceil(64));
+    if readers <= 1 {
+        for path in paths {
+            commit(path, read(path)?)?;
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<(), LogCacheError> {
+            let mut lanes = Vec::with_capacity(readers);
+            let read = &read;
+            for lane in 0..readers {
+                let (tx, rx) = std::sync::mpsc::sync_channel(4);
+                scope.spawn(move || {
+                    for path in paths.iter().skip(lane).step_by(readers) {
+                        if tx.send(read(path)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                lanes.push(rx);
+            }
+            for (path, lane) in paths.iter().zip(lanes.iter().cycle()) {
+                commit(path, lane.recv().map_err(|_| StorageError::Poisoned)??)?;
+            }
+            Ok(())
+        })?;
     }
     if complete {
         storage.prune_recovered_log_events(provider_id, &prunable)?;
@@ -651,9 +706,15 @@ pub(super) fn read_guarded_log(mut file: &File, fingerprint: LogFileFingerprint)
         .then_some(content)
 }
 
+enum GuardedLog<T> {
+    Hit(JournalSummary),
+    Owned(Vec<T>),
+    Parsed(Vec<T>, JournalSummary, LogFileFingerprint, Option<[u8; 48]>),
+}
+
 /// All checks and content reads use the caller's already opened regular file, never its path.
 #[allow(clippy::too_many_arguments)]
-fn retain_guarded_log<T>(
+fn read_guarded_snapshot<T>(
     storage: &Storage,
     provider_id: &str,
     path: &Path,
@@ -662,14 +723,13 @@ fn retain_guarded_log<T>(
     compatible_cache: impl FnOnce(u8, &[T]) -> bool,
     identity_hash: &str,
     legacy: impl FnOnce() -> bool,
-    parse: impl FnOnce(&str) -> Result<(Vec<T>, bool, bool), StorageError>,
-    record: impl FnOnce(&mut Vec<T>) -> Result<(), StorageError>,
-) -> Result<bool, LogCacheError>
+    parse: impl FnOnce(&str) -> Result<(Vec<T>, JournalSummary), StorageError>,
+) -> Result<Option<GuardedLog<T>>, LogCacheError>
 where
     T: Serialize + DeserializeOwned,
 {
     let Some(fingerprint) = guarded_fingerprint(&file) else {
-        return Ok(false);
+        return Ok(None);
     };
     let stamp = if provider_id == "omp" {
         guarded_file_stamp(&file, fingerprint)
@@ -681,13 +741,15 @@ where
             && stamp.is_none_or(|expected| guarded_file_stamp(&file, fingerprint) == Some(expected))
     };
     let receipt = match stamp.as_ref() {
-        Some(stamp) => storage.omp_receipt_matches(path, identity_hash, schema_version, stamp)?,
+        Some(stamp) => storage.omp_receipt(path, identity_hash, schema_version, stamp)?,
         None => None,
     };
-    if receipt == Some(true) {
-        // The receipt covers both the usage journal and the image-only
-        // activity veto. Unanswered turns never publish a receipt.
-        return Ok(stable());
+    if let Some(summary) = receipt
+        .as_ref()
+        .and_then(Option::as_deref)
+        .and_then(|json| serde_json::from_str(json).ok())
+    {
+        return Ok(stable().then_some(GuardedLog::Hit(summary)));
     }
     // A mismatched receipt proves a changed source, even for equal size/mtime.
     // An old stamp without a receipt does not prove the current file's identity.
@@ -724,59 +786,91 @@ where
     } else {
         None
     };
-    let (mut events, complete, cacheable) = if let Some(mut cached) = cached {
+    let (events, mut summary) = if let Some(cached) = cached {
         if !stable() {
-            return Ok(false);
+            return Ok(None);
         }
         crate::app_debug!("cache", "local usage cache hit for {provider_id}");
         if cached.identity_hash.is_some() {
-            record(&mut cached.events)?;
-            return Ok(true);
+            return Ok(Some(GuardedLog::Owned(cached.events)));
         }
-        // A compatible, proven live legacy hit can be stamped without rereading the log.
-        (cached.events, true, true)
+        // Legacy facts are recoverable, but their envelope does not attest
+        // to silence. Obtain activity from the same checked file.
+        let Some(content) = read_guarded_log(&file, fingerprint) else {
+            return Ok(None);
+        };
+        (cached.events, parse(&content)?.1)
     } else {
         let Some(content) = read_guarded_log(&file, fingerprint) else {
-            return Ok(false);
+            return Ok(None);
         };
         crate::app_debug!("cache", "local usage cache miss for {provider_id}");
         parse(&content)?
     };
     if !stable() {
-        return Ok(false);
+        return Ok(None);
     }
-    // Normalize and commit first. Image-only vetoes belong neither in the
-    // metering ledger nor in its disposable parser cache.
-    record(&mut events)?;
-    // Pending intervals are transient. A successful read can report one
-    // without certifying an unrelated failure or publishing a reusable hit.
-    if !complete || !cacheable {
-        return Ok(complete);
-    }
-    let json = serde_json::to_string(&CachedLogEventsRef {
-        schema_version,
-        identity_hash: Some(identity_hash),
-        events: &events,
-    })?;
-    if let Some(stamp) = stamp {
-        storage.publish_omp_log(
-            path,
-            identity_hash,
+    summary.latest_ms = summary
+        .latest_ms
+        .max(fingerprint.modified_nanos / 1_000_000);
+    Ok(Some(GuardedLog::Parsed(
+        events,
+        summary,
+        fingerprint,
+        stamp,
+    )))
+}
+
+impl<T: Serialize> GuardedLog<T> {
+    fn commit(
+        self,
+        storage: &Storage,
+        provider_id: &str,
+        path: &Path,
+        schema_version: u8,
+        identity_hash: &str,
+        record: impl FnOnce(&mut Vec<T>, &[(String, i64, i64)]) -> Result<(), StorageError>,
+    ) -> Result<JournalSummary, LogCacheError> {
+        let (mut events, summary, fingerprint, stamp) = match self {
+            Self::Hit(summary) => return Ok(summary),
+            Self::Owned(mut events) => {
+                record(&mut events, &[])?;
+                return Ok(JournalSummary::default());
+            }
+            Self::Parsed(events, summary, fingerprint, stamp) => {
+                (events, summary, fingerprint, stamp)
+            }
+        };
+        record(&mut events, &summary.images)?;
+        if provider_id == "omp" && stamp.is_none() {
+            return Ok(summary);
+        }
+        let json = serde_json::to_string(&CachedLogEventsRef {
             schema_version,
-            (fingerprint.size, fingerprint.modified_nanos),
-            &stamp,
-            &json,
-        )?;
-    } else if provider_id != "omp" {
-        storage.save_log_events(
-            provider_id,
-            path,
-            fingerprint.size,
-            fingerprint.modified_nanos,
-            &json,
-        )?;
+            identity_hash: Some(identity_hash),
+            events: &events,
+        })?;
+        if let Some(stamp) = stamp {
+            storage.publish_omp_log(
+                path,
+                identity_hash,
+                schema_version,
+                (fingerprint.size, fingerprint.modified_nanos),
+                &stamp,
+                &json,
+                &serde_json::to_string(&summary)?,
+            )?;
+        } else {
+            storage.save_log_events(
+                provider_id,
+                path,
+                fingerprint.size,
+                fingerprint.modified_nanos,
+                &json,
+            )?;
+        }
+        Ok(summary)
     }
-    Ok(true)
 }
 
 /// Opt-in merge before any durable key can overwrite a fuller log copy.
@@ -1064,7 +1158,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let result = super::retain_guarded_log(
+            let snapshot = super::read_guarded_snapshot(
                 &storage,
                 "test",
                 &path,
@@ -1073,11 +1167,13 @@ mod tests {
                 |_, _| false,
                 "stamp",
                 || true,
-                |content| Ok((vec![content.to_owned()], true, true)),
-                |events| {
-                    storage.record_usage_events("test", "owner", 1, events, super::usage_event_key)
-                },
-            );
+                |content| Ok((vec![content.to_owned()], super::JournalSummary::default())),
+            )
+            .unwrap()
+            .unwrap();
+            let result = snapshot.commit(&storage, "test", &path, 1, "stamp", |events, _| {
+                storage.record_usage_events("test", "owner", 1, events, super::usage_event_key)
+            });
             assert!(matches!(result, Err(super::LogCacheError::Storage(_))));
             assert_eq!(read_cache().as_deref(), previous);
         }

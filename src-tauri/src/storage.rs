@@ -76,6 +76,11 @@ impl Storage {
             fs::create_dir_all(parent).map_err(StorageError::CreateDirectory)?;
         }
         let mut connection = Connection::open(path)?;
+        // Large OMP journals revisit hundreds of thousands of scattered
+        // ledger pages. Let SQLite read clean pages through the OS cache
+        // instead of a system call per lookup. Writes still go to the WAL.
+        #[cfg(target_pointer_width = "64")]
+        connection.execute_batch("PRAGMA mmap_size = 2147483648;")?;
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -660,6 +665,90 @@ impl Storage {
                 row.get::<_, String>(0)
             })?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// Antigravity's two schema-1 formats can coexist even after transcripts vanish.
+    /// Decode the current partition once; only legacy keys and their matches need writes.
+    pub(crate) fn load_usage_events_rekeyed<T>(
+        &self,
+        provider_id: &str,
+        identity_key: &str,
+        schema_version: u8,
+        upgrade: impl Fn(&str) -> serde_json::Result<T>,
+        key: impl Fn(&T) -> &str,
+        merge: impl Fn(&T, &T) -> T,
+    ) -> Result<Vec<T>, StorageError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let mut events = Vec::new();
+        let mut obsolete = Vec::new();
+        let mut moved = HashMap::<String, T>::new();
+        {
+            let mut select = transaction.prepare(
+                "SELECT rowid, event_json FROM local_usage_events
+                 WHERE provider_id = ?1 AND identity_key = ?2 AND schema_version = ?3
+                 ORDER BY event_key",
+            )?;
+            let mut rows = select.query(params![provider_id, identity_key, schema_version])?;
+            while let Some(row) = rows.next()? {
+                let json: String = row.get(1)?;
+                if let Ok(event) = serde_json::from_str(&json) {
+                    events.push(event);
+                } else {
+                    let event = upgrade(&json)?;
+                    obsolete.push(row.get::<_, i64>(0)?);
+                    moved
+                        .entry(key(&event).to_owned())
+                        .and_modify(|prior| *prior = merge(prior, &event))
+                        .or_insert(event);
+                }
+            }
+        }
+        if !obsolete.is_empty() {
+            let mut delete =
+                transaction.prepare("DELETE FROM local_usage_events WHERE rowid = ?1")?;
+            for id in obsolete {
+                delete.execute([id])?;
+            }
+            let mut update = transaction.prepare(
+                "UPDATE local_usage_events SET event_json = ?1
+                 WHERE provider_id = ?2 AND event_key = ?3 AND identity_key = ?4 AND schema_version = ?5",
+            )?;
+            for event in &mut events {
+                if let Some(old) = moved.remove(key(event)) {
+                    *event = merge(event, &old);
+                    update.execute(params![
+                        serde_json::to_string(event)?,
+                        provider_id,
+                        key(event),
+                        identity_key,
+                        schema_version,
+                    ])?;
+                }
+            }
+            // A key owned by another partition must abort the migration, not replace its facts.
+            let mut insert = transaction.prepare(
+                "INSERT INTO local_usage_events
+                   (provider_id, event_key, identity_key, schema_version, event_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (step, event) in moved {
+                insert.execute(params![
+                    provider_id,
+                    step,
+                    identity_key,
+                    schema_version,
+                    serde_json::to_string(&event)?,
+                ])?;
+                events.push(event);
+            }
+            events.sort_unstable_by(|left, right| key(left).cmp(key(right)));
+        }
+        transaction.commit()?;
+        Ok(events)
     }
 
     pub fn has_usage_events(
