@@ -17,6 +17,15 @@ describe('interface localization', () => {
   it('translates fixed and dynamic usage copy into Simplified Chinese', () => {
     expect(translate('Settings', 'zh-CN')).toBe('设置');
     expect(translate('Weekly API Value', 'zh-CN')).toBe('每周 API 正价');
+    expect(translate('5h plan equiv.', 'zh-CN')).toBe('5 小时订阅用量等值');
+    expect(translate('Weekly plan equiv.', 'zh-CN')).toBe('每周订阅用量等值');
+    expect(translate('Local plan equiv.', 'zh-CN')).toBe('订阅用量等值');
+    expect(translate('Codex + Oh My Pi logs · Subscription usage equivalent', 'zh-CN')).toBe(
+      'Codex + Oh My Pi 日志 · 订阅用量等值',
+    );
+    expect(translate('Credit Limit', 'zh-CN')).toBe('个人积分上限');
+    expect(translate('200 / 500 credits used', 'zh-CN')).toBe('已用 200 / 500 积分');
+    expect(translate('Credits', 'zh-CN')).toBe('余额');
     expect(translate('Next update in 4m', 'zh-CN')).toBe('4 分钟后更新');
     expect(translate('Refresh Codex', 'zh-CN')).toBe('刷新 Codex');
     expect(translate('Tokens', 'zh-CN')).toBe('token');

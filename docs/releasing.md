@@ -1,5 +1,48 @@
 # 发布 / Releasing TokenLedger OMP
 
+## 0.5.30 历史与部分估算 / Historical and partial quota estimates
+
+Codex 已结束的周期在能核对本机订阅小计和共享进度时显示历史参考。Antigravity 在同窗金额只有部分可计价时，也能显示额度参考。两者都不代表官方余额；没有同周期进度时不借用其他周的数据。
+
+Closed Codex cycles can show a historical estimate from matching local subscription charges and shared progress. Antigravity can show a reference based on the priced part of the same window. Neither figure is an official balance, and percentages never carry across cycles.
+
+## 0.5.29 Antigravity 周期明细 / Antigravity usage windows
+
+窄窗下每周金额与标题按整组排列。没有本机用量、还在等待重置时间、仅有历史记录时分别说明，不显示同一个「暂无数据」。
+
+Keep weekly readings and labels intact on narrow panels. Distinguish an empty local window from a missing reset time or a window with only historical data.
+
+## 0.5.28 Antigravity 配额显示 / Antigravity quota display
+
+修复 Windows 用户目录有 `.agents` 等项目标记时，Antigravity 无法通过官方 `agy /usage` 刷新配额的问题。若暂时读不到配额，面板会说明原因，并保留已有的本机用量和历史。
+
+Antigravity can now refresh quotas via the official `agy /usage` even when the Windows user directory contains project markers such as `.agents`. If quotas are unavailable, the panel explains why and keeps local usage and history accessible.
+
+## 0.5.27 窄窗周用量 / Narrow weekly row
+
+在托盘窄窗中，周订阅标题和金额按整组换行，不拆开共享进度或把标题末字留在下一行。
+
+The tray keeps the weekly title and reading together as two intact groups when space is tight.
+
+## 0.5.26 Codex 订阅用量等值 / Codex subscription usage equivalent
+
+- Codex 订阅用量统一按 credits 换算美元，移除计价切换和并列的 API 牌价。周详情中悬停或聚焦金额可查看统计截止、积分和换算。
+- 旧日志无法证明完整归属时，可根据同周已观测的 0% 起点、互相印证的进度和已计价的本机请求估算。结果标明「按本机记录」，不代表官方额度。
+
+Codex now shows one credit-based USD amount. Hover or focus it in weekly details for the
+calculation. An observed zero, corroborated progress and local charges can support a labelled
+recorded-usage estimate even when earlier journals prevent complete attribution.
+
+## 0.5.25 周订阅等值 / Weekly subscription view
+
+- 周订阅主行保留本机小计和共享进度，悬停不再叠加长提示。周期详情只显示可用数字或一条原因，计算依据按需展开。
+- 本周第一次读数已非零时，同一可信区间内的共享进度增加至少 5 个百分点且本机订阅用量完整、为正，才显示标明「区间外推」的整周估算。不把早期消耗算进区间，也不改写共享进度。
+
+The weekly row shows the local subtotal and shared progress without a duplicate tooltip. Expand
+the calculation in cycle details. When the first reading is nonzero, a labelled interval estimate
+requires at least five percentage points of reliable progress and positive, fully priced local
+usage over the same interval. Earlier usage and raw shared progress are not adjusted.
+
 ## 0.5.24 本地用量热修 / Local usage hotfix
 
 - Antigravity 首次刷新时将旧步骤转为摘要键，与已有记录合并。已删除会话的历史用量仍保留，重复扫描不重复计数。

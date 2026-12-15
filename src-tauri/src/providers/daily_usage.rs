@@ -372,6 +372,7 @@ impl DailyUsageAccumulator {
             tokens: total.tokens,
             estimated_cost_usd: total.has_cost.then_some(total.cost),
             estimated_limit_usd: None,
+            reference_limit_usd: None,
             quota_used_percent: None,
             subscription_estimate: None,
             cost_estimated: total.cost_estimated,

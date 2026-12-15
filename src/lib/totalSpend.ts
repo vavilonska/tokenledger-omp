@@ -1,3 +1,5 @@
+import { creditHistory } from './costDisplay';
+import { isKnownCost } from './metrics';
 import { supportsCodexCredits } from './providerIconPaths';
 import type { AppSettings, UsageHistory, UsagePeriod } from './types';
 
@@ -13,25 +15,11 @@ export interface SpendSlice {
 }
 
 export interface SpendProjection {
-  credits: boolean;
   slices: SpendSlice[];
   centerValue: number | null;
   totalTokens: number;
   costEstimated: boolean;
   estimateComplete: boolean;
-}
-
-export function selectedPeriod(
-  history: UsageHistory,
-  selection: AppSettings['totalSpendPeriod'],
-): UsagePeriod | null {
-  if (selection === 'today') return history.today;
-  if (selection === 'yesterday') return history.yesterday;
-  return history.last30Days;
-}
-
-function isKnownCost(value: number | null | undefined): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
 function valueFor(period: UsagePeriod, metric: AppSettings['totalSpendMetric']): number | null {
@@ -48,20 +36,14 @@ export function projectSpend(
   providers: SpendProvider[],
   periodSelection: AppSettings['totalSpendPeriod'],
   metric: AppSettings['totalSpendMetric'],
-  display: AppSettings['costDisplay'] = 'apiUsd',
 ): SpendProjection {
-  const credits = display === 'codexCredits' && metric !== 'tokens';
   const slices: SpendSlice[] = [];
   let totalTokens = 0;
   let estimateComplete = true;
   for (const { id, usage } of providers) {
-    if (credits && !supportsCodexCredits(id)) continue;
-    const history = credits ? usage.creditUsage : usage;
-    const period = history && selectedPeriod(history, periodSelection);
-    if (!period) {
-      if (credits && selectedPeriod(usage, periodSelection)) estimateComplete = false;
-      continue;
-    }
+    const history = supportsCodexCredits(id) ? creditHistory(usage) : usage;
+    const period = history[periodSelection];
+    if (!period) continue;
     totalTokens += period.tokens;
     if (!period.estimateComplete || (period.tokens > 0 && !isKnownCost(period.estimatedCostUsd)))
       estimateComplete = false;
@@ -72,7 +54,6 @@ export function projectSpend(
 
   if (slices.length === 0) {
     return {
-      credits,
       slices,
       centerValue: null,
       totalTokens,
@@ -94,7 +75,6 @@ export function projectSpend(
       : slices.reduce((sum, slice) => sum + slice.value, 0);
 
   return {
-    credits,
     slices,
     centerValue,
     totalTokens,

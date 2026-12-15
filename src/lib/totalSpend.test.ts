@@ -64,6 +64,45 @@ describe('Total Spend projection', () => {
     });
   });
 
+  it.each(['today', 'yesterday', 'last30Days'] as const)(
+    'combines Codex plan dollars and other provider costs for %s without borrowing API costs',
+    (period) => {
+      const api = {
+        tokens: 3_000_000,
+        estimatedCostUsd: 90,
+        costEstimated: true,
+        estimateComplete: true,
+      };
+      const creditUsage = { ...empty, [period]: { ...api, estimatedCostUsd: 60 } };
+      const providers = [
+        { id: 'codex@work', usage: { ...empty, [period]: api, creditUsage } },
+        { id: 'codex', usage: { ...empty, [period]: api } },
+        {
+          id: 'claude',
+          usage: { ...empty, [period]: { ...api, tokens: 1_000_000, estimatedCostUsd: 10 } },
+        },
+      ];
+      expect(projectSpend(providers, period, 'cost')).toMatchObject({
+        centerValue: 70,
+        totalTokens: 7_000_000,
+        estimateComplete: false,
+        slices: [
+          { id: 'codex@work', value: 60 },
+          { id: 'claude', value: 10 },
+        ],
+      });
+      expect(projectSpend(providers, period, 'costPerMillion')).toMatchObject({
+        centerValue: 17.5,
+        estimateComplete: false,
+        slices: [
+          { id: 'codex@work', value: 20 },
+          { id: 'claude', value: 10 },
+        ],
+      });
+      expect(projectSpend(providers, period, 'tokens').centerValue).toBe(7_000_000);
+    },
+  );
+
   it('calculates a blended cost per million instead of summing provider rates', () => {
     const providers = [
       {
@@ -77,12 +116,15 @@ describe('Total Spend projection', () => {
       },
       {
         id: 'codex',
-        usage: usage({
-          tokens: 3_000_000,
-          estimatedCostUsd: 60,
-          costEstimated: true,
-          estimateComplete: true,
-        }),
+        usage: {
+          ...empty,
+          creditUsage: usage({
+            tokens: 3_000_000,
+            estimatedCostUsd: 60,
+            costEstimated: true,
+            estimateComplete: true,
+          }),
+        },
       },
     ];
 

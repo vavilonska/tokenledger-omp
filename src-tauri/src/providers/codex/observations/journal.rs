@@ -75,7 +75,8 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
            SELECT *, sum(split) OVER (PARTITION BY identity_key,reset_ms,source ORDER BY event_ms,used_percent) AS segment FROM breaks
          ) SELECT identity_key,reset_ms,source,used_percent,min(event_ms) AS first_seen,max(event_ms) AS last_seen,
            count(*) AS sample_count, max(conflict) AS conflict FROM numbered GROUP BY identity_key,reset_ms,source,segment;",
-    )
+    )?;
+    history::initialize(db)
 }
 
 type Dirty = BTreeMap<i64, i64>;
@@ -433,26 +434,148 @@ fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window
     Ok(accepted)
 }
 
+// Use one continuous suffix, never a sum of convenient jumps. Every step
+// after `after` has passed the normal attribution checks, including guards.
+fn interval_start(
+    db: &Connection,
+    id: &str,
+    w: &Window,
+    after: i64,
+    gate: &Gate,
+) -> rusqlite::Result<Option<Point>> {
+    let cutoff = w.exhausted.unwrap_or(w.last);
+    if w.used - w.initial < 5.0 || after >= cutoff {
+        return Ok(None);
+    }
+    // A request spanning the first receipt cannot be assigned to either side.
+    // Move the whole baseline forward to the next settled server reading.
+    let mut stmt = db.prepare(
+        "SELECT event_ms,used_percent FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms=?2 AND source='wham'
+           AND event_ms>=?3 AND event_ms<?4 ORDER BY event_ms",
+    )?;
+    let mut rows = stmt.query(params![id, w.reset, after, cutoff])?;
+    while let Some(row) = rows.next()? {
+        let at_ms = row.get(0)?;
+        let percent: f64 = row.get(1)?;
+        if w.used - percent < 5.0 {
+            break;
+        }
+        if !gate.activity.crosses(at_ms) && !gate.gaps.overlaps(at_ms, w.last) {
+            return Ok(Some(Point {
+                at_ms,
+                reset_ms: w.reset,
+                percent,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+// The local trace can be too incomplete to establish *absence* of activity
+// (e.g. old open turns). A measured zero plus matching account observations
+// still supports a different question: what would a week cost at the ratio
+// of recorded charges to shared progress? Never infer an external deduction.
+fn recorded_usage(db: &Connection, id: &str, w: &Window) -> rusqlite::Result<Option<Assessment>> {
+    let mut stmt = db.prepare(
+        "SELECT event_ms,used_percent,source FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms=?2 AND event_ms BETWEEN ?3 AND ?4
+         ORDER BY event_ms",
+    )?;
+    let mut rows = stmt.query(params![id, w.reset, w.reset - WEEK, w.last])?;
+    let mut start = None;
+    let mut steps = Vec::new();
+    let mut previous = None;
+    let mut omp_at = None;
+    let mut server_at = None;
+    let mut corroborated = false;
+    while let Some(row) = rows.next()? {
+        let at: i64 = row.get(0)?;
+        let percent: f64 = row.get(1)?;
+        let source = row.get_ref(2)?.as_str().unwrap_or_default();
+        if let Some((prior_at, prior)) = previous {
+            if !equal_percent(prior, percent) {
+                if prior_at == at || percent < prior {
+                    return Ok(None);
+                }
+                steps.push((prior_at, at));
+                omp_at = None;
+                server_at = None;
+            }
+        } else if percent != 0.0 {
+            return Ok(None);
+        }
+        if source == "omp_history" {
+            if percent == 0.0 && start.is_none() {
+                start = Some(Point {
+                    at_ms: at,
+                    reset_ms: w.reset,
+                    percent,
+                });
+            }
+            omp_at = Some(at);
+        } else if source == "wham" {
+            server_at = Some(at);
+        }
+        // Require independent agreement on a positive plateau, not a
+        // historical zero combined with an unrelated or stale endpoint.
+        if let (Some(a), Some(b)) = (omp_at, server_at) {
+            corroborated |= percent > 0.0 && (a - b).abs() <= POLL_GAP;
+        }
+        previous = Some((at, percent));
+    }
+    if !corroborated || start.is_none() || steps.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Assessment {
+        cutoff: w.last,
+        external: None,
+        reason: None,
+        interval_start: start,
+        reference_steps: steps,
+    }))
+}
+
 fn assess(
     db: &Connection,
     id: &str,
     w: &Window,
-    covered: bool,
-    disputed: bool,
+    scan: &Scan<'_>,
+    gate: &Gate,
+    is_current: bool,
 ) -> rusqlite::Result<Assessment> {
-    let (total,issue): (f64,Option<String>) = db.query_row(
-        "SELECT coalesce(sum(shadow_pp),0),coalesce(min(nullif(issue,'incompleteCoverage')),min(issue))
+    let (total, issue, last_bad): (f64, Option<String>, Option<i64>) = db.query_row(
+        "SELECT coalesce(sum(shadow_pp),0),coalesce(min(nullif(issue,'incompleteCoverage')),min(issue)),max(b)
          FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND (issue IS NOT NULL OR shadow_pp>0)",
-        params![id,w.reset], |r| Ok((r.get(0)?,r.get(1)?)))?;
-    let reason = if w.conflicted || disputed {
+        params![id, w.reset],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let cutoff = w.exhausted.map_or(w.last, |t| t.min(w.last));
+    let covered = gate.through.is_some_and(|t| t >= w.last) && !gate.activity.crosses(cutoff);
+    // pi is not in the weekly cost basis. Never span its activity, but do
+    // not discard a later, independently measured Codex/OMP interval.
+    let last_pi = scan
+        .pi
+        .activity
+        .iter()
+        .filter(|&&(a, b)| a <= w.last && b >= w.reset - WEEK)
+        .map(|&(_, b)| b)
+        .max();
+    let mut interval = None;
+    let reason = if w.conflicted
+        || gate.conflicts.overlaps(w.reset - WEEK, w.last)
+        || issue.as_deref() == Some("conflict")
+    {
         Some("conflict")
     } else if !w.server {
         Some("incompleteCoverage")
-    } else if w.initial != 0.0 {
-        Some("coldStart")
     } else if w.exhausted.is_some() && w.used < 100.0 {
         Some("exhaustionBoundary")
-    } else if let Some(issue) = issue {
+    } else if w.initial != 0.0 && covered {
+        let after = last_bad.max(last_pi).unwrap_or(w.first).max(w.first);
+        interval = interval_start(db, id, w, after, gate)?;
+        interval.is_none().then_some("coldStart")
+    } else if let Some(issue) = issue.as_ref() {
         Some(match issue.as_str() {
             "mixed" => "mixed",
             "pending" => "pending",
@@ -460,16 +583,39 @@ fn assess(
             "incompleteCoverage" => "incompleteCoverage",
             _ => "conflict",
         })
-    } else if !covered {
+    } else if !covered || last_pi.is_some() || gate.gaps.overlaps(w.reset - WEEK, w.last) {
         Some("incompleteCoverage")
     } else if SHADOW && total > 0.0 {
         Some("shadow")
     } else {
         None
     };
+    // A polling gap can preclude attribution ("mixed") without invalidating
+    // the two actual readings. Require priced evidence inside each rise.
+    // Rebuild from the retained same-account journal, not just this poll's
+    // OMP cursor suffix: the latter no longer contains closed weeks.
+    if matches!(reason, Some("incompleteCoverage" | "coldStart" | "mixed"))
+        && w.server
+        && (is_current || w.reset <= scan.now)
+        && w.used >= 5.0
+        && w.exhausted.is_none()
+        && last_pi.is_none()
+        && matches!(
+            issue.as_deref(),
+            None | Some("incompleteCoverage" | "mixed")
+        )
+        && total == 0.0
+        && coverage::complete(scan.pi, scan.now)
+    {
+        if let Some(reference) = recorded_usage(db, id, w)? {
+            return Ok(reference);
+        }
+    }
     Ok(Assessment {
-        cutoff: w.exhausted.map_or(w.last, |t| t.min(w.last)),
-        external: reason.is_none().then_some(total),
+        cutoff,
+        external: (reason.is_none() && interval.is_none()).then_some(total),
+        interval_start: interval,
+        reference_steps: Vec::new(),
         reason,
     })
 }
@@ -540,7 +686,6 @@ pub(in crate::providers::codex) fn observe_from(
         gaps,
     };
     for w in &all {
-        let start = w.reset - WEEK;
         if let Some(anchor) = anchor(w.reset, w.used, w.exhausted) {
             timeline.anchors.push(anchor);
         }
@@ -582,18 +727,16 @@ pub(in crate::providers::codex) fn observe_from(
                 timeline.current_reset = Some(w.reset);
             }
         }
-        let cutoff = w.exhausted.unwrap_or(w.last);
-        let covered = through.is_some_and(|t| t >= w.last)
-            && !gate.gaps.overlaps(start, w.last)
-            && !gate.activity.crosses(cutoff)
-            && !scan
-                .pi
-                .activity
-                .iter()
-                .any(|&(a, b)| a <= w.last && b >= start);
         timeline.estimates.insert(
             w.reset,
-            assess(db, id, w, covered, gate.conflicts.overlaps(start, w.last))?,
+            assess(
+                db,
+                id,
+                w,
+                &scan,
+                &gate,
+                timeline.current_reset == Some(w.reset),
+            )?,
         );
     }
     Ok(timeline)

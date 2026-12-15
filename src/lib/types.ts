@@ -43,12 +43,20 @@ export interface ProviderNotice {
   tone: 'info' | 'warning';
 }
 
+export interface SubscriptionInterval {
+  startMs: number;
+  startPercent: number;
+  localCredits: number;
+}
+
 export interface SubscriptionEstimate {
   localCredits: number | null;
   sharedUsedPercent: number | null;
   suspectedExternalPp: number | null;
   denominatorPercent: number | null;
   weeklyCredits: number | null;
+  interval?: SubscriptionInterval | null;
+  reference?: boolean;
   pricingComplete: boolean;
   coverageComplete: boolean;
   hiddenReason: string | null;
@@ -60,6 +68,7 @@ export interface UsagePeriod {
   tokens: number;
   estimatedCostUsd: number | null;
   estimatedLimitUsd?: number | null;
+  referenceLimitUsd?: number | null;
   quotaUsedPercent?: number | null;
   subscriptionEstimate?: SubscriptionEstimate | null;
   costEstimated: boolean;
@@ -280,7 +289,6 @@ export interface AppSettings {
   windowMode: 'popup' | 'floating';
   menuBarStyle: 'text' | 'bars';
   usageDisplay: 'used' | 'left';
-  costDisplay: 'apiUsd' | 'codexCredits';
   resetDisplay: 'countdown' | 'exact';
   timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
   alwaysShowPacing: boolean;

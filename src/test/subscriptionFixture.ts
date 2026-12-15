@@ -15,7 +15,7 @@ export function subscriptionFixture(apiComplete = true, pricingComplete = true):
   provider.metrics.push({
     ...today,
     id: 'codex.weeklyCycle',
-    label: 'Weekly API Value',
+    label: 'Weekly plan equiv.',
     source: { kind: 'usage', period: 'weeklyCycle' },
   });
   settings.providers[0].metrics = ['codex.weekly', 'codex.weeklyCycle', 'codex.today'].map(
@@ -52,7 +52,7 @@ export function subscriptionFixture(apiComplete = true, pricingComplete = true):
       estimatedLimitUsd: 999,
       subscriptionEstimate: { ...estimate },
       modelBreakdown: {
-        sourceNote: credits ? 'Credit pricing' : 'API list price estimate',
+        sourceNote: credits ? 'Codex logs · Subscription equivalent' : 'API list price estimate',
         models: [
           {
             model,

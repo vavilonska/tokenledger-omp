@@ -13,9 +13,9 @@ Daily totals also include Codex usage from the separate pi client.
 | Credit Limit                     | Personal workspace credit usage and cap, as reported by Codex |
 | Extra Usage                      | Additional usage credits reported by Codex                   |
 | Rate Limit Resets                | Available reset credits                                      |
-| 5h API Value                     | Current five-hour spend and estimated API list value         |
-| Weekly API Value                 | API list-price subtotal through subscription exhaustion      |
-| Weekly subscription estimate     | Local usage and weekly capacity in cr or equivalent USD      |
+| 5h plan equiv.                   | Subscription usage in the current five-hour window (USD)     |
+| Weekly plan equiv.               | Local subscription usage through the cutoff (USD)             |
+| Weekly subscription estimate     | Estimated full-week equivalent based on available evidence   |
 | Weekly cycle history             | Actual server-observed windows, including early resets       |
 | Today / Yesterday / Last 30 Days | Local Codex, Oh My Pi and pi usage                           |
 | Usage Trend                      | Recent local usage over time                                 |
@@ -74,7 +74,7 @@ shared, so the quota is shown once instead of being added twice.
 
 **本机用量与 API 牌价分开。** `C` 是同账号 Codex 和 Oh My Pi 请求去重后的本机订阅用量估算，
 单位为 credits（`cr`）。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价
-或 `C`。当周有这类活动，`C` 就无法覆盖全部本机用量，因此不显示该周的整周估算 `Q`。
+或 `C`。包含这类活动的时段不能用于外推；若首次读数已非零，仍可从这类活动结束后的可信读数开始估算。
 周 API 牌价和 `C` 都只计算至该周首次可信的耗尽观测，恰好同一时刻的请求计入，
 之后的请求不计入。它们不是全周总消费；全周 Token、请求数及日／总消费仍保留后续用量。
 耗尽边界不能确定时不据此外推。计量和观测留在本机，不上传会话日志，不把对话正文或凭据存入用量账本。
@@ -83,18 +83,30 @@ shared, so the quota is shown once instead of being added twice.
 使用者或实际扣费。仅比较同一周期内相邻的可信观测。需要检查跳升区间及周边是否存在本机活动，
 包括在途请求；没有计价金额不等于没有活动。`G = 10 分钟` 是暂定的静默保护窗，不是服务器的延迟保证。
 观察尚未结束时先等待。未用不同刷新频率下的实测数据验证上报延迟和误判风险前，静默跳升只做
-**影子评估**，不从 `P` 实扣，`E`、分母和整周估算均未知。只有完成标定且证据充分，才可启用扣除；
+**影子评估**，不从 `P` 实扣，`E`、全周分母和依赖它们的估算均未知。只有完成标定且证据充分，才可启用扣除；
 若能确认本周没有需要扣除的跳升，则 `E = 0`，不必等标定才能估算。
 
-**何时能看到整周额度？** 分母 `D = P − E`。只有 `C > 0`、订阅计价与本机覆盖都完整、
+**从 0% 开始观测时**，分母 `D = P − E`。只有 `C > 0`、订阅计价与本机覆盖都完整、
 `5 ≤ D ≤ P ≤ 100` 且无其他隐藏原因时，才显示 `Q = 100 × C / D`。门槛是扣除后的 **5 个百分点**，
 不是 5 cr。例：`C = 50 cr`、`P = 10`、`E = 0`，则 `Q = 500 cr`；订阅等值美元把 `C` 和 `Q`
 都除以 25，即 2 美元和 20 美元。它们不是 API 牌价、订阅账单或官方余额。
 
-冷启动时首次读数前的消耗无法拆分、本机与外部用量混合、读数或边界冲突、请求未结算、
-缺价、发现／读取／账号归属／去重或时间证据不全时，不从已知小计猜整周额度。
-未知不当零。当前周和每个历史周分别计算，切换 API／credits 不会改变同一周的订阅估算。
+**首次读数已非零时**，不拆分起点前的消耗，也不拿本机累计小计直接除以共享进度。周期详情改用
+「区间估算」：从最近一次断档或无法归因的变化之后，取同周连续可信读数。只计起点之后、截止时刻
+及之前的本机订阅用量 `ΔC`，对应共享进度增加 `ΔP` 个百分点。要求 `ΔC > 0`、`ΔP ≥ 5`。
+例如从 26% 到 31% 用了 50 cr，整周估算为 `100 × 50 / 5 = 1,000 cr`。31% 仍是账号共享进度，
+本机累计小计也不变。将鼠标移到周详情的「订阅用量等值」金额上，或用键盘聚焦它，可查看换算和统计截止。
+
+**按本机记录估算**：当旧日志未闭合等原因使完整归属无法确认时，仍可用同账号、同一重置周期的
+OMP 历史 0% 读数和服务端进度估算。要求两路正进度读数在一次轮询容差内吻合、进度单调且至少达到
+5%，每段增幅都有独立的已计价本机用量。仅计算从零点后到截止时刻的已记录用量。此结果标注
+「按本机记录」，不代表已排除其他设备用量；未记录的使用和跨设备共享都会影响结果。
+
+读数冲突、缺价、耗尽边界存疑或独立 pi 活动影响本周时，不采用上述按本机记录的估算。
+连续区间估算不跨越观测缺口；只有起点前缺价时，累计小计仍标为部分估算。各周独立计算。
 旧快照缺少估算时仍可查看已有账期和用量，不套用当前周比例或旧 API 金额。
+
+**已结束周期的历史参考**：如果无法核实全部归属，但能核对该账号同一周期的统计截止、已计价订阅小计和共享进度，可用 `已知 credit ÷ 25 ÷ 已用比例` 给出美元参考值。缺价时仅含已计价部分，不将未定价请求算作免费。该参考不扣除其他设备的用量，不改变原始共享进度，也不替代当周的估算规则。
 
 ### English
 
@@ -107,8 +119,8 @@ or exhaustion cutoff carries across that boundary.
 
 **Separate usage from API prices.** `C` estimates local subscription usage in credits (`cr`)
 from deduplicated same-account Codex and Oh My Pi requests. Codex usage from the separate pi client
-counts only toward daily totals, not five-hour or weekly API values or `C`. Any such activity in a
-week leaves local coverage incomplete, so that week's projection `Q` is withheld.
+counts only toward daily totals, not five-hour or weekly API values or `C`. Never project across
+such activity. A mid-week estimate may start from a reliable reading after the activity ends.
 Both `C` and the weekly API list-price subtotal include requests through the first reliable exhaustion
 observation, including the instant itself. Neither is a full-week bill. Later requests still contribute to cycle tokens,
 request counts and daily/overall consumption. An ambiguous cutoff prevents extrapolation.
@@ -121,31 +133,44 @@ week can establish a jump. Check the interval and surrounding time for local act
 in-flight requests. Zero cost does not imply inactivity. The provisional guard window `G = 10 minutes`
 is not a server latency guarantee. An unfinished observation stays pending. Until measured reporting
 lag and false positives have been evaluated at multiple refresh rates, quiet jumps run in **shadow
-mode** only: nothing is subtracted from `P`, and `E`, the denominator and the weekly estimate remain
-unknown. Deductions require calibration and sufficient evidence. A week with no qualifying jump
+mode** only: nothing is subtracted from `P`, and `E`, the full-week denominator and the estimate
+based on them remain unknown. Deductions require calibration and sufficient evidence. A week with no qualifying jump
 can still use `E = 0` when the evidence rules out a deduction.
 
-**When is a full allowance shown?** The denominator is `D = P − E`. The estimate `Q = 100 × C / D`
+**From a zero baseline**, the denominator is `D = P − E`. The estimate `Q = 100 × C / D`
 requires `C > 0`, complete subscription pricing and local coverage, `5 ≤ D ≤ P ≤ 100` and no other
 reason to withhold it. The minimum is **5 percentage points after deductions**, not 5 cr.
 For example, `C = 50 cr`, `P = 10` and `E = 0` yield `Q = 500 cr`. Divide both `C` and `Q` by 25
 for subscription-equivalent USD ($2 and $20), not API list value, a subscription invoice or an
 official balance.
 
-Unattributed usage before the first reading at cold start, inseparable mixed activity, conflicting
-readings or boundaries, pending requests, missing prices and gaps in discovery, reads, account
-matching, deduplication or timing all prevent extrapolation. Unknown is not zero. Each current or
-historical week has its own subscription estimate, identical in API and credit modes. Older snapshots
+**If the first reading was nonzero**, cycle details can show an **interval estimate**. Use one
+continuous, trustworthy segment after the last gap or unattributed change within that week. Count
+only local subscription credits `ΔC` after the start through the cutoff, and the matching increase
+`ΔP` in shared usage. Both `ΔC > 0` and `ΔP ≥ 5` percentage points are required. For example, 50 cr
+from 26% to 31% projects to `100 × 50 / 5 = 1,000 cr`. The cumulative local subtotal and raw 31%
+remain unchanged. Hover or focus the subscription amount in cycle details to see the calculation.
+
+**Based on recorded usage:** If incomplete attribution blocks the preceding methods, an observed
+zero in the same account's OMP history can anchor the same week. Positive OMP and server readings
+must agree within a polling interval, progress must be monotonic and at least 5%, and every rise
+needs its own priced local activity. Only recorded usage after the zero through the cutoff counts.
+This labelled estimate cannot rule out other devices or missing activity. Conflicting readings,
+uncertain exhaustion, missing prices or separate pi activity prevent this estimate.
+
+Continuous intervals never span gaps or disputed boundaries. Missing prices only before the interval
+leave the cumulative subtotal partial. Each week is estimated independently. Older snapshots
 without one retain their cycles and usage; neither today's percentage nor an old API amount fills the gap.
+
+**Historical reference for closed cycles:** If attribution is incomplete but the same account's cutoff, priced subscription subtotal and shared progress can be matched within the cycle, a USD reference uses `known credits ÷ 25 ÷ fraction used`. Missing charges are not treated as free. This ratio does not subtract other devices' usage, change the reported percentage or replace the current-week rules.
 
 ## Weekly history and model details
 
-Hover the weekly API-value or Codex-credit row to see reset-cycle history. Hover, focus, or click a
+Hover the weekly subscription row to see reset-cycle history. Hover, focus, or click a
 cycle's Token count to open its complete four-column model table: model, Token usage and cycle
 Token share, consumption and cycle cost share, and deduplicated requests with valid usage. Models
-are not folded into “Other”. Token shares and request counts are unchanged by API USD / Codex-credit
-mode; model amounts and cost shares use the selected basis's independently priced events and that
-specific cycle's cost, including for historical cycles. A model's Token share can differ sharply
+are not folded into “Other”. Model amounts and cost shares use that cycle's subscription-equivalent
+USD values, including for historical cycles. A model's Token share can differ sharply
 from its cost share.
 Cost shares require complete model and cycle amounts and a positive cycle total. Unknown amounts
 show `—`; partially priced models retain their known subtotal with **partial**, without a cost
@@ -161,12 +186,11 @@ Cycle boundaries follow observed reset times, including matching Oh My Pi anchor
 calendar weeks. TokenLedger OMP preserves reconstructed cycles in its account-scoped database.
 It does not guess whether a reset was automatic, global or banked.
 
-## API USD and Codex credits
+## Subscription usage equivalent
 
-Use the **API USD / Codex credits** switch above the overview, or **Settings → Usage Display →
-Cost Display**. The choice is saved and applies to Codex usage rows, model details, reset cycles,
-pinned usage metrics and shared screenshots. In credit mode, the overview includes only providers
-with a credit estimate; other providers' dollar costs are not converted into Codex credits.
+Codex amounts in the overview, usage rows, details, tray and shares are always calculated from
+credits and displayed in USD. Other providers keep their own pricing. The comparison below
+explains why the equivalent can differ from API list prices; it is not a second charge.
 
 Standard list rates per million tokens (GPT-5.6 Sol list rates verified on 2026-12-04):
 
@@ -200,7 +224,7 @@ earlier API requests use the previous rates, while their earlier purchased-credi
 
 Codex credit estimates use the independent published token credit card. They do not inherit API
 Batch/Flex discounts, API Fast multipliers, API-only long-context surcharges or cache-write charges.
-Hover a credit value to see its USD equivalent at the fixed display anchor **2,500 credits = $100**
+The display uses **2,500 credits = $100**
 (1 credit = $0.04). This equivalent is not the API list-price estimate or a subscription invoice.
 At Standard speed and at the list rates in the table, input, cached-input and output prices are
 the same after this display conversion. The table uses purchased-credit Fast rates.
@@ -276,23 +300,23 @@ An unproven balance remains unattributed and cannot produce a complete estimate.
 OMP's separate `usage.orchestration` input, output and cache-read buckets are included in usage.
 An already supplied `totalTokens` is not incremented again. The ledger retains the merged token
 buckets and finite original orchestration evidence, not response text. If the buckets disagree
-with the reported total, that total is preserved but the estimate remains incomplete in both
-display modes, even with explicit speed. A zero total with nonzero buckets also stays incomplete;
+with the reported total, that total is preserved but the estimate remains incomplete,
+even with explicit speed. A zero total with nonzero buckets also stays incomplete;
 empty cancelled replies do not affect the estimate. Malformed orchestration likewise cannot
 establish speed or cost outside the explicit memory exclusion.
 Cycle estimates cover locally available Codex and same-account Oh My Pi logs, not unrecorded
 cloud activity or actual billed credit deductions.
 
 Other unpriced requests retain tokens in daily, model, folded Other and cycle views. Known-cost subtotals
-are marked **partial** in API USD, credits and screenshots; fully unpriced amounts are unavailable,
+are marked **partial** in the app and screenshots; fully unpriced amounts are unavailable,
 not zero. Cost/MTok excludes incomplete providers rather than dividing partial cost by all tokens,
 and labels averages that cover only the fully priced subset. Model shares use tokens for partial
 periods. Without per-model completeness in older snapshots, detail amounts are conservatively
 marked partial whenever their period is incomplete.
 
-The two histories and their persisted reset-cycle caches are separate. Existing settings default
-to API USD, and older snapshots without a credit history are never relabeled as credits. The new
-version rebuilds cycle estimates from available logs and retained usage facts; it preserves older
+The legacy API cache is separate. The old pricing preference no longer affects the display.
+Older snapshots without a credit history never substitute API charges. Refreshing
+rebuilds cycle estimates from available logs and retained usage facts; it preserves older
 cached cycle records under their existing keys. If retained facts cannot reconstruct a cycle, its
 boundary is kept but its old amount is not presented as a complete estimate. Old OMP ledger rows
 with only `is_fast` retain tokens and identity but cannot establish request speed. Available logs
@@ -319,7 +343,7 @@ An anchor inside an open snapshot's covered range cannot safely split its old ag
 the original boundary is kept and that cycle stays partial rather than inventing a split.
 An anchor after the coverage cutoff can close the old cycle and start a new one. The current
 weekly row and its history entry share the recovered tokens, completeness and live server
-percentage. A partial subscription subtotal never yields a weekly allowance.
+percentage. A partially priced period cannot itself be extrapolated.
 
 The main weekly quota retains the earliest observed exhaustion time per account and cycle in
 storage-only `_exhaustedAt`. Evidence comes from a live main-week response observed at 100% used

@@ -254,6 +254,30 @@ export const codexState: ProviderViewState = {
     statusMetrics: [],
     notices: [],
     usage: {
+      creditUsage: {
+        today: {
+          tokens: 2100000,
+          estimatedCostUsd: 2.13,
+          costEstimated: true,
+          estimateComplete: true,
+        },
+        yesterday: {
+          tokens: 684000,
+          estimatedCostUsd: 0.47,
+          costEstimated: true,
+          estimateComplete: true,
+        },
+        last30Days: {
+          tokens: 3000000,
+          estimatedCostUsd: 2.6,
+          costEstimated: true,
+          estimateComplete: true,
+        },
+        daily: [
+          { date: '2026-07-10', tokens: 2100000, estimatedCostUsd: 2.13, estimateComplete: true },
+        ],
+        unknownModels: [],
+      },
       today: {
         tokens: 2100000,
         estimatedCostUsd: 3.84,
@@ -389,7 +413,6 @@ export const settingsState: SettingsViewState = {
     windowMode: 'popup',
     menuBarStyle: 'text',
     usageDisplay: 'left',
-    costDisplay: 'apiUsd',
     resetDisplay: 'countdown',
     timeFormat: 'system',
     alwaysShowPacing: false,

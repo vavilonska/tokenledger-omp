@@ -244,32 +244,8 @@ fn resolved_groups(
                 .filter(|metric| metric.pinned)
                 .filter_map(|metric| {
                     let metric_definition = registry.metric(&metric.id)?;
-                    let mut resolved = if crate::providers::supports_codex_credits(&snapshot.provider_id)
-                        && settings.cost_display == crate::models::CostDisplay::CodexCredits
-                        && matches!(metric_definition.source, MetricSource::Usage { .. })
-                    {
-                        let MetricSource::Usage { period } = metric_definition.source else {
-                            unreachable!()
-                        };
-                        let data = usage_period(snapshot.usage.credit_usage.as_deref()?, period)?;
-                        let usd = data.estimated_cost_usd?;
-                        let credits = usd * crate::pricing::codex_credits::CREDITS_PER_USD;
-                        let label = match period {
-                            UsagePeriodSelection::WeeklyCycle => "Weekly subscription subtotal",
-                            UsagePeriodSelection::SessionCycle => "5h",
-                            _ => &metric_definition.label,
-                        };
-                        let partial = if data.estimate_complete { "" } else { " · partial" };
-                        TrayMetric {
-                            value: format!("{credits:.1} cr"),
-                            detail: format!(
-                                "{label} {credits:.2} credits ≈ ${usd:.2} · 2,500 credits = $100{partial}"
-                            ),
-                            gauge: None,
-                        }
-                    } else {
-                        tray_metric(metric_definition, snapshot, settings.usage_display)?
-                    };
+                    let mut resolved =
+                        tray_metric(metric_definition, snapshot, settings.usage_display)?;
                     resolved.detail = format!(
                         "{} {}",
                         settings.provider_display_name(definition),
@@ -360,14 +336,14 @@ fn tray_metric(
         }
         MetricSource::Status { source_id } => status_metric(snapshot, source_id),
         MetricSource::Usage { period } => {
-            let label = if *period == UsagePeriodSelection::WeeklyCycle
-                && crate::providers::supports_codex_credits(&snapshot.provider_id)
-            {
-                "Weekly API subtotal"
+            let codex = crate::providers::supports_codex_credits(&snapshot.provider_id);
+            let history = if codex {
+                snapshot.usage.credit_usage.as_deref()?
             } else {
-                &definition.label
+                &snapshot.usage
             };
-            usage_metric(label, usage_period(&snapshot.usage, *period))
+            let data = usage_period(history, *period)?;
+            Some(usage_metric(&definition.label, *period, data, codex))
         }
         MetricSource::Trend => None,
     }
@@ -453,23 +429,41 @@ fn format_detail_value(value: &MetricValue) -> String {
         .unwrap_or(number)
 }
 
-fn usage_metric(label: &str, period: Option<&UsagePeriod>) -> Option<TrayMetric> {
-    let period = period?;
-    let value = period
-        .estimated_cost_usd
+fn usage_metric(
+    label: &str,
+    selection: UsagePeriodSelection,
+    period: &UsagePeriod,
+    codex: bool,
+) -> TrayMetric {
+    let mut usd = period.estimated_cost_usd;
+    let mut complete = period.estimate_complete;
+    if codex && selection == UsagePeriodSelection::WeeklyCycle {
+        if let Some(estimate) = &period.subscription_estimate {
+            usd = estimate
+                .local_credits
+                .map(|credits| credits / crate::pricing::codex_credits::CREDITS_PER_USD);
+            complete &= estimate.pricing_complete;
+        }
+    }
+    let value = usd
         .map(|value| format!("${value:.2}"))
         .unwrap_or_else(|| format_tokens(period.tokens));
-    let partial = if period.estimate_complete {
-        ""
-    } else {
-        " · partial"
+    let source = match selection {
+        UsagePeriodSelection::WeeklyCycle | UsagePeriodSelection::SessionCycle => "",
+        _ if codex && usd.is_some() => " plan equiv.",
+        _ => "",
     };
-    let detail = format!("{label} {value}{partial}");
-    Some(TrayMetric {
+    let unit = if codex && usd.is_none() {
+        " tokens"
+    } else {
+        ""
+    };
+    let partial = if complete { "" } else { " · partial" };
+    TrayMetric {
+        detail: format!("{label}{source} {value}{unit}{partial}"),
         value,
-        detail,
         gauge: None,
-    })
+    }
 }
 
 fn format_tokens(tokens: u64) -> String {
@@ -685,19 +679,33 @@ mod tests {
     }
 
     #[test]
-    fn credit_pin_never_falls_back_to_an_old_api_snapshot() {
+    fn codex_usage_pins_require_subscription_history_and_show_local_dollars() {
         let catalog = ProviderRegistry::from_definitions(vec![codex::definition()]).unwrap();
         let mut settings = default_settings(&catalog, &HashSet::from(["codex".to_owned()]));
         for metric in &mut settings.providers[0].metrics {
-            metric.pinned = metric.id == "codex.weeklyCycle";
+            metric.pinned = matches!(
+                metric.id.as_str(),
+                "codex.sessionCycle" | "codex.weeklyCycle"
+            );
         }
         let snapshot = ProviderSnapshot {
-            provider_id: "codex".into(), plan: None, quotas: vec![], value_metrics: vec![],
-            status_metrics: vec![], notices: vec![], warnings: vec![], refreshed_at: Utc::now(),
+            provider_id: "codex".into(),
+            plan: None,
+            quotas: vec![],
+            value_metrics: vec![],
+            status_metrics: vec![],
+            notices: vec![],
+            warnings: vec![],
+            refreshed_at: Utc::now(),
             usage: serde_json::from_value(serde_json::json!({
-                "weeklyCycle": {"tokens": 20, "estimatedCostUsd": 99.0, "estimatedLimitUsd": 120.0,"estimateComplete":true},
-                "daily":[], "unknownModels":[]
-            })).unwrap(),
+                "sessionCycle": {"tokens": 10, "estimatedCostUsd": 45.0, "estimateComplete": true},
+                "weeklyCycle": {
+                    "tokens": 20, "estimatedCostUsd": 99.0, "estimatedLimitUsd": 120.0,
+                    "estimateComplete": true
+                },
+                "daily": [], "unknownModels": []
+            }))
+            .unwrap(),
         };
         let mut state = UsageViewState::default();
         state.providers.insert(
@@ -707,12 +715,84 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(
-            resolved_groups(&state, &settings, &catalog)[0].metrics[0].value,
-            "$99.00"
-        );
-        settings.cost_display = crate::models::CostDisplay::CodexCredits;
         assert!(resolved_groups(&state, &settings, &catalog).is_empty());
+
+        let snapshot = state
+            .providers
+            .get_mut("codex")
+            .unwrap()
+            .snapshot
+            .as_mut()
+            .unwrap();
+        snapshot.usage.credit_usage = Some(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "sessionCycle": {"tokens": 10, "estimatedCostUsd": 1.25, "estimateComplete": false},
+                "weeklyCycle": {
+                    "tokens": 20, "estimatedCostUsd": 7.0, "estimateComplete": true,
+                    "subscriptionEstimate": {
+                        "localCredits": 162.5, "weeklyCredits": 1625.0,
+                        "pricingComplete": true, "coverageComplete": true,
+                        "algorithmVersion": "v2", "cutoffMs": 123
+                    }
+                },
+                "daily": [], "unknownModels": []
+            }))
+            .unwrap(),
+        ));
+        let groups = resolved_groups(&state, &settings, &catalog);
+        let metrics = &groups[0].metrics;
+        assert_eq!(metrics[0].value, "$1.25");
+        assert_eq!(metrics[0].detail, "Codex 5h plan equiv. $1.25 · partial");
+        assert_eq!(metrics[1].value, "$6.50");
+        assert_eq!(metrics[1].detail, "Codex Weekly plan equiv. $6.50");
+    }
+
+    #[test]
+    fn account_pins_use_plan_pricing_or_tokens_without_changing_other_providers() {
+        let catalog = ProviderRegistry::from_definitions(vec![codex::definition()]).unwrap();
+        let today = catalog.metric("codex.today").unwrap();
+        let mut snapshot = ProviderSnapshot {
+            provider_id: "codex@1234abcd".into(),
+            plan: None,
+            quotas: vec![],
+            value_metrics: vec![],
+            status_metrics: vec![],
+            notices: vec![],
+            warnings: vec![],
+            refreshed_at: Utc::now(),
+            usage: serde_json::from_value(serde_json::json!({
+                "today": {"tokens": 1200, "estimatedCostUsd": 19.0, "estimateComplete": true},
+                "daily": [], "unknownModels": [],
+                "creditUsage": {
+                    "today": {"tokens": 1200, "estimatedCostUsd": 2.75, "estimateComplete": true},
+                    "daily": [], "unknownModels": []
+                }
+            }))
+            .unwrap(),
+        };
+        let used = crate::models::UsageDisplay::Used;
+        let metric = super::tray_metric(today, &snapshot, used).unwrap();
+        assert_eq!(metric.value, "$2.75");
+        assert_eq!(metric.detail, "Today plan equiv. $2.75");
+
+        let credits = snapshot.usage.credit_usage.as_mut().unwrap();
+        let period = credits.today.as_mut().unwrap();
+        period.estimated_cost_usd = None;
+        period.estimate_complete = false;
+        let metric = super::tray_metric(today, &snapshot, used).unwrap();
+        assert_eq!(metric.value, "1.2K");
+        assert_eq!(metric.detail, "Today 1.2K tokens · partial");
+
+        snapshot.provider_id = "antigravity".into();
+        let other = crate::providers::antigravity::definition();
+        let today = other
+            .metrics
+            .iter()
+            .find(|m| m.id == "antigravity.today")
+            .unwrap();
+        let metric = super::tray_metric(today, &snapshot, used).unwrap();
+        assert_eq!(metric.value, "$19.00");
+        assert_eq!(metric.detail, "Today $19.00");
     }
 
     #[test]

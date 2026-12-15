@@ -3,46 +3,58 @@ import type { AppSettings } from './types';
 export type LanguagePreference = AppSettings['language'];
 
 const zhHans: Record<string, string> = {
-  'Partial credit estimate': 'credit 为部分估算',
   'Partial cost estimate': '费用为部分估算',
   'Some usage has unknown model pricing or request speed': '部分用量的模型价格或请求速度未知',
   'Average covers fully priced providers only': '均价仅包含计价完整的服务',
   'No cost data for this period': '此期间暂无费用数据',
   'No cost-per-token data for this period': '此期间暂无每百万 token 费用数据',
   'No token data for this period': '此期间暂无 token 数据',
-  '5h Credits': '5 小时 credit',
-  'Weekly Credits': '每周 credit',
-  'Weekly plan equiv.': '每周订阅等值',
-  'Subscription equivalent': '订阅等值美元',
-  'Credit pricing': 'credit 计价',
+  '5h plan equiv.': '5 小时订阅用量等值',
+  'Weekly plan equiv.': '每周订阅用量等值',
+  'Subscription equivalent': '订阅用量等值',
+  'Subscription usage equivalent': '订阅用量等值',
   '2,500 credits = $100': '2,500 credit = 100 美元',
   'Shared usage': '共享已用',
   'Suspected non-local usage': '疑似非本机用量',
-  'Estimation denominator': '估算分母',
-  'Quota hidden': '未显示估算额度',
+  'Local credits': '本机 credit 小计',
+  'Local plan equiv.': '订阅用量等值',
+  'Weekly estimate (local records)': '整周额度估算（按本机记录）',
+  'Weekly estimate (historical reference)': '整周额度估算（历史参考）',
+  'Weekly estimate (partial pricing)': '整周估算（部分计价）',
+  'Local credits ÷ shared usage': '本机用量 ÷ 共享已用比例',
+  'Quota readings conflict.': '额度读数存在冲突。',
+  'Usage on other devices has not been subtracted. Local records or credit prices may be missing. This is not an official quota.':
+    '共享进度未剔除其他设备的用量。本机记录或 credit 价格可能不全，并非官方额度。',
+  'No quota reading this cycle.': '本周期无额度观测值。',
+  'Based on local records since OMP observed 0%. Shared progress may include other devices. Local records may be incomplete.':
+    '从 OMP 观测到 0% 时起，按本机记录估算。共享进度可能包含其他设备的用量，本机记录不保证完整。',
+  'Weekly estimate (interval)': '整周额度估算（区间外推）',
+  'Weekly estimate (0% start)': '整周额度估算（从 0% 起）',
+  'Calculation basis': '计算依据',
+  'Interval start': '区间起点',
+  'Shared progress': '共享进度',
+  'Interval credits ÷ change': '区间用量 ÷ 共享增幅',
+  'Local credits ÷ share': '本机用量 ÷ 本机占比',
+  Clients: '客户端分布',
   Cutoff: '统计截止',
-  'API subtotal at cutoff': '截止时的 API 正价小计',
-  'Credit data or pricing is incomplete.': 'credit 数据或计价不完整。',
-  'Credit pricing is incomplete.': 'credit 计价不完整。',
-  'Local activity coverage is incomplete.': '本机活动记录覆盖不完整。',
-  'Not enough observations since the reset.': '重置后观测不足。',
-  'Local and shared usage changes overlap.': '本机活动与共享用量变化重叠。',
-  'Quota observations conflict.': '额度观测值冲突。',
-  'Waiting for the next quota observation.': '等待下一次额度观测。',
-  'The estimation denominator is below 5%.': '估算分母低于 5%。',
-  'No positive local credit usage.': '没有可用于估算的本机 credit 消耗。',
-  'Unconfirmed change in shared usage.': '共享用量变化尚未确认。',
-  'The exhaustion cutoff is uncertain.': '额度耗尽的截止时间不确定。',
-  'Insufficient evidence.': '证据不足。',
-  'Cost Display': '计价显示',
-  'API USD': 'API 正价',
-  'Codex credits': 'Codex credit',
-  'Credit estimate unavailable': '暂无 credit 估算',
-  'Share API USD Screenshot': '分享 API 正价截图',
-  'Codex credits use a separate rate card. 2,500 credits = $100.':
-    'Codex credit 独立计价；2,500 credit = 100 美元。',
-  'Codex credit estimate · 2,500 credits = $100 · separate from API pricing':
-    'Codex credit 估算 · 2,500 credit = 100 美元 · 独立于 API 计价',
+  'Missing credit prices prevent a weekly estimate.': '缺少部分 credit 价格，暂无法估算整周额度。',
+  'Gaps in local activity prevent a weekly estimate.': '本机用量记录有缺口，暂无法估算整周额度。',
+  'No 0% start and not enough reliable data yet for an interval estimate.':
+    '本周缺少 0% 起点，区间数据暂不足。',
+  'Local and other activity overlap, so the weekly quota cannot be estimated.':
+    '本机与其他用量混在一起，暂无法估算整周额度。',
+  'Conflicting quota readings prevent a weekly estimate.': '额度读数冲突，暂无法估算整周额度。',
+  'Waiting for the next quota reading to estimate the week.':
+    '需等待下次额度读数才能估算整周额度。',
+  'Less than 5% of usage can be attributed to this device.':
+    '本机可确认的用量不足 5%，暂不估算整周额度。',
+  'No local credit usage to estimate the week.': '暂无可用于估算整周额度的本机 credit 用量。',
+  'An unconfirmed jump in shared usage prevents a weekly estimate.':
+    '共享用量跳升尚未确认，暂无法估算整周额度。',
+  'The time the quota ran out is too uncertain for a weekly estimate.':
+    '无法确认额度耗尽时间，暂不估算整周额度。',
+  'Not enough reliable data for a weekly estimate.': '可信数据不足，暂无法估算整周额度。',
+  'Subscription estimate unavailable': '暂无订阅用量估算',
 
   Settings: '设置',
   'Settings…': '设置…',
@@ -251,6 +263,7 @@ const zhHans: Record<string, string> = {
   Session: '会话',
   Weekly: '每周',
   'Spark Weekly': 'Spark 每周',
+  'Claude Weekly': 'Claude 每周',
   "Today's Usage": '今日用量',
   "Yesterday's Usage": '昨日用量',
   'Last 30 Days': '最近 30 天',
@@ -284,18 +297,26 @@ const zhHans: Record<string, string> = {
   'From your Grok logs (estimated)': '来自 Grok 日志（估算）',
   'Observed Antigravity usage · API list price estimate':
     '本机观测的 Antigravity 用量 · API 正价估算',
+  'Cannot read quotas: isolated agy workspace unavailable.': '无法读取额度：agy 隔离目录不可用。',
+  'Cannot read quotas: agy CLI not found.': '无法读取额度：未找到 agy 命令行工具。',
+  'Cannot read quotas: agy timed out.': '无法读取额度：agy 响应超时。',
+  'Cannot read quotas. Check your agy sign-in and access.':
+    '无法读取额度，请检查 agy 登录状态和权限。',
+  'Neither the statusline nor agy provided usable quotas.': '状态栏快照和 agy 均未提供可用额度。',
   'Locally observed Gemini usage · not account or billing totals':
     '本机观测的 Gemini 用量 · 非账号或账单总额',
-  'No local usage was observed in this window.': '未观测到这个周期内的本机用量。',
-  'An observed reset time is required for this window.': '需要观测到重置时间才能确定该周期。',
+  'No local usage observed': '本机暂无用量记录',
+  'Awaiting reset time': '等待重置时间',
   'Quota observation unavailable': '无额度观测值',
   'API list price estimate': 'API 正价估算',
   'Quota estimate unavailable': '暂无额度估算',
+  'Quota reference (partial pricing)': '额度参考（部分计价）',
+  'Local API value ÷ cycle usage': '本机 API 正价 ÷ 本周期已用比例',
+  'Only priced requests are included. This is not an official quota.':
+    '只计入已知价格的请求，并非官方额度。',
   'Incomplete pricing; no quota estimate.': '计价不完整，不推算额度。',
   'Based on local requests. Other devices or account switches can skew the estimate.':
     '仅依据本机观测到的请求。多设备使用或切换账号可能导致估算偏差。',
-  'Estimated quota = local API value ÷ server-reported share used. Usage cannot be separated by device or account. No estimate for 0% used, zero cost or partial pricing. Missing historical percentages stay unknown.':
-    '估算额度 = 本机观测请求的 API 正价 ÷ 服务器报告的已用比例。无法区分多设备或切换账号前后的用量。已用 0%、金额为零或计价不完整时不推算；历史缺失的百分比不补填。',
   'The server reports quota usage and reset times. Tokens cover only requests observed on this device.':
     '额度用量和重置时间由服务器报告；Token 仅来自本机观测到的请求。',
   'Partial estimate: some usage has unknown model pricing or request speed':
@@ -337,8 +358,8 @@ const zhHans: Record<string, string> = {
   Unattributed: '未归属',
   'Model usage is unknown for this cycle.': '此周期的模型用量未知。',
   'No model usage in this cycle.': '此周期没有模型用量。',
-  'Token shares use cycle tokens. Cost shares use complete cycle costs in the selected pricing basis.':
-    'Token 占比以周期 Token 总量为分母；金额占比使用当前计价口径下的完整周期金额。',
+  'Token shares use cycle tokens. Cost shares require complete cycle costs.':
+    'Token 占比以周期 Token 总量为分母；仅在周期金额完整时计算金额占比。',
   Current: '当前',
   used: '已用',
   quota: '额度',
@@ -421,13 +442,10 @@ function translateValue(value: string): string {
   if (value.includes(' · ')) return value.split(' · ').map(translateValue).join(' · ');
 
   const replacements: Array<[RegExp, (...parts: string[]) => string]> = [
-    [
-      /^(Shared usage|Suspected non-local usage|Estimation denominator|Quota hidden|Cutoff|API subtotal at cutoff): (.+)$/,
-      (label, value) => `${translateValue(label)}：${translateValue(value)}`,
-    ],
+    [/^(.+) logs$/, (clients) => `${clients} 日志`],
     [/^(.+) pp$/, (amount) => `${amount} 个百分点`],
     [/^(.+) shared$/, (amount) => `共享已用 ${translateValue(amount)}`],
-    [/^(.+) local$/, (amount) => `本机小计 ${translateValue(amount)}`],
+    [/^(.+) local$/, (amount) => `本机 ${translateValue(amount)}`],
     [
       /^(Observed quota consumption \(%\)|Cycle token usage): (.+)$/,
       (label, amount) => `${translateValue(label)}：${translateValue(amount)}`,
@@ -480,6 +498,8 @@ function translateValue(value: string): string {
     [/^Use reset expiring (.+)$/, (time) => `使用将于 ${time} 到期的重置卡`],
     [/^(\d+) available$/, (amount) => `${amount} 个可用`],
     [/^(.+): (\d+) available$/, (name, amount) => `${translateValue(name)}：${amount} 个可用`],
+    [/^≈(\$[\d,.]+[KMBT]?) reference$/, (amount) => `额度参考 ≈${amount}`],
+    [/^Quota reference: (.+)$/, (amount) => `额度参考：${amount}`],
     [/^~(.+) quota$/, (amount) => `额度约 ${amount}`],
     [/^(.+) quota$/, (name) => `${translateValue(name)}额度`],
     [/^(.+) credits used$/, (amount) => `已用 ${amount} 积分`],

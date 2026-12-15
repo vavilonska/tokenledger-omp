@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { costReading, costTooltip } from './costDisplay';
+  import { costTooltip } from './costDisplay';
   import Icon from './Icon.svelte';
   import { formatMetricValue, formatSpendValue, totalSpendRingCenter } from './metricFormat';
   import SelectMenu from './SelectMenu.svelte';
@@ -21,23 +21,17 @@
   let { providers, settings, catalog, onChange, onShare }: Props = $props();
   const providerDisplayName = (id: string) => catalog.displayName(id, settings.providerNames);
   const projection = $derived(
-    projectSpend(
-      providers,
-      settings.totalSpendPeriod,
-      settings.totalSpendMetric,
-      settings.costDisplay,
-    ),
+    projectSpend(providers, settings.totalSpendPeriod, settings.totalSpendMetric),
   );
-  const credits = $derived(projection.credits);
-  const providerNames = $derived(
-    (credits ? providers.filter(({ id }) => supportsCodexCredits(id)) : providers).map(({ id }) =>
-      providerDisplayName(id),
-    ),
+  const ringCenter = $derived(
+    projection.centerValue === null
+      ? null
+      : totalSpendRingCenter(projection.centerValue, settings.totalSpendMetric),
   );
   const included = $derived(
-    providerNames.length
-      ? `Only includes ${providerNames.join(' and ')}`
-      : 'Credit estimate unavailable',
+    providers.length
+      ? `Only includes ${providers.map(({ id }) => providerDisplayName(id)).join(' and ')}`
+      : emptySpendMessage(settings.totalSpendMetric),
   );
   const ringSegments = $derived(spendRingArcs(projection.slices));
   const periodIndex = $derived(
@@ -50,32 +44,8 @@
     if (shareTimer) clearTimeout(shareTimer);
   });
 
-  function display(value: number | null) {
-    if (value === null) return '—';
-    if (credits)
-      return (
-        costReading(value, true) + (settings.totalSpendMetric === 'costPerMillion' ? '/MTok' : '')
-      );
-    return formatSpendValue(value, settings.totalSpendMetric);
-  }
-  function ringCenter(value: number | null) {
-    if (value === null) return { primary: '—', unit: '' };
-    if (credits)
-      return {
-        primary: costReading(value, true).replace(' cr', ''),
-        unit: settings.totalSpendMetric === 'costPerMillion' ? 'cr/MTok' : 'credit',
-      };
-    return totalSpendRingCenter(value, settings.totalSpendMetric);
-  }
   function centerTooltip(value: number | null) {
     if (value === null) return undefined;
-    if (credits)
-      return [
-        costTooltip(value, true, settings.totalSpendMetric === 'costPerMillion'),
-        projection.estimateComplete ? undefined : 'Credit data or pricing is incomplete.',
-      ]
-        .filter(Boolean)
-        .join('\n');
     const exact = formatSpendValue(value, settings.totalSpendMetric, 'full');
     return [
       exact,
@@ -111,30 +81,12 @@
   data-total-spend
   style={`--total-card-padding-x:${TOTAL_SPEND_GEOMETRY.cardPaddingX}px;--total-card-padding-y:${TOTAL_SPEND_GEOMETRY.cardPaddingY}px;--total-switcher-height:${TOTAL_SPEND_GEOMETRY.switcherHeight}px;--total-period-size:${TOTAL_SPEND_GEOMETRY.periodFontSize}px;--total-body-gap:${TOTAL_SPEND_GEOMETRY.bodyGap}px;--total-legend-gap:${TOTAL_SPEND_GEOMETRY.legendGap}px;--total-ring-size:${TOTAL_SPEND_GEOMETRY.ringDiameter}px;--total-center-size:${TOTAL_SPEND_GEOMETRY.centerFontSize}px;--total-center-unit-size:${TOTAL_SPEND_GEOMETRY.centerUnitFontSize}px;--total-legend-size:${TOTAL_SPEND_GEOMETRY.legendFontSize}px;`}
 >
-  <div class="cost-basis-switch" role="group" aria-label="Cost Display">
-    <button
-      type="button"
-      class:active={settings.costDisplay !== 'codexCredits'}
-      onclick={() => patch({ costDisplay: 'apiUsd' })}
-    >
-      API USD
-    </button>
-    <button
-      type="button"
-      class:active={settings.costDisplay === 'codexCredits'}
-      onclick={() => patch({ costDisplay: 'codexCredits' })}
-    >
-      Codex credits
-    </button>
-  </div>
   {#if settings.totalSpendMetric !== 'tokens' && !projection.estimateComplete}
     <small
       class="cost-basis-note"
-      data-tooltip={credits
-        ? 'Credit data or pricing is incomplete.'
-        : 'Some usage has unknown model pricing or request speed'}
+      data-tooltip="Some usage has unknown model pricing or request speed"
     >
-      {credits ? 'Partial credit estimate' : 'Partial cost estimate'}
+      Partial cost estimate
     </small>
     {#if settings.totalSpendMetric === 'costPerMillion'}
       <small class="cost-basis-note">Average covers fully priced providers only</small>
@@ -189,7 +141,7 @@
         </button>
       {/each}
     </div>
-    {#if projection.centerValue === null}
+    {#if !ringCenter}
       <div class="total-card__empty">
         <span>{emptySpendMessage(settings.totalSpendMetric)}</span>
         {#if projection.totalTokens > 0}
@@ -213,24 +165,27 @@
             {/each}
           </svg>
           <div class="spend-ring__label" data-tooltip={centerTooltip(projection.centerValue)}>
-            <strong>{ringCenter(projection.centerValue).primary}</strong><span>
-              {ringCenter(projection.centerValue).unit}
-            </span>
+            <strong>{ringCenter.primary}</strong><span>{ringCenter.unit}</span>
           </div>
         </div>
         <div class="spend-legend">
           {#each projection.slices as provider (provider.id)}
+            {@const partial =
+              settings.totalSpendMetric !== 'tokens' && !provider.period.estimateComplete}
             <span>
               <i
                 style={`background: var(--provider-${providerFamily(provider.id)}, var(--provider))`}
               ></i>{providerDisplayName(provider.id)}
             </span><strong
-              data-tooltip={credits
-                ? costTooltip(provider.value, true, settings.totalSpendMetric === 'costPerMillion')
-                : undefined}
+              data-tooltip={settings.totalSpendMetric === 'tokens'
+                ? undefined
+                : costTooltip(
+                    provider.value,
+                    supportsCodexCredits(provider.id),
+                    settings.totalSpendMetric === 'costPerMillion',
+                  )}
             >
-              {display(provider.value)}{settings.totalSpendMetric !== 'tokens' &&
-              !provider.period.estimateComplete
+              {formatSpendValue(provider.value, settings.totalSpendMetric)}{partial
                 ? ' partial'
                 : ''}
             </strong>
@@ -247,27 +202,6 @@
     margin: 0 0 6px;
     color: var(--meter-warning);
     font-size: 10px;
-  }
-  .cost-basis-switch {
-    display: flex;
-    gap: 4px;
-    margin-bottom: 8px;
-  }
-  .cost-basis-switch button {
-    flex: 1;
-    border: 1px solid var(--separator);
-    border-radius: 6px;
-    background: transparent;
-    color: var(--secondary);
-    padding: 4px;
-    font: inherit;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .cost-basis-switch button.active {
-    color: var(--text);
-    background: var(--button-hover);
-    font-weight: 650;
   }
 
   :global {

@@ -143,10 +143,11 @@ mod windows {
     pub(super) fn quotas(tool_dir: &Path) -> Result<QuotaReport, CliError> {
         let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
         let executable = executable(tool_dir)?;
-        let profile = Profile::new(&env::temp_dir()).ok_or(CliError::Isolation)?;
+        let temp_root = env::temp_dir();
         let windows_dir = windows_folder(CSIDL_WINDOWS)
             .filter(|path| local_directory(path))
             .ok_or(CliError::Isolation)?;
+        let profile = Profile::new(&temp_root, &windows_dir).ok_or(CliError::Isolation)?;
 
         let mut version = profile.command(&executable.path, &windows_dir, &program_data);
         version.arg("--version");
@@ -449,18 +450,26 @@ mod windows {
         settings: PathBuf,
     }
 
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            // The normal workspace is already owned by scratch.
+            if !self.cwd.starts_with(self.scratch.path()) {
+                let _ = fs::remove_dir_all(&self.cwd);
+            }
+        }
+    }
+
     impl Profile {
-        fn new(temp_root: &Path) -> Option<Self> {
+        fn new(temp_root: &Path, windows_dir: &Path) -> Option<Self> {
             if !local_directory(temp_root) {
                 return None;
             }
             let scratch = tempfile::Builder::new()
                 .prefix("tokenledger-agy-")
+                .rand_bytes(16)
                 .tempdir_in(temp_root)
                 .ok()?;
             let home = scratch.path().join("profile");
-            let cwd = scratch.path().join("workspace");
-            fs::create_dir(&cwd).ok()?;
             let config = home.join(".gemini/antigravity-cli");
             fs::create_dir_all(&config).ok()?;
             let settings = config.join("settings.json");
@@ -471,6 +480,21 @@ mod windows {
                 br#"{"disableSlashCommands":false,"useG1Credits":false}"#,
             )
             .ok()?;
+            // A user-level .agents directory also covers %TEMP%. Relocate
+            // only the empty working directory, never settings or reports.
+            let cwd = if marker_free(temp_root) {
+                let cwd = scratch.path().join("workspace");
+                fs::create_dir(&cwd).ok()?;
+                cwd
+            } else {
+                let base = windows_dir.join("Temp");
+                if !local_directory(&base) || !marker_free(&base) {
+                    return None;
+                }
+                let cwd = base.join(scratch.path().file_name()?);
+                create_private_workspace(&cwd)?;
+                cwd
+            };
             let profile = Self {
                 scratch,
                 home,
@@ -525,14 +549,57 @@ mod windows {
         }
     }
 
+    fn create_private_workspace(path: &Path) -> Option<()> {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                },
+                SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::CreateDirectoryW,
+        };
+
+        // Windows\Temp can grant other users create access in child folders.
+        // Apply a protected owner/system DACL at creation; never adopt an
+        // existing directory or expose an interval with inherited permissions.
+        let acl = windows_sys::core::w!("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: both strings are NUL-terminated, and the descriptor allocated
+        // by the conversion remains live until CreateDirectoryW returns.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                acl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return None;
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let created = CreateDirectoryW(name.as_ptr(), &attributes);
+            LocalFree(descriptor);
+            (created != 0).then_some(())
+        }
+    }
+
+    fn marker_free(path: &Path) -> bool {
+        path.ancestors().all(|ancestor| {
+            WORKSPACE_MARKERS
+                .iter()
+                .all(|name| absent(&ancestor.join(name)))
+        })
+    }
+
     fn isolated_workspace(cwd: &Path) -> bool {
-        local_directory(cwd)
-            && cwd.ancestors().all(|path| {
-                WORKSPACE_MARKERS
-                    .iter()
-                    .all(|name| absent(&path.join(name)))
-            })
-            && empty_directory(cwd)
+        local_directory(cwd) && marker_free(cwd) && empty_directory(cwd)
     }
 
     fn empty_directory(path: &Path) -> bool {
@@ -782,7 +849,8 @@ mod windows {
         #[test]
         fn command_has_only_fixed_args_and_isolated_environment() {
             let root = tempfile::tempdir().unwrap();
-            let profile = Profile::new(root.path()).unwrap();
+            let windows = windows_folder(CSIDL_WINDOWS).unwrap();
+            let profile = Profile::new(root.path(), &windows).unwrap();
             let executable = root.path().join("agy.exe");
             let command = profile.usage_command(&executable, root.path(), root.path(), false);
             assert_eq!(command.get_program(), executable.as_os_str());
@@ -826,15 +894,42 @@ mod windows {
         }
 
         #[test]
+        fn marked_temp_ancestors_relocate_only_the_workspace() {
+            let root = tempfile::tempdir().unwrap();
+            let marker = root.path().join(".agents");
+            fs::create_dir(&marker).unwrap();
+            let windows = windows_folder(CSIDL_WINDOWS).unwrap();
+            let profile = Profile::new(root.path(), &windows).unwrap();
+            assert!(profile.is_isolated());
+            assert!(profile.home.starts_with(root.path()));
+            assert!(profile.settings.starts_with(&profile.home));
+            assert!(profile.cwd.starts_with(windows.join("Temp")));
+            let cwd = profile.cwd.clone();
+            assert!(create_private_workspace(&cwd).is_none());
+            drop(profile);
+            assert!(absent(&cwd));
+            assert!(marker.is_dir());
+
+            // A blocked alternate root cannot be used to bypass isolation.
+            fs::create_dir(root.path().join("Temp")).unwrap();
+            assert!(Profile::new(root.path(), root.path()).is_none());
+        }
+
+        #[test]
         fn workspace_and_profile_reject_unsafe_startup_state() {
             let root = tempfile::tempdir().unwrap();
-            let profile = Profile::new(root.path()).unwrap();
+            let windows = windows_folder(CSIDL_WINDOWS).unwrap();
+            let profile = Profile::new(root.path(), &windows).unwrap();
+            let nested = profile.cwd.join("nested");
+            fs::create_dir(&nested).unwrap();
+            assert!(isolated_workspace(&nested));
             for marker in WORKSPACE_MARKERS {
-                let path = root.path().join(marker);
+                let path = profile.cwd.join(marker);
                 fs::write(&path, []).unwrap();
-                assert!(!profile.is_isolated(), "{marker}");
+                assert!(!isolated_workspace(&nested), "{marker}");
                 fs::remove_file(path).unwrap();
             }
+            fs::remove_dir(&nested).unwrap();
             let unexpected = profile.cwd.join("unexpected");
             fs::create_dir(&unexpected).unwrap();
             assert!(!profile.is_isolated());

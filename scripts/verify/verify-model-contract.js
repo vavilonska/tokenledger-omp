@@ -15,6 +15,7 @@ const contracts = [
   'ValueMetric',
   'StatusMetric',
   'ProviderNotice',
+  'SubscriptionInterval',
   'SubscriptionEstimate',
   'UsagePeriod',
   'ResetCycleUsage',

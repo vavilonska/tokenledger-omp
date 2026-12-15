@@ -49,6 +49,96 @@ fn deduction(db: &Connection) -> f64 {
     .unwrap()
 }
 #[test]
+fn history_cannot_replace_the_live_account_or_override_disputed_progress() {
+    let read = |points: Vec<Point>, live: Point, pi: Evidence| {
+        let db = db();
+        let omp = Evidence { points, ..empty() };
+        let native = Evidence {
+            activity: vec![(START - 1, i64::MAX)],
+            ..empty()
+        };
+        let t = observe(
+            &db,
+            "one",
+            Scan {
+                now: live.at_ms,
+                live: &[live],
+                codex: &native,
+                omp: &omp,
+                pi: &pi,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.estimates[&RESET].external, None);
+        t.estimates[&RESET].reference_steps.len()
+    };
+    let zero = sample(0, 0.);
+    let mark = sample(180, 10.);
+    let current = sample(210, 10.);
+    assert_eq!(read(vec![zero, mark], current, empty()), 1);
+    for points in [
+        vec![mark],
+        vec![zero],
+        vec![
+            Point {
+                reset_ms: RESET - 1,
+                ..zero
+            },
+            mark,
+        ],
+        vec![zero, sample(120, 15.), mark],
+        vec![zero, sample(180, 9.), mark],
+        vec![zero, sample(180, 8.)],
+    ] {
+        assert_eq!(read(points, current, empty()), 0);
+    }
+    let pi = Evidence {
+        activity: vec![(START + 5000, START + 5000)],
+        ..empty()
+    };
+    assert_eq!(read(vec![zero, mark], current, pi), 0);
+    assert_eq!(read(vec![zero, mark], current, Evidence::default()), 0);
+    assert_eq!(read(vec![zero, mark], sample(600, 10.), empty()), 0);
+}
+
+#[test]
+fn recorded_interval_survives_cursor_advance_but_not_a_missing_live_endpoint() {
+    let db = db();
+    let receipts = Evidence {
+        points: vec![sample(0, 0.), sample(100, 5.)],
+        ..empty()
+    };
+    let live = sample(120, 5.);
+    let replay = |now, live: &[Point], omp: &Evidence| {
+        observe(
+            &db,
+            "one",
+            Scan {
+                now,
+                live,
+                codex: &Evidence::default(),
+                omp,
+                pi: &empty(),
+            },
+        )
+        .unwrap()
+    };
+    let first = replay(live.at_ms, &[live], &receipts);
+    let spans = &first.estimates[&RESET].reference_steps;
+    assert_eq!(spans, &[(START, START + 100_000)]);
+    let missing = replay(live.at_ms + 1000, &[], &empty());
+    assert!(missing.estimates[&RESET].reference_steps.is_empty());
+    let next = Point {
+        at_ms: RESET + 10_000,
+        reset_ms: RESET + WEEK,
+        percent: 0.,
+    };
+    let closed = replay(next.at_ms, &[next], &empty());
+    assert_eq!(closed.estimates[&RESET].reference_steps, *spans);
+    assert!(closed.estimates[&next.reset_ms].reference_steps.is_empty());
+}
+
+#[test]
 fn requires_absolute_main_week_and_uncached_account_scoped_receipt() {
     let at = DateTime::from_timestamp_millis(START).unwrap();
     let weekly = json!({"used_percent":0,"reset_at":RESET/1000,"limit_window_seconds":604800});
@@ -89,9 +179,19 @@ fn independent_credit_gate_and_exact_five_point_boundary() {
             cutoff: START,
             external: Some(e),
             reason: None,
+            interval_start: None,
+            reference_steps: Vec::new(),
         };
         let estimate = |cost, complete, conflict| {
-            project(cost, Some(p), complete, Some(&assessment), START, conflict)
+            project(
+                cost,
+                Some(p),
+                complete,
+                Some(&assessment),
+                START,
+                conflict,
+                None,
+            )
         };
         let value = estimate(Some(1.), true, false);
         assert_eq!(value.weekly_credits, expected);
@@ -101,7 +201,7 @@ fn independent_credit_gate_and_exact_five_point_boundary() {
         assert_eq!(estimate(Some(1.), false, false).weekly_credits, None);
         assert_eq!(estimate(Some(1.), true, true).weekly_credits, None);
     }
-    let old = project(Some(1.), Some(40.), true, None, START, false);
+    let old = project(Some(1.), Some(40.), true, None, START, false, None);
     assert_eq!(
         (
             old.suspected_external_pp,
@@ -118,7 +218,13 @@ fn cold_start_fall_and_rebound_never_double_deduct_or_edit_raw_percent() {
     for (i, p) in [10., 12., 11., 12., 12., 12.].into_iter().enumerate() {
         let t = run(&db, sample(i as i64 * 300, p), &empty());
         assert_eq!(t.anchors[0].used_percent, p);
-        assert_eq!(t.estimates[&RESET].reason, Some("coldStart"));
+        let state = &t.estimates[&RESET];
+        assert_eq!(state.external, None);
+        assert_eq!(state.interval_start, None);
+        assert_eq!(
+            state.reason,
+            Some(if i < 2 { "coldStart" } else { "conflict" })
+        );
     }
     assert_eq!(deduction(&db), 2.);
     assert_eq!(
@@ -130,6 +236,107 @@ fn cold_start_fall_and_rebound_never_double_deduct_or_edit_raw_percent() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn cold_interval_restarts_after_an_unattributed_jump_without_reusing_its_cost() {
+    let db = db();
+    run(&db, sample(0, 21.), &empty());
+    let first = run(&db, sample(60, 26.), &empty());
+    assert_eq!(first.estimates[&RESET].interval_start, None);
+    let mut local = empty();
+    local.activity.push((START + 90000, START + 90000));
+    let next = run(&db, sample(120, 31.), &local);
+    let state = &next.estimates[&RESET];
+    assert_eq!(state.interval_start, Some(sample(60, 26.)));
+    assert_eq!(state.external, None);
+    let estimate = |cost, priced, conflict| {
+        project(
+            Some(20.),
+            Some(31.),
+            priced,
+            Some(state),
+            state.cutoff,
+            conflict,
+            cost,
+        )
+    };
+    let result = estimate(Some(2.), true, false);
+    assert_eq!(result.weekly_credits, Some(1000.));
+    assert_eq!(result.local_credits, Some(500.));
+    assert_eq!(result.denominator_percent, None);
+    assert_eq!(result.suspected_external_pp, None);
+    assert_eq!(result.interval.unwrap().local_credits, 50.);
+    for blocked in [
+        estimate(Some(0.), true, false),
+        estimate(None, false, false),
+        estimate(Some(2.), true, true),
+    ] {
+        assert_eq!(blocked.interval, None);
+        assert_eq!(blocked.weekly_credits, None);
+        assert!(blocked.hidden_reason.is_some());
+    }
+
+    // A late contradictory observation revokes the derived estimate.
+    local.points.push(sample(100, 38.));
+    let revised = run(&db, sample(135, 31.), &local);
+    assert_eq!(revised.estimates[&RESET].interval_start, None);
+    assert_eq!(revised.estimates[&RESET].reason, Some("conflict"));
+}
+
+#[test]
+fn pi_activity_only_allows_a_later_independent_interval() {
+    let db = db();
+    let mut pi = empty();
+    pi.activity.push((START + 5000, START + 7000));
+    let mut local = empty();
+    let poll = |t, p, pi: &Evidence, local: &Evidence| {
+        let point = sample(t, p);
+        observe(
+            &db,
+            "one",
+            Scan {
+                now: point.at_ms,
+                live: &[point],
+                codex: local,
+                omp: &empty(),
+                pi,
+            },
+        )
+        .unwrap()
+        .estimates[&RESET]
+            .interval_start
+    };
+    poll(10, 20., &pi, &local);
+    local.activity.push((START + 15000, START + 15000));
+    assert_eq!(poll(20, 25., &pi, &local), Some(sample(10, 20.)));
+    pi.activity.push((START + 22000, START + 24000));
+    assert_eq!(poll(30, 30., &pi, &local), None);
+    local.activity.push((START + 35000, START + 35000));
+    assert_eq!(poll(40, 35., &pi, &local), Some(sample(30, 30.)));
+}
+
+#[test]
+fn cold_interval_does_not_span_an_outage_or_an_in_flight_baseline() {
+    let db = db();
+    run(&db, sample(0, 10.), &empty());
+    let mut local = empty();
+    for (second, percent) in [(900, 16.), (1200, 17.), (1500, 18.)] {
+        let at = sample(second - 1, 0.).at_ms;
+        local.activity.push((at, at));
+        let t = run(&db, sample(second, percent), &local);
+        assert_eq!(t.estimates[&RESET].interval_start, None);
+    }
+    let at = sample(1600, 0.).at_ms;
+    local.activity.push((at, at));
+    let t = run(&db, sample(1800, 23.), &local);
+    assert_eq!(t.estimates[&RESET].interval_start, Some(sample(1500, 18.)));
+    local.activity.push((START + 1499000, START + 1501000));
+    let t = run(&db, sample(1815, 23.), &local);
+    assert_eq!(t.estimates[&RESET].interval_start, None);
+    local.activity.push((START + 1830000, START + 1830000));
+    let t = run(&db, sample(1845, 28.), &local);
+    assert_eq!(t.estimates[&RESET].interval_start, Some(sample(1800, 23.)));
 }
 
 #[test]

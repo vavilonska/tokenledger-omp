@@ -7,7 +7,7 @@ import { ProviderCatalogIndex } from './metrics';
 import CycleUsageDetail from './CycleUsageDetail.svelte';
 import TotalSpend from './TotalSpend.svelte';
 import UsageMetric from './UsageMetric.svelte';
-import { costReading, usageReading } from './costDisplay';
+import { costReading, subscriptionDetail, usageReading } from './costDisplay';
 import { setLanguagePreference } from './localization';
 import { buildProviderShareRows, renderTotalSpendShareCard } from './shareCard';
 import { projectSpend } from './totalSpend';
@@ -41,16 +41,11 @@ function providers(period: UsagePeriod) {
   return [{ id: 'codex', usage: { ...usage, creditUsage: usage } }];
 }
 
-function renderSpend(
-  period: UsagePeriod,
-  credits: boolean,
-  metric: AppSettings['totalSpendMetric'] = 'cost',
-) {
+function renderSpend(period: UsagePeriod, metric: AppSettings['totalSpendMetric'] = 'cost') {
   return render(TotalSpend, {
     providers: providers(period),
     settings: {
       ...settingsState.settings,
-      costDisplay: credits ? 'codexCredits' : 'apiUsd',
       totalSpendPeriod: 'today',
       totalSpendMetric: metric,
     },
@@ -107,7 +102,7 @@ describe('device-local Gemini reset windows', () => {
     expect(reading.dataset.tooltip).toContain(`${note}\n暂无额度估算`);
   });
 
-  it('never extrapolates from a partial subtotal', () => {
+  it('does not infer a partial reference from the legacy estimate alone', () => {
     render(UsageMetric, {
       label: 'Weekly API Value',
       localOnly: true,
@@ -211,7 +206,8 @@ describe.each([false, true])('incomplete pricing consumers (credits=%s)', (credi
     });
     expect(screen.getByText('Oh My Pi —')).toBeVisible();
     expect(screen.getByText('— used')).toBeVisible();
-    expect(screen.getByText('quota unavailable')).toBeVisible();
+    if (credits) expect(screen.queryByText('quota unavailable')).not.toBeInTheDocument();
+    else expect(screen.getByText('quota unavailable')).toBeVisible();
     expect(screen.getByText('2K tokens')).toBeVisible();
   });
 
@@ -241,26 +237,24 @@ describe.each([false, true])('incomplete pricing consumers (credits=%s)', (credi
     expect(screen.getByText(`Oh My Pi ${costReading(2, credits)} partial`)).toBeVisible();
     expect(screen.getByText(`${costReading(2, credits)} partial used`)).toBeVisible();
   });
+});
 
+describe('unpriced subscription overviews', () => {
   it('retains tokens in the cost overview when every request is unpriced', () => {
-    renderSpend(unknown, credits);
+    renderSpend(unknown);
     expect(screen.getByText('2K tokens')).toBeVisible();
     expect(screen.getByText('No cost data for this period')).toBeVisible();
-    expect(
-      screen.getByText(credits ? 'Partial credit estimate' : 'Partial cost estimate'),
-    ).toBeVisible();
+    expect(screen.getByText('Partial cost estimate')).toBeVisible();
   });
 
   it('labels the overview subtotal and provider legend as partial', () => {
-    renderSpend({ ...unknown, estimatedCostUsd: 2 }, credits);
-    expect(screen.getByText(`${costReading(2, credits)} partial`)).toBeVisible();
-    expect(
-      screen.getByText(credits ? 'Partial credit estimate' : 'Partial cost estimate'),
-    ).toBeVisible();
+    renderSpend({ ...unknown, estimatedCostUsd: 2 });
+    expect(screen.getByText('$2.00 partial')).toBeVisible();
+    expect(screen.getByText('Partial cost estimate')).toBeVisible();
   });
 
   it('does not present partial cost divided by all tokens as a rate', () => {
-    renderSpend({ ...unknown, estimatedCostUsd: 2 }, credits, 'costPerMillion');
+    renderSpend({ ...unknown, estimatedCostUsd: 2 }, 'costPerMillion');
     expect(screen.getByText('No cost-per-token data for this period')).toBeVisible();
     expect(screen.getByText('Average covers fully priced providers only')).toBeVisible();
     expect(screen.getByText('2K tokens')).toBeVisible();
@@ -269,10 +263,7 @@ describe.each([false, true])('incomplete pricing consumers (credits=%s)', (credi
   it('exports tokens and explicitly partial provider amounts', () => {
     const snapshot = structuredClone(codexState.snapshot!);
     snapshot.usage = providers(unknown)[0].usage;
-    const settings = {
-      ...settingsState.settings,
-      costDisplay: credits ? ('codexCredits' as const) : ('apiUsd' as const),
-    };
+    const settings = settingsState.settings;
     const rows = () =>
       buildProviderShareRows(
         providerCatalogIndex,
@@ -284,10 +275,9 @@ describe.each([false, true])('incomplete pricing consumers (credits=%s)', (credi
     expect(rows().find((row) => row.kind === 'text' && row.label === 'Today')).toMatchObject({
       value: '2K tokens',
     });
-    snapshot.usage.today = { ...unknown, estimatedCostUsd: 2 };
-    snapshot.usage.creditUsage = history(snapshot.usage.today);
+    snapshot.usage.creditUsage = history({ ...unknown, estimatedCostUsd: 2 });
     expect(rows().find((row) => row.kind === 'text' && row.label === 'Today')).toMatchObject({
-      value: `${costReading(2, credits)} partial · 2K tokens`,
+      value: '$2.00 partial · 2K tokens',
     });
   });
 });
@@ -377,14 +367,13 @@ describe('overview coverage and exported summaries', () => {
           ],
           'today',
           metric,
-          'codexCredits',
         ),
         metric,
         period: 'today',
       });
       expect(drawn).toContain(metric === 'cost' ? 'Partial estimate' : 'Priced subset only');
-      expect(drawn).toContain(metric === 'cost' ? '54.52 cr' : 'cr/MTok');
-      expect(drawn.join(' ')).not.toContain('$');
+      expect(drawn).toContain(metric === 'cost' ? '$2.18' : '$7.73/MTok');
+      expect(drawn.join(' ')).not.toMatch(/ cr\b|\$5\.84/);
     },
   );
 });
@@ -404,14 +393,7 @@ describe('weekly subscription projection', () => {
       now,
       layout: layout.metrics[1],
       onSettingsChange: vi.fn(),
-      rows: (display: AppSettings['costDisplay']) =>
-        buildProviderShareRows(
-          catalog,
-          snapshot,
-          layout,
-          { ...settings, costDisplay: display },
-          now,
-        ),
+      rows: () => buildProviderShareRows(catalog, snapshot, layout, settings, now),
     };
   }
 
@@ -421,91 +403,100 @@ describe('weekly subscription projection', () => {
     [true, false],
     [false, false],
   ])(
-    'separates API coverage %s from credit coverage %s on switch and export',
+    'uses subscription pricing for display and export (API complete=%s, plan complete=%s)',
     async (apiComplete, pricingComplete) => {
       vi.useFakeTimers();
       const { rows, ...props } = dashboard(apiComplete, pricingComplete);
-      const { snapshot, settings } = props;
+      const { snapshot } = props;
       const providers = [{ id: snapshot.providerId, usage: snapshot.usage }];
-      const apiReading = pricingComplete ? '~$50.00 quota · $10.00' : '$10.00 partial · 30% shared';
-      const creditReading = pricingComplete
-        ? '~1,250 cr quota · 250 cr'
-        : '250 cr partial · 30% shared';
-      const apiSubtotal = `API subtotal at cutoff: $17.00${apiComplete ? '' : ' partial'}`;
-      const card = render(MetricRenderer, props);
-      const trigger = screen.getByRole('button', { name: apiReading });
-      expect(trigger.dataset.tooltip).toContain('Subscription equivalent');
-      expect(trigger.dataset.tooltip).toContain(apiSubtotal);
-      expect(trigger.dataset.tooltip).not.toContain('$999');
-      expect(rows('apiUsd')[1]).toMatchObject({ label: 'Weekly plan equiv.', value: apiReading });
-      expect(rows('codexCredits')[1]).toMatchObject({
-        label: 'Weekly Credits',
-        value: creditReading,
-      });
-      expect(rows('apiUsd')[0]).toEqual(rows('codexCredits')[0]);
+      const partial = pricingComplete ? '' : ' partial';
+      const reading = `$10.00${partial} local · 30% shared`;
+      render(MetricRenderer, props);
+      const trigger = screen.getByRole('button', { name: reading });
+      expect(trigger).not.toHaveAttribute('data-tooltip');
+      expect(trigger).not.toHaveAttribute('title');
+      expect(rows()[1]).toMatchObject({ label: 'Weekly plan equiv.', value: reading });
+      expect(rows()[2]).toMatchObject({ value: `$2.18${partial} · 282K tokens` });
       await fireEvent.mouseEnter(trigger);
       await vi.advanceTimersByTimeAsync(400);
-      const detail = screen.getByRole('tooltip');
-      const current = within(detail.querySelector('section')!);
-      expect(current.getByText(apiSubtotal)).toBeVisible();
-      expect(current.getByText('Shared usage: 30%')).toBeVisible();
-      expect(current.getByText('Suspected non-local usage: 10 pp')).toBeVisible();
-      expect(current.getByText('Estimation denominator: 20%')).toBeVisible();
-      expect(detail).toHaveTextContent('Suspected non-local usage: Unknown');
-      expect(detail).toHaveTextContent('Estimation denominator: Unknown');
-      expect(detail).toHaveTextContent('Quota hidden: Unconfirmed change in shared usage.');
+      const detail = screen.getByRole('region', { name: 'Weekly plan equiv. reset cycle history' });
+      const section = detail.querySelector('section')!;
+      const current = within(section);
+      expect(detail).not.toHaveTextContent(/API list price|Credit pricing|\$17|250 cr/);
+      expect(current.getByText('Local plan equiv.')).toBeVisible();
+      expect(current.getByText(`$10.00${partial}`)).toBeVisible();
+      expect(current.getByText('Shared usage')).toBeVisible();
+      expect(current.getByText('30%')).toBeVisible();
+      expect(current.getByText(`Codex $10.00${partial}`)).toBeVisible();
+      expect(current.getByText('1,000,000 tokens')).toBeVisible();
+      expect(current.queryByText('Calculation basis')).not.toBeInTheDocument();
+      expect(detail).not.toHaveTextContent('Unknown');
+      expect(detail).toHaveTextContent(
+        'An unconfirmed jump in shared usage prevents a weekly estimate.',
+      );
       expect(detail).not.toHaveTextContent('$999');
-      if (!pricingComplete)
-        expect(detail).toHaveTextContent('Quota hidden: Credit pricing is incomplete.');
+      if (pricingComplete) {
+        expect(current.getByText('Weekly estimate (0% start)')).toBeVisible();
+        expect(current.getByText('≈$50.00')).toBeVisible();
+        const amount = current.getByRole('button', { name: '$10.00' });
+        expect(amount).not.toHaveAttribute('title');
+        expect(amount).not.toHaveAttribute('data-tooltip');
+        await fireEvent.mouseEnter(amount);
+        const basis = current.getByRole('tooltip', { name: 'Calculation basis' });
+        expect(amount).toHaveAttribute('aria-describedby', basis.id);
+        expect(basis).toHaveTextContent('Cutoff');
+        expect(basis).toHaveTextContent('Local credits');
+        expect(current.getByText('250 cr ÷ 20%')).toBeVisible();
+        expect(current.getByText('10 pp')).toBeVisible();
+        await fireEvent.keyDown(amount, { key: 'Escape' });
+        expect(basis).not.toBeInTheDocument();
+        expect(detail).toBeVisible();
+      } else {
+        expect(section).toHaveTextContent('Missing credit prices prevent a weekly estimate.');
+        expect(section).not.toHaveTextContent('≈');
+      }
       const point = within(detail).getByRole('status');
       expect(point).toHaveTextContent('30%');
       expect(point).not.toHaveTextContent('20%');
       await fireEvent.click(current.getByRole('button', { name: 'Show cycle model usage' }));
       expect(within(detail).getByRole('dialog')).toHaveTextContent(
-        apiComplete ? /\$17\.00\s*100%/ : /\$17\.00\s*partial/,
+        pricingComplete ? /\$10\.00\s*100%/ : /\$10\.00\s*partial/,
       );
-      await card.rerender({ ...props, settings: { ...settings, costDisplay: 'codexCredits' } });
-      expect(trigger).toHaveAccessibleName(creditReading);
-      expect(point).toHaveTextContent('30%');
-      expect(detail).not.toHaveTextContent('API subtotal');
-      expect(detail).not.toHaveTextContent('$17');
-      expect(within(detail).getByRole('dialog')).toHaveTextContent(
-        pricingComplete ? /250 cr\s*100%/ : /250 cr\s*partial/,
-      );
-      await card.rerender(props);
-      expect(trigger).toHaveAccessibleName(apiReading);
-      expect(detail).toHaveTextContent(apiSubtotal);
-      expect(projectSpend(providers, 'today', 'cost', 'apiUsd')).toMatchObject({
-        credits: false,
-        centerValue: 5.8416008,
-        estimateComplete: apiComplete,
-      });
-      expect(projectSpend(providers, 'today', 'cost', 'codexCredits')).toMatchObject({
-        credits: true,
+      expect(within(detail).getByRole('dialog')).not.toHaveTextContent(/\$17|250 cr/);
+      expect(projectSpend(providers, 'today', 'cost')).toMatchObject({
         centerValue: 2.1808004,
         estimateComplete: pricingComplete,
       });
-      expect(projectSpend(providers, 'today', 'tokens', 'codexCredits')).toEqual(
-        projectSpend(providers, 'today', 'tokens', 'apiUsd'),
-      );
+      expect(projectSpend(providers, 'today', 'tokens').centerValue).toBe(282_001);
     },
   );
 
   it.each([null, undefined])(
     'never relabels API history when the entire credit branch is %s',
-    (missing) => {
+    async (missing) => {
       const { rows, ...props } = dashboard();
+      props.snapshot.usage.weeklyCycles![1].usage.referenceLimitUsd = 10 / 0.57;
       props.snapshot.usage.creditUsage = missing;
       props.snapshot.providerId = 'codex@second';
-      props.settings.costDisplay = 'codexCredits';
       render(MetricRenderer, props);
-      const trigger = screen.getByRole('button', { name: 'Credit estimate unavailable' });
-      expect(trigger).toBeDisabled();
-      expect(trigger).not.toHaveAttribute('data-tooltip');
-      expect(rows('codexCredits').slice(1)).toMatchObject([
-        { value: 'Credit estimate unavailable' },
-        { value: 'Credit estimate unavailable' },
+      const trigger = screen.getByRole('button', { name: '1M tokens' });
+      expect(trigger.dataset.tooltip).not.toMatch(/\$|API/);
+      expect(rows().slice(1)).toMatchObject([
+        { label: 'Weekly plan equiv.', value: '1M tokens' },
+        { value: '282K tokens' },
       ]);
+      await fireEvent.click(trigger);
+      const detail = screen.getByRole('tooltip', {
+        name: 'Weekly plan equiv. reset cycle history',
+      });
+      expect(detail).not.toHaveTextContent(/\$|API|250 cr/);
+      expect(detail).toHaveTextContent('Codex —');
+      await fireEvent.click(
+        within(detail).getAllByRole('button', { name: 'Show cycle model usage' })[0],
+      );
+      const dialog = within(detail).getByRole('dialog');
+      expect(dialog).toHaveTextContent('1,000,000');
+      expect(dialog).not.toHaveTextContent(/\$|API/);
       const providers = [{ id: props.snapshot.providerId, usage: props.snapshot.usage }];
       const options = {
         providers,
@@ -515,42 +506,181 @@ describe('weekly subscription projection', () => {
         onShare: vi.fn(),
       };
       render(TotalSpend, options);
-      expect(screen.getByText('Partial credit estimate')).toBeVisible();
+      expect(screen.getByText('Partial cost estimate')).toBeVisible();
       expect(screen.getByText('No cost data for this period')).toBeVisible();
       setLanguagePreference('simplifiedChinese');
-      expect(trigger).toHaveAccessibleName('暂无 credit 估算');
-      expect(screen.getByText('credit 为部分估算')).toBeVisible();
+      expect(trigger).toHaveAccessibleName('1M token');
+      expect(screen.getByText('费用为部分估算')).toBeVisible();
       expect(screen.getByText('此期间暂无费用数据')).toBeVisible();
       setLanguagePreference('english');
       expect(screen.getByText('No cost data for this period')).toBeVisible();
-      expect(projectSpend(providers, 'today', 'cost', 'codexCredits')).toMatchObject({
+      expect(projectSpend(providers, 'today', 'cost')).toMatchObject({
+        totalTokens: 282_001,
         centerValue: null,
         estimateComplete: false,
       });
-      expect(projectSpend(providers, 'today', 'cost', 'apiUsd').centerValue).toBe(5.8416008);
     },
   );
 
   it('uses the independent shared percentage, including unknown, even if the old field differs', () => {
     const { snapshot } = dashboard();
-    const cycle = snapshot.usage.weeklyCycles![0];
+    const cycle = snapshot.usage.creditUsage!.weeklyCycles![0];
     cycle.usage.quotaUsedPercent = 91;
     const estimate = cycle.usage.subscriptionEstimate!;
     estimate.sharedUsedPercent = null;
     estimate.suspectedExternalPp = null;
     estimate.denominatorPercent = null;
     estimate.hiddenReason = 'coldStart';
-    render(CycleUsageDetail, { title: 'Weekly plan equiv.', cycles: [cycle] });
+    expect(usageReading(cycle.usage, true)).toBe('$10.00 local');
+    render(CycleUsageDetail, { title: 'Weekly plan equiv.', credits: true, cycles: [cycle] });
     expect(screen.getByRole('status')).toHaveTextContent('Unknown');
-    expect(screen.getByText('Shared usage: Unknown')).toBeVisible();
-    expect(screen.getByText('Suspected non-local usage: Unknown')).toBeVisible();
-    expect(screen.getByText('Estimation denominator: Unknown')).toBeVisible();
-    expect(screen.getByRole('tooltip')).not.toHaveTextContent('91%');
+    expect(screen.queryByText('Shared usage')).not.toBeInTheDocument();
+    expect(screen.queryByText('Suspected non-local usage')).not.toBeInTheDocument();
+    expect(screen.getByRole('region')).not.toHaveTextContent('91%');
+    expect(screen.getByText(/No 0% start and not enough reliable data/)).toBeVisible();
     setLanguagePreference('simplifiedChinese');
-    expect(screen.getByText('共享已用：未知')).toBeVisible();
-    expect(screen.getByText('疑似非本机用量：未知')).toBeVisible();
-    expect(screen.getByText('未显示估算额度：重置后观测不足。')).toBeVisible();
+    expect(screen.getByText('本周缺少 0% 起点，区间数据暂不足。')).toBeVisible();
+    expect(screen.getByText('订阅用量等值')).toBeVisible();
+    expect(screen.queryByText('计算依据')).not.toBeInTheDocument();
   });
+
+  it('keeps a non-zero first reading separate from the missing weekly estimate', async () => {
+    const { rows, ...props } = dashboard();
+    const cycle = props.snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!, {
+      localCredits: 16_322,
+      sharedUsedPercent: 31,
+      suspectedExternalPp: null,
+      denominatorPercent: null,
+      weeklyCredits: null,
+      coverageComplete: false,
+      hiddenReason: 'coldStart',
+    });
+    expect(rows()[1]).toMatchObject({ value: '$652.88 local · 31% shared' });
+    render(MetricRenderer, props);
+    setLanguagePreference('simplifiedChinese');
+    const trigger = screen.getByRole('button', { name: '本机 $652.88 · 共享已用 31%' });
+    expect(trigger).not.toHaveAttribute('data-tooltip');
+    await fireEvent.click(trigger);
+    setLanguagePreference('simplifiedChinese');
+    const section = screen.getByRole('region').querySelector('section')!;
+    await fireEvent.click(within(section).getByRole('button', { name: '$652.88' }));
+    setLanguagePreference('simplifiedChinese');
+    expect(within(section).getByRole('tooltip', { name: '计算依据' })).toBeVisible();
+    expect(section).toHaveTextContent('本周缺少 0% 起点');
+    expect(section).toHaveTextContent('16,322 cr');
+    expect(section).not.toHaveTextContent(/API|\$17\.00/);
+    expect(section).not.toHaveTextContent(/未知|估算分母|疑似非本机|≈/);
+  });
+
+  function closedCycle() {
+    const cycle = dashboard().snapshot.usage.creditUsage!.weeklyCycles![1];
+    cycle.usage.referenceLimitUsd = 10 / 0.57;
+    return cycle;
+  }
+
+  it.each([
+    {
+      complete: true,
+      amount: 925.43,
+      quota: '≈$1,468.94',
+      formula: '23,135.75 cr ÷ 63%',
+      label: 'Weekly estimate (historical reference)',
+      translated: '整周额度估算（历史参考）',
+    },
+    {
+      complete: false,
+      amount: 1321.08,
+      quota: '≈$2,096.95',
+      formula: '33,027 cr ÷ 63%',
+      label: 'Weekly estimate (partial pricing)',
+      translated: '整周估算（部分计价）',
+    },
+  ])(
+    'discloses the credit basis for $label without hiding pricing gaps or conflicts',
+    async ({ complete, amount, quota, formula, label, translated }) => {
+      const cycle = closedCycle();
+      Object.assign(cycle.usage, {
+        estimateComplete: complete,
+        estimatedCostUsd: amount,
+        referenceLimitUsd: amount / 0.63,
+        quotaUsedPercent: 91,
+      });
+      Object.assign(cycle.usage.subscriptionEstimate!, {
+        localCredits: amount * 25,
+        sharedUsedPercent: 63,
+        pricingComplete: complete,
+        hiddenReason: complete ? 'conflict' : 'incompletePricing',
+      });
+      render(CycleUsageDetail, { title: 'Weekly plan equiv.', credits: true, cycles: [cycle] });
+      const card = screen.getByRole('region');
+      expect(within(card).getByText(label)).toBeVisible();
+      expect(card).not.toHaveTextContent(
+        /API|91%|Calculation basis|÷|2,500 credits|official quota/,
+      );
+      const total = within(card).getByRole('button', { name: quota });
+      await fireEvent.mouseEnter(total);
+      const basis = within(card).getByRole('tooltip', { name: 'Calculation basis' });
+      expect(basis).toHaveTextContent(formula);
+      expect(basis).toHaveTextContent('2,500 credits = $100');
+      expect(basis).toHaveTextContent('Usage on other devices has not been subtracted.');
+      expect(basis).toHaveTextContent('not an official quota');
+      if (complete) expect(basis).toHaveTextContent('Quota readings conflict.');
+      await fireEvent.mouseLeave(total);
+      expect(basis).not.toBeInTheDocument();
+      const local = within(card).getByRole('button', {
+        name: complete ? '$925.43' : '$1,321.08 partial',
+      });
+      await fireEvent.focus(local);
+      setLanguagePreference('simplifiedChinese');
+      expect(within(card).getByText(translated)).toBeVisible();
+      const localized = within(card).getByRole('tooltip', { name: '计算依据' });
+      expect(localized).toHaveTextContent('本机用量 ÷ 共享已用比例');
+      expect(localized).toHaveTextContent('共享进度未剔除其他设备的用量');
+      expect(localized).toHaveTextContent('credit 价格可能不全，并非官方额度');
+      if (complete) expect(localized).toHaveTextContent('额度读数存在冲突');
+      await fireEvent.blur(local);
+      expect(localized).not.toBeInTheDocument();
+    },
+  );
+
+  it('requires a closed window and a matching cutoff, not just a valid reference amount', () => {
+    const cycle = closedCycle();
+    expect(subscriptionDetail({ ...cycle, endedAt: null })?.weekly).toBeNull();
+    const estimate = cycle.usage.subscriptionEstimate!;
+    for (const cutoff of [Date.parse(cycle.startedAt), Date.parse(cycle.endedAt!) + 1, NaN]) {
+      estimate.cutoffMs = cutoff;
+      expect(subscriptionDetail(cycle)?.weekly).toBeNull();
+    }
+    estimate.cutoffMs = Date.parse(cycle.endedAt!);
+    cycle.endedAt = '2098-12-30T23:59:59Z';
+    expect(subscriptionDetail(cycle)?.weekly).toBeNull();
+  });
+
+  it.each<Partial<SubscriptionEstimate>>([
+    { sharedUsedPercent: null },
+    { sharedUsedPercent: 0 },
+    { sharedUsedPercent: 101 },
+    { sharedUsedPercent: 56 },
+    { localCredits: 0 },
+    { localCredits: null },
+    { localCredits: Infinity },
+    { localCredits: 249 },
+    { weeklyCredits: 1 },
+  ])('rejects historical estimates with a conflicting basis: %j', (change) => {
+    const cycle = closedCycle();
+    Object.assign(cycle.usage.subscriptionEstimate!, change);
+    expect(subscriptionDetail(cycle)).toMatchObject({ weekly: null, formula: null });
+  });
+
+  it.each([undefined, null, 0, -1, NaN, Infinity, 17 / 0.57])(
+    'never infers a historical quota or accepts the API-based amount %s',
+    (limit) => {
+      const cycle = closedCycle();
+      cycle.usage.referenceLimitUsd = limit;
+      expect(subscriptionDetail(cycle)).toMatchObject({ weekly: null, formula: null });
+    },
+  );
 
   it.each<Partial<SubscriptionEstimate>>([
     { coverageComplete: false },
@@ -564,13 +694,221 @@ describe('weekly subscription projection', () => {
     { weeklyCredits: null },
     { localCredits: null },
   ])('withholds inconsistent or unconfirmed quota: %j', (change) => {
-    const period = dashboard().snapshot.usage.weeklyCycle!;
-    Object.assign(period.subscriptionEstimate!, change);
-    for (const credits of [true, false]) {
-      const reading = usageReading(period, credits);
-      expect(reading).not.toContain('quota');
-      expect(reading).toContain('shared');
+    const cycle = dashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!, change);
+    expect(subscriptionDetail(cycle)?.weekly).toBeNull();
+    expect(usageReading(cycle.usage, true)).not.toContain('quota');
+  });
+
+  function intervalDashboard() {
+    const props = dashboard();
+    const estimate = props.snapshot.usage.creditUsage!.weeklyCycles![0].usage.subscriptionEstimate!;
+    estimate.denominatorPercent = null;
+    estimate.suspectedExternalPp = null;
+    estimate.weeklyCredits = 1000;
+    estimate.interval = {
+      startMs: Date.parse('2099-01-02T10:00:00Z'),
+      startPercent: 25,
+      localCredits: 50,
+    };
+    return props;
+  }
+
+  it('keeps non-zero interval estimates in detail and exposes the basis on focus', async () => {
+    const { rows, ...props } = intervalDashboard();
+    const local = '$10.00';
+    const weekly = '≈$40.00';
+    const reading = `${local} local · 30% shared`;
+    expect(rows()[1]).toMatchObject({ value: reading });
+    render(MetricRenderer, props);
+    const trigger = screen.getByRole('button', { name: reading });
+    expect(trigger).not.toHaveAttribute('data-tooltip');
+    await fireEvent.click(trigger);
+    const section = screen.getByRole('region').querySelector('section')!;
+    const current = within(section);
+    expect(current.getByText('Weekly estimate (interval)')).toBeVisible();
+    expect(current.getByText(weekly)).toBeVisible();
+    expect(current.getByText(local)).toBeVisible();
+    expect(current.queryByText('50 cr ÷ 5%')).not.toBeInTheDocument();
+    const amount = current.getByRole('button', { name: local });
+    await fireEvent.focus(amount);
+    expect(current.getByText('25% → 30%')).toBeVisible();
+    expect(current.getByText('50 cr ÷ 5%')).toBeVisible();
+    expect(current.getByText('2,500 credits = $100')).toBeVisible();
+    const dateTime = new Intl.DateTimeFormat('en', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const estimate = props.snapshot.usage.creditUsage!.weeklyCycles![0].usage.subscriptionEstimate!;
+    for (const timestamp of [estimate.interval!.startMs, estimate.cutoffMs]) {
+      expect(current.getByText(dateTime.format(timestamp).replace(/\s+/g, ' '))).toBeVisible();
     }
+    expect(section).not.toHaveTextContent(/T\d\d:|Unknown|Suspected non-local/);
+    setLanguagePreference('simplifiedChinese');
+    expect(trigger).toHaveAccessibleName(`本机 ${local} · 共享已用 30%`);
+    expect(current.getByText('整周额度估算（区间外推）')).toBeVisible();
+    expect(current.getByText('区间用量 ÷ 共享增幅')).toBeVisible();
+    expect(current.getByText('共享进度')).toBeVisible();
+    expect(current.getByText('客户端分布')).toBeVisible();
+    expect(current.getByText('2,500 credit = 100 美元')).toBeVisible();
+    await fireEvent.blur(amount);
+    expect(current.queryByText('50 cr ÷ 5%')).not.toBeInTheDocument();
+  });
+
+  function referenceDashboard() {
+    const props = intervalDashboard();
+    const cycle = props.snapshot.usage.creditUsage!.weeklyCycles![0];
+    const estimate = cycle.usage.subscriptionEstimate!;
+    estimate.reference = true;
+    estimate.coverageComplete = false;
+    estimate.localCredits = 18_500.75;
+    estimate.sharedUsedPercent = 31;
+    estimate.interval!.startPercent = 0;
+    estimate.interval!.localCredits = 18_500.75;
+    estimate.weeklyCredits = (18_500.75 * 100) / 31;
+    return { props, cycle, estimate };
+  }
+
+  it('keeps strict, interval and observed-zero projections ahead of a historical reference', () => {
+    const strict = dashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    const interval = intervalDashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    const { cycle: local } = referenceDashboard();
+    for (const cycle of [strict, interval, local]) {
+      cycle.endedAt = cycle.scheduledResetAt;
+      const estimate = cycle.usage.subscriptionEstimate!;
+      cycle.usage.referenceLimitUsd =
+        estimate.localCredits! / 25 / (estimate.sharedUsedPercent! / 100);
+    }
+    expect(subscriptionDetail(strict)).toMatchObject({ weekly: '$50.00', historical: false });
+    expect(subscriptionDetail(interval)).toMatchObject({ weekly: '$40.00', historical: false });
+    expect(subscriptionDetail(local)).toMatchObject({
+      weekly: '$2,387.19',
+      historical: false,
+      reference: true,
+    });
+  });
+
+  it('labels the observed 0% reference and explains the subtotal only on demand', async () => {
+    const {
+      props: { rows, ...props },
+    } = referenceDashboard();
+    expect(rows()[1]).toMatchObject({ value: '$740.03 local · 31% shared' });
+    render(MetricRenderer, props);
+    await fireEvent.click(screen.getByRole('button', { name: '$740.03 local · 31% shared' }));
+    const card = screen.getByRole('region');
+    const current = within(card.querySelector('section')!);
+    setLanguagePreference('simplifiedChinese');
+    expect(current.getByText('订阅用量等值')).toBeVisible();
+    expect(current.getByText('整周额度估算（按本机记录）')).toBeVisible();
+    expect(current.getByText('≈$2,387.19')).toBeVisible();
+    expect(card).not.toHaveTextContent(/计算依据|统计截止|2,500 credit|API|区间外推|从 0% 起/);
+    const amount = current.getByRole('button', { name: '$740.03' });
+    await fireEvent.mouseEnter(amount);
+    setLanguagePreference('simplifiedChinese');
+    const basis = current.getByRole('tooltip', { name: '计算依据' });
+    expect(basis).toHaveTextContent('统计截止');
+    expect(basis).toHaveTextContent('本机 credit 小计');
+    expect(basis).toHaveTextContent('18,500.75 cr');
+    expect(basis).toHaveTextContent('0% → 31%');
+    expect(basis).toHaveTextContent('18,500.75 cr ÷ 31%');
+    expect(basis).toHaveTextContent('2,500 credit = 100 美元');
+    expect(basis).toHaveTextContent(/OMP.*其他设备.*不保证完整/);
+    await fireEvent.mouseLeave(amount);
+    expect(basis).not.toBeInTheDocument();
+    await fireEvent.click(amount);
+    expect(current.getByRole('tooltip')).toBeVisible();
+    await fireEvent.pointerDown(card);
+    expect(current.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it.each<Partial<SubscriptionEstimate>>([
+    { reference: false },
+    { reference: undefined },
+    { pricingComplete: false },
+    { coverageComplete: true },
+    { hiddenReason: 'conflict' },
+    { denominatorPercent: 31 },
+    { suspectedExternalPp: 0 },
+    { interval: null },
+    { sharedUsedPercent: 4, weeklyCredits: 18_500.75 * 25 },
+    { weeklyCredits: Infinity },
+    { weeklyCredits: 18_500.75 },
+    { cutoffMs: NaN },
+  ])('rejects inconsistent reference projection: %j', (change) => {
+    const { cycle, estimate } = referenceDashboard();
+    Object.assign(estimate, change);
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      weekly: null,
+      reference: false,
+      formula: null,
+    });
+  });
+
+  it('requires the reference to start at an observed zero within this cycle', () => {
+    const { cycle, estimate } = referenceDashboard();
+    estimate.interval!.startPercent = 1;
+    estimate.weeklyCredits = (18_500.75 * 100) / 30;
+    expect(subscriptionDetail(cycle)?.weekly).toBeNull();
+    estimate.interval!.startPercent = 0;
+    estimate.interval!.startMs = Date.parse(cycle.startedAt) - 1;
+    estimate.weeklyCredits = (18_500.75 * 100) / 31;
+    expect(subscriptionDetail(cycle)?.weekly).toBeNull();
+  });
+
+  it('marks an incomplete subtotal but keeps the independently priced interval', () => {
+    const cycle = intervalDashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    cycle.usage.subscriptionEstimate!.pricingComplete = false;
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      local: '$10.00 partial',
+      weekly: '$40.00',
+      formula: '50 cr ÷ 5%',
+    });
+  });
+
+  it.each<Partial<SubscriptionEstimate>>([
+    { hiddenReason: 'mixed' },
+    { coverageComplete: false },
+    { denominatorPercent: 5 },
+    { suspectedExternalPp: 0 },
+    { localCredits: 49 },
+    { sharedUsedPercent: null },
+    { sharedUsedPercent: 101 },
+    { weeklyCredits: null },
+    { weeklyCredits: 5000 },
+    { cutoffMs: Date.parse('2099-01-02T10:00:00Z') },
+    { cutoffMs: Date.parse('2099-01-08T00:00:00Z') },
+    { cutoffMs: NaN },
+  ])('rejects an unpaired or unsafe interval: %j', (change) => {
+    const cycle = intervalDashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!, change);
+    expect(subscriptionDetail(cycle)).toMatchObject({ weekly: null, formula: null });
+  });
+
+  it.each([
+    { startMs: Date.parse('2098-12-30T23:59:59Z') },
+    { startMs: NaN },
+    { startPercent: 25.001, localCredits: 49.99 },
+    { startPercent: 0, localCredits: 300 },
+    { startPercent: NaN },
+    { localCredits: 0 },
+    { localCredits: Infinity },
+    { localCredits: 250 },
+  ])('does not substitute the full subtotal for invalid interval data: %j', (change) => {
+    const cycle = intervalDashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!.interval!, change);
+    expect(subscriptionDetail(cycle)).toMatchObject({ weekly: null, formula: null });
+  });
+
+  it('omits absent readings without turning shared progress or local usage into zero', () => {
+    const period = dashboard().snapshot.usage.creditUsage!.weeklyCycle!;
+    period.subscriptionEstimate!.localCredits = null;
+    expect(usageReading(period, true)).toBe('30% shared');
+    period.subscriptionEstimate!.sharedUsedPercent = null;
+    expect(usageReading(period, true)).toBe('1M tokens');
+    period.subscriptionEstimate!.sharedUsedPercent = 0;
+    expect(usageReading(period, true)).toBe('0% shared');
   });
 
   // Standard Astra 6.3: 100K fresh input + 60K of each write TTL + cached reads + 10K output.
@@ -593,17 +931,15 @@ describe('weekly subscription projection', () => {
         onShare: vi.fn(() => true),
       };
       const view = render(TotalSpend, props);
-      expect(view.container.querySelector('.spend-legend')).toHaveTextContent(apiText);
-      await view.rerender({ ...props, settings: { ...settings, costDisplay: 'codexCredits' } });
-      const reading = screen.getByText('54.52 cr');
-      expect(reading.dataset.tooltip).toContain('$2.18 USD · Subscription equivalent');
+      const legend = view.container.querySelector('.spend-legend')!;
+      expect(legend).not.toHaveTextContent(apiText);
+      const reading = within(legend as HTMLElement).getByText('$2.18');
+      expect(reading.dataset.tooltip).toContain('$2.18 · Subscription equivalent');
       expect(reading.dataset.tooltip).not.toContain('API');
       await fireEvent.click(screen.getByRole('button', { name: 'Share Cost Screenshot' }));
       expect(props.onShare).toHaveBeenCalledWith(
-        expect.objectContaining({ centerValue: equivalent, credits: true }),
+        expect.objectContaining({ centerValue: equivalent }),
       );
-      await view.rerender(props);
-      expect(view.container.querySelector('.spend-legend')).toHaveTextContent(apiText);
     },
   );
 });

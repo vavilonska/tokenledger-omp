@@ -158,7 +158,7 @@ function cycleUsageFixture(): CycleUsageFixture {
       pinned: false,
     })),
   };
-  const settings: AppSettings = { ...settingsState.settings, costDisplay: 'apiUsd' };
+  const settings = settingsState.settings;
   const rows = () => buildProviderShareRowsWithCatalog(catalog, snapshot, layout, settings, 0);
   return { catalog, snapshot, layout, settings, rows };
 }
@@ -181,99 +181,63 @@ function expectDashboardReadings(fixture: CycleUsageFixture) {
 }
 
 describe('share card usage periods', () => {
-  it('exports the monthly, session and weekly API readings shown on the dashboard', () => {
+  it('exports monthly, session and weekly subscription dollars as shown on the dashboard', () => {
     const fixture = cycleUsageFixture();
     expect(fixture.rows()).toEqual([
-      { kind: 'text', label: '30 Days', value: '$3.00 · 3K tokens', condensed: false },
-      { kind: 'text', label: '5h Usage', value: '$0.10 · 100 tokens', condensed: true },
-      { kind: 'text', label: 'Weekly Usage', value: '$1.00 · 1K tokens', condensed: true },
+      { kind: 'text', label: '30 Days', value: '$4.00 · 4K tokens', condensed: false },
+      { kind: 'text', label: '5h plan equiv.', value: '$0.20 · 200 tokens', condensed: true },
+      { kind: 'text', label: 'Weekly plan equiv.', value: '$0.80 · 800 tokens', condensed: true },
     ]);
     expectDashboardReadings(fixture);
   });
 
-  it('uses independent credit periods and the dashboard credit labels', () => {
+  it.each([null, undefined])('keeps tokens for missing subscription cycles (%s)', (missing) => {
     const fixture = cycleUsageFixture();
-    fixture.settings.costDisplay = 'codexCredits';
-    expect(fixture.rows()).toEqual([
-      { kind: 'text', label: '30 Days', value: '100 cr · 4K tokens', condensed: false },
-      { kind: 'text', label: '5h Credits', value: '5 cr · 200 tokens', condensed: true },
-      { kind: 'text', label: 'Weekly Credits', value: '20 cr · 800 tokens', condensed: true },
+    const history = fixture.snapshot.usage.creditUsage!;
+    history.sessionCycle = missing;
+    history.weeklyCycle = missing;
+    expect(fixture.rows().slice(1)).toMatchObject([
+      { value: '100 tokens' },
+      { value: '1K tokens' },
     ]);
     expectDashboardReadings(fixture);
   });
 
-  it.each([null, undefined])('does not borrow monthly usage for missing cycles (%s)', (missing) => {
+  it('does not treat an unknown runtime period as monthly usage', () => {
     const fixture = cycleUsageFixture();
-    for (const display of ['apiUsd', 'codexCredits'] as const) {
-      fixture.settings.costDisplay = display;
-      const history =
-        display === 'codexCredits' ? fixture.snapshot.usage.creditUsage! : fixture.snapshot.usage;
-      history.sessionCycle = missing;
-      history.weeklyCycle = missing;
-      const value = display === 'codexCredits' ? 'Credit estimate unavailable' : 'No data';
-      expect(fixture.rows().slice(1)).toMatchObject([{ value }, { value }]);
-      expectDashboardReadings(fixture);
-    }
+    fixture.catalog.metric('codex.sessionCycle')!.source = {
+      kind: 'usage',
+      period: 'futureCycle' as 'sessionCycle',
+    };
+    expect(fixture.rows()[1]).toMatchObject({ label: '5h Usage', value: 'No data' });
+    expectDashboardReadings(fixture);
   });
 
-  it.each(['apiUsd', 'codexCredits'] as const)(
-    'does not treat an unknown runtime period as monthly usage in %s',
-    (display) => {
-      const fixture = cycleUsageFixture();
-      fixture.settings.costDisplay = display;
-      fixture.catalog.metric('codex.sessionCycle')!.source = {
-        kind: 'usage',
-        period: 'futureCycle' as 'sessionCycle',
-      };
-      expect(fixture.rows()[1]).toMatchObject({
-        label: '5h Usage',
-        value: display === 'codexCredits' ? 'Credit estimate unavailable' : 'No data',
-      });
-      expectDashboardReadings(fixture);
-    },
-  );
+  it('rejects old session and weekly quota extrapolations', () => {
+    const fixture = cycleUsageFixture();
+    const history = fixture.snapshot.usage.creditUsage!;
+    history.sessionCycle!.estimatedLimitUsd = 3;
+    history.weeklyCycle!.estimatedLimitUsd = 12;
+    expect(fixture.rows().slice(1)).toMatchObject([
+      { value: '$0.20 · 200 tokens' },
+      { value: '$0.80 · 800 tokens' },
+    ]);
+    expectDashboardReadings(fixture);
+  });
 
-  it.each(['apiUsd', 'codexCredits'] as const)(
-    'keeps the session quota but rejects old weekly extrapolations in %s',
-    (display) => {
-      const fixture = cycleUsageFixture();
-      fixture.settings.costDisplay = display;
-      const history =
-        display === 'codexCredits' ? fixture.snapshot.usage.creditUsage! : fixture.snapshot.usage;
-      history.sessionCycle!.estimatedLimitUsd = display === 'codexCredits' ? 3 : 2;
-      history.weeklyCycle!.estimatedLimitUsd = display === 'codexCredits' ? 12 : 10;
-      expect(fixture.rows().slice(1)).toMatchObject([
-        { value: display === 'codexCredits' ? '~75 cr quota · 5 cr' : '~$2.00 quota · $0.10' },
-        { value: display === 'codexCredits' ? '20 cr · 800 tokens' : '$1.00 · 1K tokens' },
-      ]);
-      expectDashboardReadings(fixture);
-    },
-  );
-
-  it.each(['apiUsd', 'codexCredits'] as const)(
-    'retains partial estimates in %s cycles',
-    (display) => {
-      const fixture = cycleUsageFixture();
-      fixture.settings.costDisplay = display;
-      const history =
-        display === 'codexCredits' ? fixture.snapshot.usage.creditUsage! : fixture.snapshot.usage;
-      history.sessionCycle!.estimateComplete = false;
-      history.weeklyCycle!.estimateComplete = false;
-      history.sessionCycle!.estimatedLimitUsd = 3;
-      history.weeklyCycle!.estimatedLimitUsd = 12;
-      expect(fixture.rows().slice(1)).toMatchObject([
-        {
-          value:
-            display === 'codexCredits' ? '5 cr partial · 200 tokens' : '$0.10 partial · 100 tokens',
-        },
-        {
-          value:
-            display === 'codexCredits' ? '20 cr partial · 800 tokens' : '$1.00 partial · 1K tokens',
-        },
-      ]);
-      expectDashboardReadings(fixture);
-    },
-  );
+  it('retains partial estimates in subscription cycles', () => {
+    const fixture = cycleUsageFixture();
+    const history = fixture.snapshot.usage.creditUsage!;
+    history.sessionCycle!.estimateComplete = false;
+    history.weeklyCycle!.estimateComplete = false;
+    history.sessionCycle!.estimatedLimitUsd = 3;
+    history.weeklyCycle!.estimatedLimitUsd = 12;
+    expect(fixture.rows().slice(1)).toMatchObject([
+      { value: '$0.20 partial · 200 tokens' },
+      { value: '$0.80 partial · 800 tokens' },
+    ]);
+    expectDashboardReadings(fixture);
+  });
 });
 
 describe('share card layout', () => {
@@ -312,6 +276,9 @@ describe('share card layout', () => {
     );
 
     expect(collapsedRows.map((row) => row.kind)).toEqual(['quota', 'quota', 'trend']);
+    expect(collapsedRows[2]).toMatchObject({
+      daily: [{ tokens: 2100000, estimatedCostUsd: 2.13 }],
+    });
 
     const expandedRows = buildProviderShareRows(
       'codex',
@@ -334,15 +301,15 @@ describe('share card layout', () => {
       'text',
     ]);
     expect(expandedRows.slice(-3)).toMatchObject([
-      { condensed: true },
-      { condensed: true },
-      { condensed: true },
+      { condensed: true, value: '$2.13 · 2.1M tokens' },
+      { condensed: true, value: '$0.47 · 684K tokens' },
+      { condensed: true, value: '$2.60 · 3M tokens' },
     ]);
   });
 
   it('does not encode unknown pricing as an approximation prefix', () => {
     const snapshot = structuredClone(codexState.snapshot!);
-    snapshot.usage.today = {
+    snapshot.usage.creditUsage!.today = {
       tokens: 500,
       estimatedCostUsd: 0.03,
       costEstimated: true,
@@ -578,7 +545,6 @@ describe('share card layout', () => {
 
     const canvas = renderTotalSpendShareCard({
       projection: {
-        credits: false,
         slices: [
           {
             id: 'codex',

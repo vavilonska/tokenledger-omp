@@ -1,5 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { codexState, providerCatalogIndex, settingsState } from '../test/appFixtures';
+import MetricRenderer from './MetricRenderer.svelte';
 import ProviderIcon from './ProviderIcon.svelte';
 import UsageTrend from './UsageTrend.svelte';
 
@@ -103,7 +105,37 @@ describe('native visual contract', () => {
     await vi.advanceTimersByTimeAsync(400);
     const bars = container.querySelectorAll<HTMLElement>('.trend-detail__bars i');
     await fireEvent.mouseEnter(bars[bars.length - 1]);
-    expect(screen.getByText(/· 42K tokens$/)).toBeInTheDocument();
+    expect(screen.getByText('$0.21 · 42K tokens')).toBeInTheDocument();
     expect(container.querySelectorAll('.trend-detail__bars i.muted')).toHaveLength(30);
   });
+
+  it.each([
+    { hasPrice: true, reading: '$2.13 partial · 2.1M tokens' },
+    { hasPrice: false, reading: '2.1M tokens' },
+  ])(
+    'keeps daily tokens without substituting Codex API prices ($hasPrice)',
+    async ({ hasPrice, reading }) => {
+      vi.useFakeTimers();
+      const today = new Date();
+      const date = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      const snapshot = structuredClone(codexState.snapshot!);
+      snapshot.usage.daily[0].date = date;
+      snapshot.usage.creditUsage!.daily[0].date = date;
+      if (hasPrice) snapshot.usage.creditUsage!.daily[0].estimateComplete = false;
+      else snapshot.usage.creditUsage = null;
+      const settings = settingsState.settings;
+      const { container } = render(MetricRenderer, {
+        catalog: providerCatalogIndex,
+        snapshot,
+        settings,
+        layout: settings.providers[0].metrics.find(({ id }) => id === 'codex.trend')!,
+        now: Date.now(),
+        onSettingsChange: vi.fn(),
+      });
+      await fireEvent.mouseEnter(screen.getByRole('group', { name: 'Usage trend chart details' }));
+      await vi.advanceTimersByTimeAsync(400);
+      await fireEvent.mouseEnter(container.querySelector('.trend-detail__bars i:last-child')!);
+      expect(screen.getByText(reading)).toBeVisible();
+    },
+  );
 });

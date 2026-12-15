@@ -114,22 +114,64 @@
   );
   let demandMorphing = $state(false);
   let demandMorphTimer: ReturnType<typeof setTimeout> | undefined;
+  function isAgyQuotaFailure(message: string) {
+    return message.startsWith('Antigravity quotas unavailable. Statusline snapshot:');
+  }
+  function agyQuotaMessage(diagnostic: string) {
+    if (diagnostic.includes('isolated agy profile and workspace'))
+      return 'Cannot read quotas: isolated agy workspace unavailable.';
+    if (diagnostic.includes('agy.exe was not found'))
+      return 'Cannot read quotas: agy CLI not found.';
+    if (diagnostic.includes('agy /usage timed out')) return 'Cannot read quotas: agy timed out.';
+    if (diagnostic.includes('agy /usage failed'))
+      return 'Cannot read quotas. Check your agy sign-in and access.';
+    return 'Neither the statusline nor agy provided usable quotas.';
+  }
   const enabledProviders = $derived(
     settings.providers.filter((provider) => provider.enabled && catalog.provider(provider.id)),
   );
   const dashboardProviders = $derived(
     enabledProviders.map((provider) => {
       const state = viewState.providers[provider.id];
+      const snapshot = state?.snapshot ?? emptyProviderSnapshot(provider.id);
+      const quotaFailure =
+        state?.error && isAgyQuotaFailure(state.error)
+          ? state.error
+          : snapshot.warnings.find(isAgyQuotaFailure);
+      const quotaUnavailable = !!quotaFailure && snapshot.quotas.length === 0;
+      const alwaysMetrics: MetricLayout[] = [];
+      const demandMetrics: MetricLayout[] = [];
+      for (const metric of provider.metrics) {
+        if (!metric.enabled) continue;
+        if (quotaUnavailable) {
+          const source = metricDefinition(metric.id)?.source;
+          const { usage } = snapshot;
+          if (
+            source?.kind === 'quota' &&
+            !state.weeklyQuotaHistory?.some((entry) => entry.quotaId === source.sourceId)
+          )
+            continue;
+          if (source?.kind === 'trend' && !usage.daily.length) continue;
+          if (
+            source?.kind === 'usage' &&
+            !usage[source.period] &&
+            !(source.period === 'weeklyCycle' && usage.weeklyCycles?.length)
+          )
+            continue;
+        }
+        (metric.section === 'alwaysVisible' ? alwaysMetrics : demandMetrics).push(metric);
+      }
       return {
         provider,
         state,
-        snapshot: state?.snapshot ?? emptyProviderSnapshot(provider.id),
-        alwaysMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'alwaysVisible',
-        ),
-        demandMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'onDemand',
-        ),
+        snapshot,
+        quotaFailure,
+        quotaUnavailable,
+        warnings: quotaFailure
+          ? snapshot.warnings.filter((warning) => !isAgyQuotaFailure(warning))
+          : snapshot.warnings,
+        alwaysMetrics,
+        demandMetrics,
         links: catalog.provider(provider.id)?.links ?? [],
       };
     }),
@@ -420,7 +462,7 @@
   />
 {/if}
 
-{#each dashboardProviders as { provider, state, snapshot, alwaysMetrics, demandMetrics, links } (provider.id)}
+{#each dashboardProviders as { provider, state, snapshot, quotaFailure, quotaUnavailable, warnings, alwaysMetrics, demandMetrics, links } (provider.id)}
   <div
     class="provider-reorder-shell"
     class:provider-reorder-shell--content-morph={demandMorphing}
@@ -474,25 +516,27 @@
           </span>{/if}
         <span
           class="provider-status-slot"
-          class:active={Boolean(state?.refreshing || state?.error || snapshot.warnings.length > 0)}
+          class:active={Boolean(
+            state?.refreshing || (state?.error && !quotaFailure) || warnings.length,
+          )}
         >
           {#if state?.refreshing}
             <span class="provider-refreshing" aria-label="Refreshing">
               <Icon name="refresh" size={12} strokeWidth={2} />
             </span>
-          {:else if state?.error}
+          {:else if state?.error && !quotaFailure}
             <span class="provider-warning" data-tooltip={state.error} aria-hidden="true">
               <Icon name="warning" size={12} strokeWidth={2} />
             </span>
-          {:else if snapshot.warnings.length > 0}
+          {:else if warnings.length > 0}
             <span
               class="provider-warning"
               role="status"
-              data-tooltip={snapshot.warnings.join('\n')}
-              aria-label={snapshot.warnings.join(' ')}
+              data-tooltip={warnings.join('\n')}
+              aria-label={warnings.join(' ')}
             >
               <Icon name="warning" size={12} strokeWidth={2} /><span class="sr-only">
-                {snapshot.warnings.join(' ')}
+                {warnings.join(' ')}
               </span>
             </span>
           {/if}
@@ -507,12 +551,19 @@
         {#each snapshot.notices as notice (notice.id)}
           <ProviderNoticeRow {notice} />
         {/each}
-        {#if state?.error}
-          <div class="provider-error-row">
+        {#if state && (state.error || quotaFailure)}
+          <div class="provider-error-row" class:quota-failure={quotaFailure}>
             <span class="provider-error-row__icon" aria-hidden="true">
               <Icon name="warning" size={12} strokeWidth={2} />
             </span>
-            <span class="provider-error-row__message" role="alert">{state.error}</span>
+            <span
+              class="provider-error-row__message"
+              role={state.error ? 'alert' : 'status'}
+              data-tooltip={quotaFailure}
+            >
+              {#if state.error && state.error !== quotaFailure}{state.error}{/if}
+              {#if quotaFailure}{agyQuotaMessage(quotaFailure)}{/if}
+            </span>
             <span class="provider-error-row__actions">
               {#if catalog.supportsApiKeyConfiguration(provider.id) && (state.errorKind === 'authentication' || state.errorKind === 'permission' || state.errorKind === 'credentialStorage')}
                 <button
@@ -568,6 +619,7 @@
             <MetricRenderer
               layout={metric}
               {snapshot}
+              {quotaUnavailable}
               weeklyQuotaHistory={state?.weeklyQuotaHistory}
               resetCreditGeneration={state?.resetCreditGeneration}
               {settings}
@@ -630,6 +682,7 @@
                   <MetricRenderer
                     layout={metric}
                     {snapshot}
+                    {quotaUnavailable}
                     weeklyQuotaHistory={state?.weeklyQuotaHistory}
                     resetCreditGeneration={state?.resetCreditGeneration}
                     {settings}
@@ -870,6 +923,14 @@
       color: var(--text);
       font-size: 10px;
       line-height: 1.3;
+    }
+
+    .provider-error-row.quota-failure {
+      font-size: 12px;
+    }
+
+    .provider-error-row.quota-failure:last-child {
+      border-bottom: 0;
     }
 
     .provider-error-row__icon {

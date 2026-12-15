@@ -279,22 +279,6 @@
   <div class="settings-section">
     <h2>Usage Display</h2>
     <div class="setting-row">
-      <span>
-        <b>Cost Display</b><small>
-          Codex credits use a separate rate card. 2,500 credits = $100.
-        </small>
-      </span>
-      <SelectMenu
-        label="Cost Display"
-        value={settings.costDisplay ?? 'apiUsd'}
-        options={[
-          { value: 'apiUsd', label: 'API USD' },
-          { value: 'codexCredits', label: 'Codex credits' },
-        ]}
-        onChange={(value) => patch({ costDisplay: value as AppSettings['costDisplay'] })}
-      />
-    </div>
-    <div class="setting-row">
       <span><b>Show Usage As</b></span><SelectMenu
         label="Show Usage As"
         value={settings.usageDisplay}

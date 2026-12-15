@@ -1693,6 +1693,7 @@ mod tests {
             tokens: 125,
             estimated_cost_usd: Some(5.0),
             estimated_limit_usd: Some(10.0),
+            reference_limit_usd: None,
             quota_used_percent: Some(50.0),
             subscription_estimate: None,
             cost_estimated: true,

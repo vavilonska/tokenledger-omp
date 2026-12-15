@@ -16,6 +16,8 @@
 
 基于 [OpenQuota](https://github.com/deviffyy/OpenQuota) 的独立桌面用量面板。集中查看 AI 编程工具的额度、重置时间、Token 用量和费用估算，支持 **Oh My Pi 与 Codex 同账号用量合并、周额度估算和重置周期历史**。
 
+**0.5.26 订阅用量等值**：Codex 用量统一按 credits 换算美元。周详情中，悬停金额或用键盘聚焦它可查看计算依据。若历史记录无法证明完整归属，但同账号本周的零点、后续进度和本机用量互相印证，仍会显示「按本机记录」的整周估算。
+
 **0.5.24 热修**：Antigravity 自动合并新旧账本，保留已删除会话的历史用量。Oh My Pi 刷新会复用未变化的会话，并保留未结束请求对周额度估算的限制。
 
 **0.5.23 源码：Codex 订阅周额度**。进度、节奏和历史图仍看服务端的共享已用比例。周额度改用本机同账号的 Codex 和 Oh My Pi 用量估算，不再拿 API 牌价外推。证据不足时仍可看已知小计，额度显示未知。详见 [Codex 估算规则](docs/providers/codex.md)。
@@ -59,13 +61,13 @@ OMP 的 GPT-6.3 Astra 辅助请求只在原始记录能证明标准档时恢复�
 
 ### OMP 与 Codex
 
-- 本机 Codex 与 Oh My Pi（OMP）的请求按账号匹配、去重后合并，明细保留来源。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价或订阅用量 `C`；当周有此类活动就不外推整周额度 `Q`。
+- 本机 Codex 与 Oh My Pi（OMP）的请求按账号匹配、去重后合并，明细保留来源。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价或订阅用量 `C`；包含此类活动的时段不用于额度外推。
 - 保留 5 小时／周周期用量、服务端观察到的重置时间、历史周周期，以及折叠模型的来源明细。
 - 在独立 SQLite 的 `local_usage_events` 薄账本中留存已采集用量；归档、移动、截断或删除对话后不再丢失，重复扫描不重复计数。不保存对话正文或凭据；最近 30 天按包含今天的 30 个本地自然日展示，历史周期保留各自边界。
-- **API USD** 与 **Codex credits** 使用独立估算和缓存，不能视为同一账单。
-- **周订阅估算**：`C` 是本机订阅用量（cr），`P` 是服务端原始共享已用百分比。只在能判定疑似外部增量 `E`（百分点）时计算 `D = P − E`。计价和覆盖完整、`C > 0`、`5 ≤ D ≤ P ≤ 100` 且无其他疑点，才显示整周估算 `Q = 100 × C / D`。订阅等值美元将 `C` 和 `Q` 同除以 25，不是 API 费用或官方余额。
-- **为什么会显示未知？** 冷启动缺基线、混合用量无法拆分、观测冲突或尚在等待时不猜 `E`。静默跳升先按 `G = 10 分钟` 观察；在不同刷新频率下验证上报延迟前仅作影子评估，不实际扣除。能确认无需扣除时 `E = 0`。提前重置另起周期，旧周期缺证据不补零。
-- **周小计**：API 牌价与订阅用量都只计至首次可信的耗尽时刻（含），不是全周总费用；后续请求仍保留在 Token、请求数和总消费中。除下述 memory 排除项外，未知模型或速度保留 tokens，已知金额标为 **partial**，不拿不完整的订阅小计外推额度。
+- **订阅用量等值**：Codex 用量、总览、模型与客户端明细、托盘和分享统一按 25 credits 折合 1 美元。旧记录缺少订阅计价时不借用 API 牌价。其他提供商沿用原计价。
+- **周订阅估算**：主行只显示本机订阅用量和账号共享进度，整周估算在周期详情中查看。若从 0% 开始观测，按本机用量 `C`（cr）与扣除疑似外部增量后的进度 `D = P − E` 推算 `Q = 100 × C / D`。订阅等值美元按 25 cr 折合 1 美元，不是 API 费用或官方余额。
+- **区间估算**：若周初缺少观测，可按同一周后续连续可信区间的订阅用量与进度增量推算。若历史记录影响完整性，同账号 OMP 提供本周 0% 读数、与服务端进度相符且每次增长都能匹配已计价用量时，可按已记录用量和共享进度估算。两者都要求有效进度至少 5 个百分点。共享进度可能含其他设备的用量；不擅自扣除，也不当作已证实的本机占比。
+- **周小计**：订阅用量只计至首次可信的耗尽时刻（含）；后续请求仍保留在 Token、请求数和总消费中。除下述 memory 排除项外，未知模型或速度保留 tokens，已知金额标为 **部分**，不拿不完整的计价区间外推。
 - 仅明确 `model_usage` 且 `purpose: "memory"` 的调用排除估算费用贡献，API USD／Codex credits 及日、会话、周和历史周期统一适用；保留 tokens、请求数和原始成本／速度证据。显示为零贡献不代表上游免费。同模型普通请求、title／cache-warm 等其他用途仍按原规则计价，缺失用途不猜为 memory。
 - 保留其他提供商、托盘／浮动窗口、主题、用量历史和设置功能。详见 [Codex 提供商文档](docs/providers/codex.md)。
 
@@ -115,6 +117,8 @@ corepack pnpm build:installer
 
 An independent desktop usage dashboard based on [OpenQuota](https://github.com/deviffyy/OpenQuota), showing AI coding quotas, resets, tokens and estimated costs. It supports **same-account Oh My Pi/Codex usage merging, weekly quota estimates and reset-cycle history**.
 
+**0.5.26 subscription usage equivalent.** Codex usage is shown in dollars converted from credits. Hover or focus the amount in cycle details for the calculation. If historical activity prevents full attribution, a corroborated zero reading and local charges that match shared progress can still support a labelled estimate based on recorded usage.
+
 **0.5.24 hotfix.** Antigravity merges legacy and current ledger entries without losing usage from deleted sessions. Oh My Pi reuses unchanged journals while keeping open requests visible to weekly estimates.
 
 **0.5.23 source: Codex weekly subscription estimates.** Progress, pacing and history charts still use the server's shared percentage. The allowance now uses local same-account Codex and Oh My Pi usage, not API list prices. If the evidence is insufficient, known subtotals remain available without a projected allowance. See the [Codex estimation guide](docs/providers/codex.md).
@@ -156,13 +160,13 @@ It does not migrate or share other TokenLedger/OpenQuota installations' data, ca
 
 ### OMP and Codex
 
-- Combines deduplicated local Codex and Oh My Pi (OMP) requests after account matching. Breakdowns retain source labels. Codex usage from the separate pi client counts only toward daily totals, not five-hour or weekly API values or subscription usage `C`. Any such activity in a week prevents a weekly projection `Q` for that cycle.
+- Combines deduplicated local Codex and Oh My Pi (OMP) requests after account matching. Breakdowns retain source labels. Codex usage from the separate pi client counts only toward daily totals, not five-hour or weekly API values or subscription usage `C`. A period containing such activity cannot be used for projection.
 - Preserves five-hour/weekly usage, server-observed reset times, historical weekly cycles and source labels inside folded model groups.
 - Retains observed usage in the independent SQLite `local_usage_events` ledger. Archiving, moving, truncating or deleting conversations does not erase collected usage, and repeat scans do not double-count it. Conversation text and credentials are not stored. Last 30 Days uses 30 local dates including today; historical cycles retain their own boundaries.
-- **API USD** and **Codex credits** have separate estimates and caches; they are not interchangeable bills.
-- **Weekly subscription estimate:** `C` is local subscription usage in credits (cr), `P` the raw shared percentage used. Only a known estimate of suspected external usage `E` (percentage points) allows `D = P − E`. The full-week estimate `Q = 100 × C / D` requires complete pricing and coverage, `C > 0`, `5 ≤ D ≤ P ≤ 100` and no other unresolved issues. Divide both `C` and `Q` by 25 for subscription-equivalent USD, not API charges or an official balance.
-- **Why unknown?** A missing starting baseline, inseparable mixed usage, conflicting observations or pending evidence prevent attribution. A jump during local inactivity uses a provisional `G = 10 minutes` observation window. Until reporting lag is validated at different refresh rates, such jumps are evaluated in shadow mode only, never deducted. Where no deduction is needed, `E = 0`. Early resets start separate cycles; missing evidence in old cycles is not zero.
-- **Weekly subtotals:** API list value and local subscription usage include requests through the first reliable exhaustion observation, not the full week's charges. Later requests still count toward tokens, requests and overall consumption. Except for the explicit memory exclusion below, unknown models or speeds retain tokens and mark known subtotals **partial**. An incomplete subscription subtotal cannot yield an allowance.
+- **Subscription usage equivalent:** Codex uses 25 credits per dollar across the dashboard, totals, breakdowns, tray and shares. Missing credit history never falls back to API list prices. Other providers retain their own pricing.
+- **Weekly subscription estimate:** The row shows local subscription usage and shared progress. Open cycle details for the projected allowance. From a zero baseline, local credits `C` and progress net of suspected external usage `D = P − E` give `Q = 100 × C / D`. Subscription-equivalent USD uses 25 cr per dollar, not API charges or an official balance.
+- **Interval estimates:** Use positive local usage and progress within a continuous, reliable part of a week. If attribution is incomplete, a separate estimate can use a same-account zero from OMP, shared progress corroborated by the server and priced local usage for each increase. Both require at least five percentage points. Shared progress may include other devices; no unverified amount is deducted.
+- **Weekly subtotals:** Local subscription usage includes requests through the first reliable exhaustion observation. Later requests still count toward tokens, requests and overall consumption. Except for the explicit memory exclusion below, unknown models or speeds retain tokens and mark known subtotals **partial**. A partially priced interval is never extrapolated.
 - Only explicit `model_usage` calls with `purpose: "memory"` are excluded from estimated cost contributions, in API USD and Codex credits across daily, session, weekly and historical cycles. Tokens, requests and original cost/speed evidence are retained; a zero contribution does not mean the upstream call was free. Ordinary requests on the same model and other purposes such as title/cache-warm keep their normal pricing rules; missing purposes are never guessed to be memory.
 - Retains other providers, tray/floating modes, themes, history and settings. See the [Codex provider guide](docs/providers/codex.md).
 

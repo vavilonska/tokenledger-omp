@@ -6,25 +6,28 @@ import { renderTotalSpendShareCard } from './shareCard';
 import { projectSpend } from './totalSpend';
 import type { UsageHistory } from './types';
 
-const mixedProviders = [10, 0].map((cost, index) => ({
-  id: index === 0 ? 'claude' : 'codex',
-  usage: {
+function history(estimatedCostUsd: number, estimateComplete = true): UsageHistory {
+  return {
     today: {
       tokens: 1_000_000,
-      estimatedCostUsd: cost,
+      estimatedCostUsd,
       costEstimated: false,
-      estimateComplete: true,
+      estimateComplete,
     },
     yesterday: null,
     last30Days: null,
     daily: [],
     unknownModels: [],
-  } satisfies UsageHistory,
-}));
+  };
+}
+
+const mixedProviders = [
+  { id: 'claude', usage: history(10) },
+  { id: 'codex', usage: { ...history(42), creditUsage: history(0) } },
+];
 
 const settings = {
   ...settingsState.settings,
-  costDisplay: 'apiUsd' as const,
   totalSpendPeriod: 'today' as const,
 };
 
@@ -74,13 +77,7 @@ describe('Total Spend zero-cost consumers', () => {
   );
 
   it('keeps a known partial zero amount labelled partial, with no complete cost-per-token claim', () => {
-    const providers = mixedProviders.slice(1).map((provider) => ({
-      ...provider,
-      usage: {
-        ...provider.usage,
-        today: { ...provider.usage.today, estimateComplete: false },
-      },
-    }));
+    const providers = [{ id: 'codex', usage: { ...history(42), creditUsage: history(0, false) } }];
     const { container, unmount } = render(TotalSpend, {
       providers,
       settings: { ...settings, totalSpendMetric: 'cost' },

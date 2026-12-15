@@ -1,10 +1,4 @@
-import {
-  costReading,
-  creditHistory,
-  usagePeriod,
-  usagePeriodLabel,
-  usageReading,
-} from './costDisplay';
+import { creditHistory, usagePeriod, usagePeriodLabel, usageReading } from './costDisplay';
 import type { ProviderCatalogIndex } from './metrics';
 import {
   creditLimitReading,
@@ -21,7 +15,7 @@ import {
   supportsCodexCredits,
 } from './providerIconPaths';
 import { fillRingSector, spendRingArcs } from './spendRing';
-import type { SpendProjection } from './totalSpend';
+import { emptySpendMessage, type SpendProjection } from './totalSpend';
 import type {
   AppSettings,
   DailyUsage,
@@ -107,8 +101,7 @@ export function buildProviderShareRows(
   settings: AppSettings,
   now: number,
 ) {
-  const codex = supportsCodexCredits(snapshot.providerId);
-  const credits = codex && settings.costDisplay === 'codexCredits';
+  const credits = supportsCodexCredits(snapshot.providerId);
   const usage = credits ? creditHistory(snapshot.usage) : snapshot.usage;
   const alwaysVisible = layout.metrics.filter(
     (metric) => metric.enabled && metric.section === 'alwaysVisible',
@@ -207,7 +200,7 @@ export function buildProviderShareRows(
     rows.push({
       kind: 'text',
       label: usagePeriodLabel(definition.label, source.period, credits, period),
-      value: usageReading(period, credits, !codex || source.period === 'sessionCycle'),
+      value: usageReading(period, credits, !credits),
       condensed: previousTextSection === metric.section,
     });
     previousTextSection = metric.section;
@@ -592,18 +585,15 @@ function drawSpendBody(
   canvasWidth: number,
 ) {
   const { projection, metric } = options;
-  const credits = projection.credits;
   if (projection.centerValue === null) {
     context.fillStyle = palette.secondary;
     context.font = '12px system-ui';
     context.textAlign = 'center';
-    const empty =
-      metric === 'tokens'
-        ? 'No token data for this period'
-        : metric === 'costPerMillion'
-          ? 'No cost-per-token data for this period'
-          : 'No cost data for this period';
-    context.fillText(empty, canvasWidth / 2, top + TOTAL_SPEND_GEOMETRY.ringDiameter / 2 + 4);
+    context.fillText(
+      emptySpendMessage(metric),
+      canvasWidth / 2,
+      top + TOTAL_SPEND_GEOMETRY.ringDiameter / 2 + 4,
+    );
     if (projection.totalTokens > 0) {
       context.fillText(
         formatMetricValue(projection.totalTokens, 'count', 'row', 'tokens'),
@@ -624,12 +614,7 @@ function drawSpendBody(
     fillRingSector(context, arc, TOTAL_SPEND_GEOMETRY, ringLeft, top);
   });
 
-  const center = credits
-    ? {
-        primary: costReading(projection.centerValue, true).replace(' cr', ''),
-        unit: metric === 'costPerMillion' ? 'cr/MTok' : 'credit',
-      }
-    : totalSpendRingCenter(projection.centerValue, metric);
+  const center = totalSpendRingCenter(projection.centerValue, metric);
   context.fillStyle = palette.text;
   context.font = `600 ${TOTAL_SPEND_GEOMETRY.centerFontSize}px system-ui`;
   context.textAlign = 'center';
@@ -675,15 +660,7 @@ function drawSpendBody(
     context.fillStyle = palette.secondary;
     context.font = `600 ${TOTAL_SPEND_GEOMETRY.legendFontSize}px system-ui`;
     context.textAlign = 'right';
-    fitTextRight(
-      context,
-      credits
-        ? costReading(slice.value, true) + (metric === 'costPerMillion' ? '/MTok' : '')
-        : formatSpendValue(slice.value, metric),
-      legendRight,
-      baseline,
-      72,
-    );
+    fitTextRight(context, formatSpendValue(slice.value, metric), legendRight, baseline, 72);
     context.textAlign = 'left';
   });
 }

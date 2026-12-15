@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { subscriptionFixture } from '../test/subscriptionFixture';
 import DetailPopoverHost from './DetailPopoverHost.svelte';
 import type { DetailPresentation } from './detailPopoverProtocol';
 import { setLanguagePreference } from './localization';
@@ -97,9 +98,15 @@ describe('native detail host', () => {
     const card = await screen.findByRole('tooltip', { name: '每周 API 正价重置周期历史' });
     expect(card).toHaveTextContent('额度约 $800.00');
     expect(card).toHaveTextContent('已观测 0.25%');
-    expect(card).toHaveTextContent('无法区分多设备或切换账号');
+    expect(card).not.toHaveTextContent('本机 API 正价 ÷ 本周期已用比例');
     expect(card).toHaveTextContent('暂无额度估算');
-    expect(card).toHaveTextContent('无额度观测值');
+    expect(card).toHaveTextContent('本周期无额度观测值。');
+    const amount = within(card).getByRole('button', { name: '额度约 $800.00' });
+    await fireEvent.focus(amount);
+    const explanation = await within(card).findByRole('tooltip', { name: '计算依据' });
+    expect(explanation).toHaveTextContent('$2.00 ÷ 0.25%');
+    expect(explanation).toHaveTextContent('多设备使用或切换账号');
+    await fireEvent.blur(amount);
     const chart = within(card).getByRole('group', { name: '观测额度消耗（%）' });
     const [past, current] = within(chart).getAllByRole('button');
     expect(current).toHaveAccessibleName(/：0\.25%$/);
@@ -108,9 +115,10 @@ describe('native detail host', () => {
     expect(within(card).getByRole('status')).toHaveTextContent('未知');
     await send({ ...detail, appearance: { language: 'en' } });
     expect(card).toHaveTextContent('~$800.00 quota');
-    expect(card).toHaveTextContent('local API value ÷ server-reported share used');
+    await fireEvent.mouseEnter(within(card).getByRole('button', { name: '~$800.00 quota' }));
+    expect(card).toHaveTextContent('Local API value ÷ cycle usage');
     expect(card).toHaveTextContent('requests observed on this device');
-    expect(card).toHaveTextContent('Quota observation unavailable');
+    expect(card).toHaveTextContent('No quota reading this cycle.');
   });
 
   it('renders the first presentation sent during readiness and sizes to the card, not the viewport', async () => {
@@ -167,6 +175,40 @@ describe('native detail host', () => {
     expect(document.documentElement).not.toHaveAttribute('data-density');
     await send(null);
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('dismisses the weekly basis before the nested models and native viewport', async () => {
+    await mountHost();
+    const cycle =
+      subscriptionFixture().usage.providers.codex.snapshot!.usage.creditUsage!.weeklyCycles![0];
+    const id = 31;
+    await send({
+      id,
+      appearance: { language: 'en' },
+      focus: true,
+      content: {
+        kind: 'cycle',
+        title: 'Weekly plan equiv.',
+        credits: true,
+        cycles: [cycle],
+      },
+    });
+    const region = screen.getByRole('region', { name: 'Weekly plan equiv.' });
+    const amount = within(region).getByRole('button', { name: '$10.00' });
+    const models = within(region).getByRole('button', { name: 'Show cycle model usage' });
+    await fireEvent.mouseEnter(models);
+    await fireEvent.mouseEnter(amount);
+    expect(region).toHaveFocus();
+    const basis = within(region).getByRole('tooltip', { name: 'Calculation basis' });
+    expect(basis).toHaveTextContent('250 cr ÷ 20%');
+    await fireEvent.keyDown(region, { key: 'Escape' });
+    expect(basis).not.toBeInTheDocument();
+    expect(within(region).getByRole('dialog')).toBeVisible();
+    await fireEvent.keyDown(region, { key: 'Escape' });
+    expect(within(region).queryByRole('dialog')).not.toBeInTheDocument();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('detail_interaction', { id, kind: 'escape' });
+    await fireEvent.keyDown(region, { key: 'Escape' });
+    expect(mocks.invoke).toHaveBeenCalledWith('detail_interaction', { id, kind: 'escape' });
   });
 
   it('dismisses a hover-only model disclosure before closing the focused Weekly viewport', async () => {

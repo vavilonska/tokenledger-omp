@@ -131,7 +131,7 @@ describe('quota pacing presentation', () => {
       catalog: providerCatalogIndex,
       snapshot: { ...codexState.snapshot!, quotas: [allocation] },
       layout: settings.providers[0].metrics.find((metric) => metric.id === 'codex.creditLimit')!,
-      settings: { ...settings, alwaysShowPacing: true, costDisplay: 'codexCredits' },
+      settings: { ...settings, alwaysShowPacing: true },
       resetCreditGeneration: 1,
       now,
       onSettingsChange: vi.fn(),

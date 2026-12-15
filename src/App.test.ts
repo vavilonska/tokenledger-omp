@@ -197,7 +197,7 @@ describe('TokenLedger OMP dashboard', () => {
     expect(screen.getByRole('region', { name: 'Usage Trend' })).toBeInTheDocument();
     expect(container.querySelector('.spend-ring__label')).toHaveAttribute(
       'data-tooltip',
-      '$3.84 · Estimated locally, so it may be off',
+      '$2.13 · Estimated locally, so it may be off',
     );
     expect(container.querySelector('.floating-chrome')).not.toBeInTheDocument();
   });
@@ -405,6 +405,134 @@ describe('TokenLedger OMP dashboard', () => {
     ).toBeInTheDocument();
   });
 
+  describe('Antigravity quota outages', () => {
+    const prefix =
+      'Antigravity quotas unavailable. Statusline snapshot: statusline snapshot is missing. Official agy CLI: ';
+    function showAntigravity(state: ProviderViewState, language: AppSettings['language']) {
+      const definition = providerCatalog.providers.find((item) => item.id === 'antigravity')!;
+      const settings: AppSettings = {
+        ...settingsState.settings,
+        language,
+        showTotalSpend: false,
+        providers: [
+          {
+            id: definition.id,
+            enabled: true,
+            detected: true,
+            expanded: true,
+            metrics: definition.metrics.map(({ id, defaultSection }) => ({
+              id,
+              enabled: true,
+              pinned: false,
+              section: defaultSection,
+            })),
+          },
+        ],
+      };
+      mockInvoke(async (command) => {
+        if (command === 'get_usage_state') return { providers: { antigravity: state } };
+        if (command === 'get_app_settings') return { ...settingsState, settings };
+        if (command === 'refresh_provider_usage')
+          return { providers: { antigravity: antigravityState } };
+      });
+      render(App);
+    }
+
+    it('keeps local readings, independent weekly histories and other warnings until retry succeeds', async () => {
+      const diagnostic = `${prefix}could not prepare or verify the isolated agy profile and workspace.`;
+      const window = {
+        startedAt: '2026-07-01T00:00:00Z',
+        scheduledResetAt: '2026-07-08T00:00:00Z',
+        endedAt: '2026-07-08T00:00:00Z',
+      };
+      const today = {
+        tokens: 450,
+        estimatedCostUsd: 1.3,
+        costEstimated: true,
+        estimateComplete: true,
+      };
+      showAntigravity(
+        {
+          ...antigravityState,
+          snapshot: {
+            ...antigravityState.snapshot!,
+            quotas: [],
+            warnings: ['Showing cached usage.', diagnostic],
+            usage: {
+              ...antigravityState.snapshot!.usage,
+              today,
+              daily: [{ ...today, date: new Date().toLocaleDateString('sv-SE') }],
+              observedResetWindows: { session: false, weekly: false },
+              weeklyCycles: [{ ...window, usage: today }],
+            },
+          },
+          weeklyQuotaHistory: [
+            {
+              ...window,
+              quotaId: 'claudeWeekly',
+              lastObservedAt: '2026-07-07T12:00:00Z',
+              lastObservedUsedPercent: 18,
+            },
+          ],
+        },
+        'english',
+      );
+      const provider = within(await screen.findByRole('group', { name: 'Antigravity provider' }));
+      const reason = 'Cannot read quotas: isolated agy workspace unavailable.';
+      expect(provider.getByText(reason)).toHaveAttribute('data-tooltip', diagnostic);
+      expect(provider.getByRole('status', { name: 'Showing cached usage.' })).toBeVisible();
+      expect(provider.queryByText(diagnostic)).not.toBeInTheDocument();
+      expect(provider.queryByRole('progressbar')).not.toBeInTheDocument();
+      expect(provider.queryByText('No data')).not.toBeInTheDocument();
+      expect(provider.queryByText('5h API Value')).not.toBeInTheDocument();
+      expect(provider.getByText('Usage Trend')).toBeVisible();
+      expect(provider.getByRole('group', { name: 'Today options' })).toHaveTextContent('$1.30');
+      expect(provider.getByRole('button', { name: 'Move Today' })).toBeInTheDocument();
+      expect(provider.queryByRole('button', { name: 'Weekly quota history' })).toBeNull();
+      await fireEvent.click(provider.getByRole('button', { name: 'Claude Weekly quota history' }));
+      expect(screen.getByRole('region', { name: 'Claude Weekly quota history' })).toHaveTextContent(
+        '18%',
+      );
+      const cycles = provider.getByRole('button', { name: 'Weekly API Value reset cycle history' });
+      expect(cycles).toHaveTextContent('History');
+      await fireEvent.click(cycles);
+      expect(
+        screen.getByRole('tooltip', { name: 'Weekly API Value reset cycle history' }),
+      ).toHaveTextContent('$1.30');
+
+      await fireEvent.click(provider.getByRole('button', { name: 'Retry Antigravity' }));
+      expect(mocks.invoke).toHaveBeenCalledWith('refresh_provider_usage', {
+        providerId: 'antigravity',
+        force: true,
+      });
+      expect(await provider.findByRole('progressbar', { name: 'Weekly used' })).toHaveAttribute(
+        'aria-valuenow',
+        '13',
+      );
+      expect(provider.queryByText(reason)).not.toBeInTheDocument();
+    });
+
+    it('explains a missing CLI in Chinese even without a local snapshot', async () => {
+      const diagnostic = `${prefix}agy.exe was not found in a supported Windows installation or app data directory.`;
+      showAntigravity(
+        {
+          ...antigravityState,
+          source: 'none',
+          snapshot: null,
+          errorKind: 'localData',
+          error: diagnostic,
+        },
+        'simplifiedChinese',
+      );
+      const reason = await screen.findByText('无法读取额度：未找到 agy 命令行工具。');
+      expect(reason).toHaveAttribute('data-tooltip', diagnostic);
+      expect(screen.getByRole('button', { name: '重试 Antigravity' })).toBeEnabled();
+      expect(screen.queryByText(diagnostic)).not.toBeInTheDocument();
+      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+      expect(screen.queryByText('暂无数据')).not.toBeInTheDocument();
+    });
+  });
+
   it('withdraws expired Antigravity quotas, refreshes once, and keeps completed observations readable', async () => {
     vi.useFakeTimers();
     const clock = Date.parse('2035-02-10T12:00:00Z');
@@ -470,7 +598,7 @@ describe('TokenLedger OMP dashboard', () => {
       );
       expect(requests()).toEqual([]);
       expect(screen.getByText('~$10.00 quota · $1.30')).toBeVisible();
-      expect(screen.getByLabelText('No local usage was observed in this window.')).toBeVisible();
+      expect(screen.getByText('No local usage observed')).toBeVisible();
 
       await vi.advanceTimersByTimeAsync(1_000);
       const expiredSession = screen.getByRole('region', { name: 'Session quota' });
@@ -479,9 +607,7 @@ describe('TokenLedger OMP dashboard', () => {
       expect(within(expiredWeekly).getByText('No data')).toBeVisible();
       expect(within(expiredWeekly).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
       expect(screen.queryByText('~$10.00 quota · $1.30')).not.toBeInTheDocument();
-      expect(
-        screen.getAllByLabelText('An observed reset time is required for this window.'),
-      ).toHaveLength(2);
+      expect(screen.getAllByText('Awaiting reset time')).toHaveLength(2);
       expect(requests()).toEqual([
         ['refresh_provider_usage', { providerId: 'antigravity', force: false }],
       ]);
@@ -518,7 +644,11 @@ describe('TokenLedger OMP dashboard', () => {
       expect(within(expiredWeekly).getByText('No data')).toBeVisible();
       expect(requests()).toHaveLength(1);
       const weekly = within(screen.getByRole('group', { name: 'Weekly API Value options' }));
-      await fireEvent.focus(weekly.getByRole('button', { name: 'No data' }));
+      const usageHistory = weekly.getByRole('button', {
+        name: 'Weekly API Value reset cycle history',
+      });
+      expect(usageHistory).toHaveTextContent('History');
+      await fireEvent.focus(usageHistory);
       await vi.advanceTimersByTimeAsync(400);
       const localHistory = screen.getByRole('tooltip', {
         name: 'Weekly API Value reset cycle history',
@@ -526,7 +656,7 @@ describe('TokenLedger OMP dashboard', () => {
       expect(localHistory).toHaveTextContent('~$10.00 quota');
       expect(localHistory).toHaveTextContent('Tokens cover only requests observed on this device.');
       expect(localHistory).not.toHaveTextContent('Current');
-      await fireEvent.blur(weekly.getByRole('button', { name: 'No data' }));
+      await fireEvent.blur(usageHistory);
       expect(
         screen.queryByRole('button', { name: 'Session quota history' }),
       ).not.toBeInTheDocument();
@@ -732,12 +862,7 @@ describe('TokenLedger OMP dashboard', () => {
                 ...codexState.snapshot!,
                 usage: {
                   ...codexState.snapshot!.usage,
-                  today: {
-                    tokens: 2_100_000,
-                    estimatedCostUsd: null,
-                    costEstimated: true,
-                    estimateComplete: false,
-                  },
+                  creditUsage: null,
                 },
               },
             },
@@ -766,9 +891,10 @@ describe('TokenLedger OMP dashboard', () => {
   it('reveals On Demand metrics without losing their saved order', async () => {
     render(App);
     await screen.findByText('Plus');
-    expect(screen.queryByText('$3.84 · 2.1M tokens')).not.toBeInTheDocument();
+    expect(screen.queryByText('$2.13 · 2.1M tokens')).not.toBeInTheDocument();
     await fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
-    expect(screen.getByText('$3.84 · 2.1M tokens')).toBeInTheDocument();
+    expect(screen.getByText('$2.13 · 2.1M tokens')).toBeInTheDocument();
+    expect(screen.queryByText('$3.84 · 2.1M tokens')).not.toBeInTheDocument();
     expect(screen.getByText('25.5125 / 200 credits used')).toBeVisible();
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith('save_app_settings', expect.any(Object)),

@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { costReading, costTooltip } from './costDisplay';
+  import { costReading, costTooltip, subscriptionSourceNote } from './costDisplay';
   import { formatMetricValue } from './metricFormat';
+  import { isKnownCost } from './metrics';
   import type { ModelUsageBreakdown } from './types';
 
   interface Props {
@@ -44,12 +45,15 @@
     return cacheRate(read, prompt);
   });
   const shares = $derived.by(() => {
-    const allPriced = estimateComplete && breakdown.models.every((model) => model.costUsd !== null);
-    const costTotal = breakdown.models.reduce((sum, model) => sum + (model.costUsd ?? 0), 0);
-    const tokenTotal = breakdown.models.reduce((sum, model) => sum + model.totalTokens, 0);
-    if (allPriced && costTotal > 0) {
-      return breakdown.models.map((model) => Math.max(0, (model.costUsd ?? 0) / costTotal));
+    const allPriced =
+      estimateComplete && breakdown.models.every((model) => isKnownCost(model.costUsd));
+    const costTotal = allPriced
+      ? breakdown.models.reduce((sum, model) => sum + model.costUsd!, 0)
+      : 0;
+    if (costTotal > 0) {
+      return breakdown.models.map((model) => model.costUsd! / costTotal);
     }
+    const tokenTotal = breakdown.models.reduce((sum, model) => sum + model.totalTokens, 0);
     return breakdown.models.map((model) =>
       tokenTotal > 0 ? Math.max(0, model.totalTokens / tokenTotal) : 0,
     );
@@ -103,8 +107,7 @@
         <div class="model-usage-primary">
           <strong title={model.model}>{model.model}</strong>
           <span title={costTooltip(model.costUsd, credits)}>
-            {model.costUsd === null ? '—' : costReading(model.costUsd, credits)}{model.costUsd !==
-              null && !estimateComplete
+            {costReading(model.costUsd, credits)}{isKnownCost(model.costUsd) && !estimateComplete
               ? ' partial'
               : ''}
           </span>
@@ -127,9 +130,7 @@
                 <span title={variant.model}>{variant.model}</span>
                 <span>{formatMetricValue(variant.totalTokens, 'count', 'row', 'tokens')}</span>
                 <span title={costTooltip(variant.costUsd, credits)}>
-                  {variant.costUsd === null
-                    ? '—'
-                    : costReading(variant.costUsd, credits)}{variant.costUsd !== null &&
+                  {costReading(variant.costUsd, credits)}{isKnownCost(variant.costUsd) &&
                   !estimateComplete
                     ? ' partial'
                     : ''}
@@ -151,7 +152,7 @@
       Partial estimate: some usage has unknown model pricing or request speed. Shares use tokens.
     </p>
   {/if}
-  <p>{breakdown.sourceNote}</p>
+  <p>{credits ? subscriptionSourceNote(breakdown.sourceNote) : breakdown.sourceNote}</p>
 </div>
 
 <style>

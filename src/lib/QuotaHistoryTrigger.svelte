@@ -7,9 +7,10 @@
     label: string;
     entries: WeeklyQuotaCycle[];
     timeFormat: AppSettings['timeFormat'];
+    standalone?: boolean;
   }
 
-  let { label, entries, timeFormat }: Props = $props();
+  let { label, entries, timeFormat, standalone = false }: Props = $props();
   const title = $derived(`${label} quota history`);
   const detail = createDetailPopover({
     content: () => ({ kind: 'quotaHistory', title, entries, timeFormat }),
@@ -18,7 +19,8 @@
   });
 </script>
 
-<div class="quota-history-trigger">
+<div class:quota-history-trigger={!standalone} class:usage-row={standalone}>
+  {#if standalone}<span>{label} quota</span>{/if}
   <button
     type="button"
     aria-label={title}

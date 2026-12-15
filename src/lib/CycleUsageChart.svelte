@@ -40,6 +40,9 @@
   }
 
   function fullRange(cycle: ResetCycleUsage) {
+    if (cycle.usage.subscriptionEstimate) {
+      return `${date(cycle.startedAt, true)} – ${cycle.endedAt ? date(cycle.endedAt, true) : 'Current'}`;
+    }
     return `${cycle.startedAt} – ${cycle.endedAt ?? 'Current'}`;
   }
 
@@ -112,7 +115,9 @@
                 class:chart-unknown={unknown}
                 aria-label={`${fullRange(cycle)} · ${label(metric)}: ${value(cycle, metric)}`}
                 aria-pressed={selected?.startedAt === cycle.startedAt}
-                title={`${fullRange(cycle)} · ${label(metric)}: ${value(cycle, metric)}`}
+                title={cycle.usage.subscriptionEstimate
+                  ? undefined
+                  : `${fullRange(cycle)} · ${label(metric)}: ${value(cycle, metric)}`}
                 data-metric={metric}
                 data-start={cycle.startedAt}
                 onmouseenter={() => select(cycle)}

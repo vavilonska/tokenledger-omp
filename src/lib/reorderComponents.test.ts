@@ -19,7 +19,6 @@ const settings: AppSettings = {
   windowMode: 'popup',
   menuBarStyle: 'text',
   usageDisplay: 'left',
-  costDisplay: 'apiUsd',
   resetDisplay: 'countdown',
   timeFormat: 'system',
   alwaysShowPacing: false,

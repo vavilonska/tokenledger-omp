@@ -211,6 +211,28 @@ describe('UsageMetric model detail', () => {
     expect(screen.getByLabelText('This period used a model with unknown pricing')).toBeVisible();
   });
 
+  it.each(['5h API Value', 'Weekly API Value'])(
+    'distinguishes a partial same-window reference from a complete quota in %s',
+    (label) => {
+      render(UsageMetric, {
+        label,
+        localOnly: true,
+        period: {
+          tokens: 725_000,
+          estimatedCostUsd: 188.29,
+          quotaUsedPercent: 41,
+          referenceLimitUsd: 188.29 / 0.41,
+          costEstimated: true,
+          estimateComplete: false,
+        },
+      });
+      const reading = screen.getByRole('button', { name: '≈$459.24 reference · $188.29 partial' });
+      expect(reading.dataset.tooltip).toContain('Quota reference: $459.24');
+      expect(reading.dataset.tooltip).toContain('Server quota used: 41%');
+      expect(reading.dataset.tooltip).not.toContain('no quota estimate');
+    },
+  );
+
   it('compacts large row values while keeping exact tooltip figures', () => {
     render(UsageMetric, {
       label: 'Last 30 Days',
@@ -251,10 +273,31 @@ describe('UsageMetric model detail', () => {
     );
   });
 
-  it('shows the session quota and both local clients in the detail', async () => {
+  it('never infers a 5h subscription quota from a legacy API limit', () => {
+    render(UsageMetric, {
+      label: '5h plan equiv.',
+      credits: true,
+      allowLegacyQuota: true,
+      period: {
+        tokens: 3_000,
+        estimatedCostUsd: 25,
+        estimatedLimitUsd: 125,
+        quotaUsedPercent: 20,
+        costEstimated: true,
+        estimateComplete: true,
+      },
+    });
+    const reading = screen.getByRole('button', { name: '$25.00 · 3K tokens' });
+    expect(reading.dataset.tooltip).toContain('$25.00 · Subscription equivalent');
+    expect(reading.dataset.tooltip).toContain('3,000 tokens');
+    expect(reading.dataset.tooltip).not.toMatch(/API|\$125|quota/);
+  });
+
+  it('shows 5h subscription dollars and both local clients despite old source labels', async () => {
     vi.useFakeTimers();
     render(UsageMetric, {
-      label: '5h API Value',
+      label: '5h plan equiv.',
+      credits: true,
       allowLegacyQuota: true,
       period: {
         tokens: 3_000,
@@ -281,14 +324,18 @@ describe('UsageMetric model detail', () => {
       },
     });
 
-    const reading = screen.getByRole('button', { name: '~$125.00 quota · $25.00' });
+    const reading = screen.getByRole('button', { name: '$25.00 · 3K tokens' });
+    expect(reading).not.toHaveAttribute('data-tooltip');
     await fireEvent.mouseEnter(reading);
     await vi.advanceTimersByTimeAsync(400);
 
-    const detail = screen.getByRole('tooltip', { name: '5h API Value model usage' });
+    const detail = screen.getByRole('tooltip', { name: '5h plan equiv. model usage' });
     expect(detail).toHaveTextContent('Codex');
     expect(detail).toHaveTextContent('Oh My Pi');
-    expect(detail).toHaveTextContent('API list price estimate');
+    expect(detail).not.toHaveTextContent('API');
+    expect(detail).toHaveTextContent('Codex + Oh My Pi logs · Subscription equivalent');
+    for (const price of ['$25.00', '$10.00', '$15.00'])
+      expect(screen.getByText(price).title).toContain(`${price} · Subscription equivalent`);
   });
 
   it('shows server-observed reset cycles instead of fixed seven-day buckets', async () => {

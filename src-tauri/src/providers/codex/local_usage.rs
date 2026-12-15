@@ -103,6 +103,9 @@ struct SubscriptionSubtotal {
     cutoff_ms: i64,
     credits: bool,
     later_activity: bool,
+    interval_start_ms: Option<i64>,
+    interval_cost: Option<f64>,
+    reference_steps: Vec<(i64, i64, bool)>,
 }
 
 #[path = "weekly.rs"]
@@ -274,6 +277,19 @@ fn scan_usage_basis(
                     .map_or(state.cutoff, |t| t.timestamp_millis().min(state.cutoff)),
                 credits: pricing.codex_credit_mode,
                 later_activity: false,
+                interval_start_ms: state.interval_start.map(|p| p.at_ms),
+                // A prior OMP trace alone cannot authorize this scan's charges.
+                interval_cost: (state.reference_steps.is_empty() || omp.owner.is_some())
+                    .then_some(0.0),
+                reference_steps: if pricing.codex_credit_mode {
+                    state
+                        .reference_steps
+                        .iter()
+                        .map(|&(start, end)| (start, end, false))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             });
         }
     }
@@ -318,7 +334,7 @@ fn scan_usage_basis(
     }
     let source_note = if pricing.codex_credit_mode {
         format!(
-            "{} logs · purchased/PAYG Codex credit estimate · 2,500 credits = $100 · separate from API pricing",
+            "{} logs · Subscription usage equivalent",
             sources.join(" + ")
         )
     } else {
@@ -570,7 +586,25 @@ fn add_cycle_event(
     // Equal timestamps remain within the observed subscription allowance.
     let extra = bucket.exhausted_at.is_some_and(|cutoff| timestamp > cutoff);
     let past_observation = bucket.subscription.as_mut().is_some_and(|subtotal| {
-        let past = timestamp.timestamp_millis() > subtotal.cutoff_ms;
+        let at = timestamp.timestamp_millis();
+        let past = at > subtotal.cutoff_ms;
+        if subtotal.credits
+            && !past
+            && !extra
+            && subtotal.interval_start_ms.is_some_and(|start| at > start)
+        {
+            subtotal.interval_cost = subtotal.interval_cost.zip(cost).map(|(sum, c)| sum + c);
+            if !subtotal.reference_steps.is_empty() && cost.is_some_and(|c| c > 0.0) {
+                // Native and OMP requests arrive in separate passes. Attribute
+                // each settled charge to just one rise, irrespective of order.
+                let index = subtotal
+                    .reference_steps
+                    .partition_point(|&(_, end, _)| end < at);
+                if let Some((start, _, matched)) = subtotal.reference_steps.get_mut(index) {
+                    *matched |= at > *start;
+                }
+            }
+        }
         subtotal.later_activity |= past && !extra;
         past
     });
@@ -657,6 +691,7 @@ fn build_history(
             let recovery = bucket.recovery.unwrap_or(CycleRecovery {
                 baseline_tokens: bucket.observed_tokens,
                 covered_until: now,
+                cutoff_is_quota_observation: false,
                 boundary_conflict: false,
                 baseline_excludes_omp_image_usage: true,
             });
@@ -698,6 +733,7 @@ fn build_history(
                             tokens: 0,
                             estimated_cost_usd: Some(0.0),
                             estimated_limit_usd: None,
+                            reference_limit_usd: None,
                             quota_used_percent: bucket.used_percent,
                             subscription_estimate: None,
                             cost_estimated: true,
@@ -717,7 +753,13 @@ fn build_history(
                 if let Some(subtotal) = bucket.subscription.filter(|s| s.credits) {
                     let state = timeline
                         .estimates
-                        .get(&bucket.scheduled_reset_at.timestamp_millis());
+                        .get(&bucket.scheduled_reset_at.timestamp_millis())
+                        .filter(|_| {
+                            subtotal
+                                .reference_steps
+                                .iter()
+                                .all(|&(_, _, matched)| matched)
+                        });
                     usage.subscription_estimate = Some(observations::project(
                         usage.estimated_cost_usd,
                         bucket.used_percent,
@@ -727,6 +769,8 @@ fn build_history(
                         recovery.boundary_conflict
                             || subtotal.later_activity
                             || state.is_some_and(|s| s.cutoff != subtotal.cutoff_ms),
+                        // A retained balance without request times may fall on either side.
+                        subtotal.interval_cost.filter(|_| missing_tokens == 0),
                     ));
                 }
             }
@@ -3485,6 +3529,7 @@ mod speed_and_cycle_regressions {
                         recovery: CycleRecovery {
                             baseline_tokens: original.usage.tokens,
                             covered_until: now,
+                            cutoff_is_quota_observation: false,
                             boundary_conflict: false,
                             baseline_excludes_omp_image_usage: false,
                         },
@@ -3561,6 +3606,7 @@ mod speed_and_cycle_regressions {
             recovery: CycleRecovery {
                 baseline_tokens: original.usage.tokens,
                 covered_until: now,
+                cutoff_is_quota_observation: false,
                 boundary_conflict: false,
                 baseline_excludes_omp_image_usage: false,
             },
@@ -3698,6 +3744,7 @@ mod persistent_cycle_recovery_regressions {
                     tokens,
                     estimated_cost_usd: Some(999.0),
                     estimated_limit_usd: Some(1998.0),
+                    reference_limit_usd: None,
                     quota_used_percent: Some(50.0),
                     subscription_estimate: None,
                     cost_estimated: true,
@@ -3710,6 +3757,7 @@ mod persistent_cycle_recovery_regressions {
             recovery: CycleRecovery {
                 baseline_tokens: tokens,
                 covered_until: day(2),
+                cutoff_is_quota_observation: false,
                 boundary_conflict: false,
                 baseline_excludes_omp_image_usage: false,
             },

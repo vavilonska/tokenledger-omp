@@ -1,41 +1,110 @@
 import { formatMetricNumber, formatMetricValue, formatObservedPercent } from './metricFormat';
-import type { SubscriptionEstimate, UsageHistory, UsagePeriod } from './types';
+import { isKnownCost } from './metrics';
+import type { ResetCycleUsage, SubscriptionEstimate, UsageHistory, UsagePeriod } from './types';
 
 export const CREDITS_PER_USD = 25;
 export const CREDIT_ANCHOR = '2,500 credits = $100';
 
 export function costReading(usd: number | null | undefined, credits = false, full = false) {
-  if (usd == null) return '—';
-  if (!credits) return formatMetricNumber(usd, 'dollars', full ? 'full' : 'row');
-  return creditReading(usd * CREDITS_PER_USD, full);
+  if (usd == null || (credits && !isKnownCost(usd))) return '—';
+  return formatMetricNumber(usd, 'dollars', full ? 'full' : 'row');
 }
 
-function creditReading(value: number, full: boolean) {
-  const number =
-    full || Math.abs(value) < 1000
-      ? value.toLocaleString('en-US', { maximumFractionDigits: 2 })
-      : formatMetricNumber(value, 'count', 'row');
-  return `${number} cr`;
+function creditReading(value: number) {
+  return `${value.toLocaleString('en-US', { maximumFractionDigits: 2 })} cr`;
 }
 
 export function costTooltip(usd: number | null | undefined, credits = false, perMillion = false) {
-  if (usd == null) return credits ? 'Credit estimate unavailable' : undefined;
-  const unit = perMillion ? '/MTok' : '';
-  return credits
-    ? `${costReading(usd, true, true)}${unit} ≈ ${formatMetricNumber(usd, 'dollars', 'full')} USD${unit} · Subscription equivalent · ${CREDIT_ANCHOR}`
-    : `${formatMetricNumber(usd, 'dollars', 'full')}${unit} · API list price estimate`;
+  const amount = costReading(usd, credits, true);
+  if (amount === '—') return credits ? 'Subscription estimate unavailable' : undefined;
+  const source = credits ? `Subscription equivalent · ${CREDIT_ANCHOR}` : 'API list price estimate';
+  return `${amount}${perMillion ? '/MTok' : ''} · ${source}`;
+}
+
+// Older snapshots include a PAYG or API label after the client list.
+export function subscriptionSourceNote(note: string) {
+  if (note.endsWith(' · Subscription usage equivalent')) return note;
+  const logs = note.split(' · ', 1)[0];
+  return logs.endsWith(' logs') ? `${logs} · Subscription equivalent` : 'Subscription equivalent';
+}
+
+// Legacy histories can attest to activity, not to subscription prices. Strip
+// prices at every level so drilling down cannot reintroduce an API subtotal.
+function unpricedPeriod(period?: UsagePeriod | null): UsagePeriod | null {
+  if (!period) return null;
+  return {
+    tokens: period.tokens,
+    quotaUsedPercent: observedUsage(period),
+    estimatedCostUsd: null,
+    costEstimated: true,
+    estimateComplete: false,
+    modelBreakdown: period.modelBreakdown && {
+      sourceNote: subscriptionSourceNote(period.modelBreakdown.sourceNote),
+      models: period.modelBreakdown.models.map((model) => ({
+        ...model,
+        costUsd: null,
+        variants: model.variants?.map((variant) => ({ ...variant, costUsd: null })),
+      })),
+    },
+  };
+}
+
+function fillMissing<T>(
+  priced: T[],
+  raw: T[] | undefined,
+  key: keyof T,
+  unpriced: (entry: T) => T,
+) {
+  if (!raw?.length) return priced;
+  if (raw.length === priced.length && raw.every((entry, i) => entry[key] === priced[i][key]))
+    return priced;
+  const existing = new Set(priced.map((entry) => entry[key]));
+  const missing = raw.filter((entry) => !existing.has(entry[key]));
+  return missing.length ? priced.concat(missing.map(unpriced)) : priced;
 }
 
 export function creditHistory(history: UsageHistory): UsageHistory {
-  return (
-    history.creditUsage ?? {
-      today: null,
-      yesterday: null,
-      last30Days: null,
-      daily: [],
-      unknownModels: [],
-    }
+  const priced = history.creditUsage;
+  const daily = fillMissing(priced?.daily ?? [], history.daily, 'date', (day) => ({
+    ...day,
+    estimatedCostUsd: null,
+    estimateComplete: false,
+  }));
+  const weeklyCycles = fillMissing(
+    priced?.weeklyCycles ?? [],
+    history.weeklyCycles,
+    'startedAt',
+    (cycle) => ({
+      ...cycle,
+      usage: unpricedPeriod(cycle.usage)!,
+      modelUsage: cycle.modelUsage?.map((model) => ({
+        ...model,
+        costUsd: null,
+        costComplete: false,
+      })),
+    }),
   );
+  if (
+    priced &&
+    daily === priced.daily &&
+    (!weeklyCycles.length || weeklyCycles === priced.weeklyCycles) &&
+    (priced.today || !history.today) &&
+    (priced.yesterday || !history.yesterday) &&
+    (priced.last30Days || !history.last30Days) &&
+    (priced.sessionCycle || !history.sessionCycle) &&
+    (priced.weeklyCycle || !history.weeklyCycle)
+  )
+    return priced;
+  return {
+    today: priced?.today ?? unpricedPeriod(history.today),
+    yesterday: priced?.yesterday ?? unpricedPeriod(history.yesterday),
+    last30Days: priced?.last30Days ?? unpricedPeriod(history.last30Days),
+    sessionCycle: priced?.sessionCycle ?? unpricedPeriod(history.sessionCycle),
+    weeklyCycle: priced?.weeklyCycle ?? unpricedPeriod(history.weeklyCycle),
+    daily,
+    weeklyCycles,
+    unknownModels: priced?.unknownModels ?? [],
+  };
 }
 
 export function usagePeriod(history: UsageHistory, periodId: string): UsagePeriod | null {
@@ -61,107 +130,215 @@ export function usagePeriodLabel(
   credits = false,
   period?: UsagePeriod | null,
 ) {
-  if (periodId === 'weeklyCycle' && period?.subscriptionEstimate && !credits)
+  if (credits && periodId === 'sessionCycle') return '5h plan equiv.';
+  if (periodId === 'weeklyCycle' && (credits || period?.subscriptionEstimate))
     return 'Weekly plan equiv.';
-  if (credits && periodId === 'sessionCycle') return '5h Credits';
-  if (credits && periodId === 'weeklyCycle') return 'Weekly Credits';
   return label;
 }
 
-export function observedUsage(period: UsagePeriod) {
-  return period.subscriptionEstimate
-    ? period.subscriptionEstimate.sharedUsedPercent
-    : period.quotaUsedPercent;
+function validPercent(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
-// Never reconstruct a withheld quota, or use the legacy API-derived limit as a plan value.
-function weeklyQuota(estimate: SubscriptionEstimate) {
-  const {
-    localCredits: c,
-    sharedUsedPercent: p,
-    suspectedExternalPp: e,
-    denominatorPercent: d,
-    weeklyCredits: q,
-  } = estimate;
+export function observedUsage(period: UsagePeriod) {
+  const value = period.subscriptionEstimate
+    ? period.subscriptionEstimate.sharedUsedPercent
+    : period.quotaUsedPercent;
+  return validPercent(value) ? value : null;
+}
+
+// Validate a supplied limit; a subtotal and progress alone do not authorize one.
+function verifiedLimit(
+  limit: number | null | undefined,
+  subtotal: number | null,
+  percent: number | null | undefined,
+): number | null {
   if (
-    estimate.hiddenReason !== null ||
-    !estimate.pricingComplete ||
-    !estimate.coverageComplete ||
-    c == null ||
-    !(c > 0) ||
-    p == null ||
-    !(p <= 100) ||
-    e == null ||
-    !(e >= 0) ||
-    d == null ||
-    !(d >= 5 && d <= p) ||
-    Math.abs(p - e - d) > 1e-9 ||
-    q == null ||
-    !(q > 0) ||
-    !Number.isFinite(q) ||
-    Math.abs((q * d) / 100 - c) > c * 1e-9
+    !isKnownCost(limit) ||
+    limit <= 0 ||
+    !isKnownCost(subtotal) ||
+    subtotal <= 0 ||
+    !validPercent(percent) ||
+    percent <= 0
   )
     return null;
-  return q;
+  return Math.abs(limit * (percent / 100) - subtotal) <= subtotal * 1e-9 ? limit : null;
+}
+
+export function localQuotaReference(period: UsagePeriod): number | null {
+  if (period.estimateComplete !== false || period.subscriptionEstimate) return null;
+  return verifiedLimit(period.referenceLimitUsd, period.estimatedCostUsd, period.quotaUsedPercent);
+}
+
+export function localCycleLimit(period: UsagePeriod): number | null {
+  if (!period.estimateComplete) return localQuotaReference(period);
+  if (period.subscriptionEstimate) return null;
+  return verifiedLimit(period.estimatedLimitUsd, period.estimatedCostUsd, period.quotaUsedPercent);
+}
+
+function subscriptionAmount(value: number, full: boolean) {
+  return costReading(value / CREDITS_PER_USD, true, full);
+}
+
+function localSubtotal(estimate: SubscriptionEstimate, detail = false) {
+  const local = estimate.localCredits;
+  if (!isKnownCost(local)) return null;
+  const amount = subscriptionAmount(local, detail);
+  return estimate.pricingComplete === true ? amount : `${amount} partial`;
+}
+
+function validCutoff(cutoffMs: number, cycle: ResetCycleUsage) {
+  return (
+    Number.isSafeInteger(cutoffMs) &&
+    cutoffMs > Date.parse(cycle.startedAt) &&
+    cutoffMs <= Date.parse(cycle.scheduledResetAt) &&
+    (cycle.endedAt == null || cutoffMs <= Date.parse(cycle.endedAt))
+  );
+}
+
+// Verify the supplied projection against its own basis. Never infer a withheld quota
+// from the subtotal, the shared progress or a legacy API-derived limit.
+function weeklyQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
+  const { localCredits, sharedUsedPercent: shared, weeklyCredits, interval, cutoffMs } = estimate;
+  const reference = estimate.reference === true;
+  if (
+    estimate.hiddenReason !== null ||
+    (estimate.reference !== undefined && typeof estimate.reference !== 'boolean') ||
+    (reference && interval == null) ||
+    ((reference || interval == null) && estimate.pricingComplete !== true) ||
+    (reference ? estimate.coverageComplete !== false : estimate.coverageComplete !== true) ||
+    !validCutoff(cutoffMs, cycle) ||
+    !isKnownCost(localCredits) ||
+    localCredits <= 0 ||
+    !validPercent(shared) ||
+    !isKnownCost(weeklyCredits) ||
+    weeklyCredits <= 0
+  )
+    return null;
+
+  let usage = localCredits;
+  let share: number;
+  const { suspectedExternalPp: external, denominatorPercent: denominator } = estimate;
+  if (interval != null) {
+    const { startMs, startPercent } = interval;
+    if (
+      external !== null ||
+      denominator !== null ||
+      !Number.isSafeInteger(startMs) ||
+      !(startMs >= Date.parse(cycle.startedAt) && startMs < cutoffMs) ||
+      !validPercent(startPercent) ||
+      (reference ? startPercent !== 0 : startPercent === 0) ||
+      !Number.isFinite(interval.localCredits) ||
+      interval.localCredits <= 0 ||
+      interval.localCredits > localCredits * (1 + 1e-9)
+    )
+      return null;
+    usage = interval.localCredits;
+    share = shared - startPercent;
+  } else {
+    if (
+      !validPercent(external) ||
+      !validPercent(denominator) ||
+      denominator > shared ||
+      Math.abs(shared - external - denominator) > 1e-9
+    )
+      return null;
+    share = denominator;
+  }
+  if (share < 5 || Math.abs((weeklyCredits * share) / 100 - usage) > usage * 1e-9) return null;
+  return {
+    weeklyUsd: weeklyCredits / CREDITS_PER_USD,
+    usage,
+    share,
+    interval,
+    external,
+    reference,
+    historical: false,
+  };
+}
+
+function historicalQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
+  const { localCredits, sharedUsedPercent, cutoffMs } = estimate;
+  if (
+    cycle.endedAt == null ||
+    cycle.usage.referenceLimitUsd == null ||
+    estimate.weeklyCredits != null ||
+    estimate.interval != null ||
+    estimate.reference ||
+    !validCutoff(cutoffMs, cycle) ||
+    !isKnownCost(localCredits) ||
+    sharedUsedPercent == null
+  )
+    return null;
+  const weeklyUsd = verifiedLimit(
+    cycle.usage.referenceLimitUsd,
+    localCredits / CREDITS_PER_USD,
+    sharedUsedPercent,
+  );
+  if (weeklyUsd == null) return null;
+  return {
+    weeklyUsd,
+    usage: localCredits,
+    share: sharedUsedPercent,
+    interval: null,
+    external: null,
+    reference: false,
+    historical: true,
+  };
 }
 
 const reasons: Record<string, string> = {
-  incompletePricing: 'Credit pricing is incomplete.',
-  incompleteCoverage: 'Local activity coverage is incomplete.',
-  coldStart: 'Not enough observations since the reset.',
-  mixed: 'Local and shared usage changes overlap.',
-  conflict: 'Quota observations conflict.',
-  pending: 'Waiting for the next quota observation.',
-  lowDenominator: 'The estimation denominator is below 5%.',
-  noUsage: 'No positive local credit usage.',
-  shadow: 'Unconfirmed change in shared usage.',
-  exhaustionBoundary: 'The exhaustion cutoff is uncertain.',
+  incompletePricing: 'Missing credit prices prevent a weekly estimate.',
+  incompleteCoverage: 'Gaps in local activity prevent a weekly estimate.',
+  coldStart: 'No 0% start and not enough reliable data yet for an interval estimate.',
+  mixed: 'Local and other activity overlap, so the weekly quota cannot be estimated.',
+  conflict: 'Conflicting quota readings prevent a weekly estimate.',
+  pending: 'Waiting for the next quota reading to estimate the week.',
+  lowDenominator: 'Less than 5% of usage can be attributed to this device.',
+  noUsage: 'No local credit usage to estimate the week.',
+  shadow: 'An unconfirmed jump in shared usage prevents a weekly estimate.',
+  exhaustionBoundary: 'The time the quota ran out is too uncertain for a weekly estimate.',
 };
 
-function percent(value: number | null) {
-  return value == null ? 'Unknown' : formatObservedPercent(value);
+function unavailableReason(estimate: SubscriptionEstimate) {
+  const reason =
+    estimate.hiddenReason ??
+    (!estimate.pricingComplete
+      ? 'incompletePricing'
+      : !estimate.coverageComplete
+        ? 'incompleteCoverage'
+        : '');
+  return reasons[reason] ?? 'Not enough reliable data for a weekly estimate.';
 }
 
-export function subscriptionFacts(estimate: SubscriptionEstimate) {
-  const external = estimate.suspectedExternalPp;
-  const facts = [
-    `Shared usage: ${percent(estimate.sharedUsedPercent)}`,
-    `Suspected non-local usage: ${external == null ? 'Unknown' : `${Number(external.toPrecision(6))} pp`}`,
-    `Estimation denominator: ${percent(estimate.denominatorPercent)}`,
-  ];
-  if (weeklyQuota(estimate) == null) {
-    const reason =
-      estimate.hiddenReason ??
-      (!estimate.pricingComplete
-        ? 'incompletePricing'
-        : !estimate.coverageComplete
-          ? 'incompleteCoverage'
-          : '');
-    facts.push(`Quota hidden: ${reasons[reason] ?? 'Insufficient evidence.'}`);
-  }
-  facts.push(`Cutoff: ${new Date(estimate.cutoffMs).toISOString()}`);
-  return facts;
-}
-
-export function subscriptionReading(
-  estimate: SubscriptionEstimate,
-  credits: boolean,
-  detail = false,
-) {
-  const amount = (value: number) => {
-    const full = detail || value < 10_000;
-    return credits ? creditReading(value, full) : costReading(value / CREDITS_PER_USD, false, full);
+export function subscriptionDetail(cycle: ResetCycleUsage) {
+  const estimate = cycle.usage.subscriptionEstimate;
+  if (!estimate) return null;
+  const quota = weeklyQuota(estimate, cycle) ?? historicalQuota(estimate, cycle);
+  const shared = observedUsage(cycle.usage);
+  const { cutoffMs } = estimate;
+  return {
+    local: localSubtotal(estimate, true),
+    localCredits: isKnownCost(estimate.localCredits)
+      ? `${creditReading(estimate.localCredits)}${estimate.pricingComplete === true ? '' : ' partial'}`
+      : null,
+    shared: shared == null ? null : formatObservedPercent(shared),
+    cutoff:
+      Number.isSafeInteger(cutoffMs) && Number.isFinite(new Date(cutoffMs).getTime())
+        ? cutoffMs
+        : null,
+    weekly: quota ? costReading(quota.weeklyUsd, true, true) : null,
+    historical: quota?.historical ?? false,
+    reference: quota?.reference ?? false,
+    reason: quota
+      ? null
+      : cycle.endedAt && shared == null
+        ? 'No quota reading this cycle.'
+        : unavailableReason(estimate),
+    interval: quota?.interval,
+    external: quota?.external == null ? null : `${Number(quota.external.toPrecision(6))} pp`,
+    formula: quota ? `${creditReading(quota.usage)} ÷ ${formatObservedPercent(quota.share)}` : null,
   };
-  const local = estimate.localCredits;
-  const used =
-    local == null ? '—' : `${amount(local)}${estimate.pricingComplete ? '' : ' partial'}`;
-  const quota = weeklyQuota(estimate);
-  if (detail) {
-    return quota == null ? `${used} local` : `~${amount(quota)} quota · ${used} local`;
-  }
-  return quota == null
-    ? `${used} · ${percent(estimate.sharedUsedPercent)} shared`
-    : `~${amount(quota)} quota · ${used}`;
 }
 
 export function usageReading(
@@ -169,34 +346,21 @@ export function usageReading(
   credits: boolean,
   allowLegacyQuota = false,
 ) {
-  if (!period) return credits ? 'Credit estimate unavailable' : 'No data';
-  if (period.subscriptionEstimate) return subscriptionReading(period.subscriptionEstimate, credits);
+  if (!period) return 'No data';
+  if (period.subscriptionEstimate) {
+    const local = localSubtotal(period.subscriptionEstimate);
+    const shared = observedUsage(period);
+    const used = local == null ? null : `${local} local`;
+    if (shared == null) return used ?? formatMetricValue(period.tokens, 'count', 'row', 'tokens');
+    const progress = `${formatObservedPercent(shared)} shared`;
+    return used ? `${used} · ${progress}` : progress;
+  }
   const tokens = formatMetricValue(period.tokens, 'count', 'row', 'tokens');
-  if (period.estimatedCostUsd === null) return tokens;
+  if (period.estimatedCostUsd == null) return tokens;
   const used = costReading(period.estimatedCostUsd, credits);
-  if (allowLegacyQuota && period.estimateComplete && period.estimatedLimitUsd != null) {
+  if (used === '—') return tokens;
+  if (!credits && allowLegacyQuota && period.estimateComplete && period.estimatedLimitUsd != null) {
     return `~${costReading(period.estimatedLimitUsd, credits)} quota · ${used}`;
   }
   return `${used}${period.estimateComplete ? '' : ' partial'} · ${tokens}`;
-}
-
-export function apiSubtotal(period: UsagePeriod) {
-  const partial = !period.estimateComplete && period.estimatedCostUsd != null;
-  return `API subtotal at cutoff: ${costReading(period.estimatedCostUsd, false, true)}${partial ? ' partial' : ''}`;
-}
-
-export function subscriptionTooltip(period: UsagePeriod, credits: boolean) {
-  const estimate = period.subscriptionEstimate;
-  if (!estimate) return undefined;
-  return [
-    credits ? 'Weekly Credits' : 'Subscription equivalent',
-    subscriptionReading(estimate, credits, true),
-    credits ? `Subscription equivalent · ${subscriptionReading(estimate, false, true)}` : undefined,
-    CREDIT_ANCHOR,
-    ...subscriptionFacts(estimate),
-    credits ? undefined : apiSubtotal(period),
-    formatMetricValue(period.tokens, 'count', 'full', 'tokens'),
-  ]
-    .filter(Boolean)
-    .join('\n');
 }

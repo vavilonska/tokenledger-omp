@@ -1,6 +1,7 @@
 use super::*;
 use crate::storage::StorageError;
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 
 fn same_week(a: &StoredResetCycle, b: &StoredResetCycle) -> bool {
     a.cycle.started_at == b.cycle.started_at
@@ -47,21 +48,47 @@ pub(super) fn build(
     // A derived cutoff is revisable; only a pre-journal cutoff has its own
     // independent provenance. Never let a rejected logged 100% survive by
     // taking the minimum with yesterday's materialized copy.
-    for row in api_saved.iter_mut().chain(&mut credit_saved) {
+    let mut legacy = db
+        .prepare("SELECT reset_ms,cutoff_ms FROM quota_legacy_cutoff WHERE identity_key=?1")?
+        .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for row in api_saved.iter().chain(&credit_saved) {
         let reset = row.cycle.scheduled_reset_at.timestamp_millis();
         if let Some(at) = row
             .exhausted_at
-            .filter(|_| row.cycle.usage.subscription_estimate.is_none())
+            .map(|at| at.timestamp_millis())
+            .filter(|&at| {
+                row.cycle.usage.subscription_estimate.is_none()
+                    && legacy.get(&reset).is_none_or(|&old| at < old)
+            })
         {
             db.execute("INSERT INTO quota_legacy_cutoff VALUES(?1,?2,?3) ON CONFLICT(identity_key,reset_ms)
                         DO UPDATE SET cutoff_ms=min(cutoff_ms,excluded.cutoff_ms)",
-                        rusqlite::params![id,reset,at.timestamp_millis()])?;
-        }
-        if inputs.timeline.estimates.contains_key(&reset) && row.exhausted_at.is_some() {
-            row.exhausted_at=db.query_row("SELECT min(cutoff_ms) FROM quota_legacy_cutoff WHERE identity_key=?1 AND reset_ms=?2",
-                rusqlite::params![id,reset],|r|r.get::<_,Option<i64>>(0))?.and_then(DateTime::from_timestamp_millis);
+                        rusqlite::params![id,reset,at])?;
+            legacy.insert(reset, at);
         }
     }
+    for row in api_saved.iter_mut().chain(&mut credit_saved) {
+        let reset = row.cycle.scheduled_reset_at.timestamp_millis();
+        if inputs.timeline.estimates.contains_key(&reset) && row.exhausted_at.is_some() {
+            row.exhausted_at = legacy
+                .get(&reset)
+                .copied()
+                .and_then(DateTime::from_timestamp_millis);
+        }
+    }
+    // The two sealed prefixes have already been reconciled and priced
+    // together. Never discharge their recovery balances with a suffix scan.
+    let split = |saved: Vec<StoredResetCycle>| {
+        saved.into_iter().partition::<Vec<_>, _>(|r| {
+            inputs
+                .omp
+                .replay_from
+                .is_some_and(|cut| r.cycle.ended_at.is_some_and(|end| end <= cut))
+        })
+    };
+    let (past_api, mut api_saved) = split(api_saved);
+    let (mut past_credit, mut credit_saved) = split(credit_saved);
     for record in &mut api_saved {
         if let Some(other) = credit_saved.iter_mut().find(|r| same_week(r, record)) {
             let cutoff = record
@@ -80,18 +107,6 @@ pub(super) fn build(
             api_saved.push(record.clone());
         }
     }
-    // The two sealed prefixes have already been reconciled and priced
-    // together. Never discharge their recovery balances with a suffix scan.
-    let split = |saved: Vec<StoredResetCycle>| {
-        saved.into_iter().partition::<Vec<_>, _>(|r| {
-            inputs
-                .omp
-                .replay_from
-                .is_some_and(|cut| r.cycle.ended_at.is_some_and(|end| end <= cut))
-        })
-    };
-    let (past_api, api_saved) = split(api_saved);
-    let (past_credit, credit_saved) = split(credit_saved);
     // Large OMP histories are priced twice. Both passes read the same
     // immutable facts; keep all database reads and writes on this thread.
     let api_pass = || scan_usage_basis(inputs, api, &api_saved);
@@ -122,6 +137,7 @@ pub(super) fn build(
                 None,
                 cutoff.timestamp_millis(),
                 record.recovery.boundary_conflict,
+                None,
             ));
         }
         if let Some(peer) = api_cycles.iter_mut().find(|r| same_week(r, record)) {
@@ -139,11 +155,19 @@ pub(super) fn build(
                     None,
                     inputs.now.timestamp_millis(),
                     true,
+                    None,
                 ));
             }
             raw.subscription_estimate.clone_from(estimate);
         }
     }
+    observations::project_history(
+        db,
+        id,
+        inputs.now,
+        &legacy,
+        credit_cycles.iter_mut().chain(&mut past_credit),
+    )?;
     for (history, cycles) in [(&mut dollars, &api_cycles), (&mut credit, &credit_cycles)] {
         if let Some(period) = &mut history.weekly_cycle {
             period.estimated_limit_usd = None;
@@ -174,6 +198,22 @@ mod tests {
     use crate::providers::codex::observations::{Evidence, Point, Scan};
     use serde_json::json;
 
+    fn weekly_quota(live: Point) -> QuotaWindow {
+        QuotaWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            used_percent: live.percent,
+            resets_at: DateTime::from_timestamp_millis(live.reset_ms),
+            period_seconds: 604800,
+            format: Default::default(),
+            used_value: None,
+            limit_value: None,
+            unit: None,
+            estimated: false,
+            source_note: None,
+        }
+    }
+
     #[test]
     fn same_bucket_resets_and_independent_long_context_costs_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -201,19 +241,7 @@ mod tests {
                 reset_ms: reset + offset,
                 percent,
             };
-            let quotas = [QuotaWindow {
-                id: "weekly".into(),
-                label: "Weekly".into(),
-                used_percent: percent,
-                resets_at: DateTime::from_timestamp_millis(live.reset_ms),
-                period_seconds: 604800,
-                format: Default::default(),
-                used_value: None,
-                limit_value: None,
-                unit: None,
-                estimated: false,
-                source_note: None,
-            }];
+            let quotas = [weekly_quota(live)];
             if percent > 0. {
                 let n = if offset == 0 { 272000 } else { 272001 };
                 let line = json!({"type":"event_msg","timestamp":now,"payload":{"type":"token_count",
@@ -334,19 +362,7 @@ mod tests {
             }
             let storage = Storage::open(&path).unwrap();
             let now = DateTime::from_timestamp_millis(start + dt).unwrap();
-            let quota = QuotaWindow {
-                id: "weekly".into(),
-                label: "Weekly".into(),
-                used_percent: p,
-                resets_at: DateTime::from_timestamp_millis(reset),
-                period_seconds: 604800,
-                format: Default::default(),
-                used_value: None,
-                limit_value: None,
-                unit: None,
-                estimated: false,
-                source_note: None,
-            };
+            let quota = weekly_quota(point(dt, p));
             let usage = storage
                 .codex_refresh(|db| {
                     let ok = Evidence {
@@ -938,6 +954,192 @@ mod tests {
         }
     }
 
+    const HISTORY_START: i64 = 1_800_000_000_000;
+    const HISTORY_WEEK: i64 = 604_800_000;
+
+    fn history_at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(HISTORY_START + ms).unwrap()
+    }
+
+    fn history_sample(start: i64, at: i64, percent: f64) -> Point {
+        Point {
+            at_ms: HISTORY_START + at,
+            reset_ms: HISTORY_START + start + HISTORY_WEEK,
+            percent,
+        }
+    }
+
+    fn history_bill(at: i64, model: &str) -> TokenEvent {
+        parse_jsonl(
+            &json!({
+                "type":"event_msg","timestamp":history_at(at),
+                "payload":{"type":"token_count","model":model,"service_tier":"standard",
+                    "info":{"last_token_usage":{"input_tokens":300000,"output_tokens":10000,
+                        "total_tokens":310000}}}
+            })
+            .to_string(),
+        )
+        .remove(0)
+    }
+
+    fn history_poll(
+        store: &Storage,
+        points: &[Point],
+        events: &[TokenEvent],
+        cut: Option<i64>,
+    ) -> UsageHistory {
+        let now = history_at(8 * HISTORY_WEEK);
+        let api = crate::pricing::test_bundled_pricing();
+        let mut credits = crate::pricing::test_bundled_pricing();
+        credits.codex_credit_mode = true;
+        let mut omp = omp_usage::OmpUsage::default();
+        omp.owner = Some("one".into());
+        omp.replay_from = cut.map(history_at);
+        omp.evidence.points.extend_from_slice(points);
+        let empty = Evidence::default();
+        store
+            .codex_refresh(|db| {
+                let timeline = observations::observe_from(
+                    db,
+                    "one",
+                    Scan {
+                        now: now.timestamp_millis(),
+                        live: &[],
+                        codex: &empty,
+                        omp: &omp.evidence,
+                        pi: &empty,
+                    },
+                    omp.replay_from,
+                )?;
+                build(
+                    db,
+                    "one",
+                    &Inputs {
+                        now,
+                        quotas: &[],
+                        events,
+                        omp: &omp,
+                        pi: &Default::default(),
+                        timeline: &timeline,
+                    },
+                    &api,
+                    &credits,
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn history_reference_prices_only_closed_credit_subtotals_and_rechecks_sealed_weeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weeks.db");
+        let store = Storage::open(&path).unwrap();
+        let points = [
+            history_sample(0, 5_000, 1.),
+            history_sample(1_000, 15_000, 3.),
+            history_sample(0, 20_000, 5.),
+            history_sample(100_000, 100_000, 0.),
+            history_sample(100_000, 120_000, 50.),
+            history_sample(200_000, 200_000, 0.),
+            history_sample(200_000, 220_000, 25.),
+        ];
+        let events = [
+            history_bill(10_000, "unlisted-model"),
+            history_bill(20_000, "gpt-6-astra"),
+            history_bill(30_000, "gpt-6-astra"),
+            history_bill(115_000, "gpt-6-astra"),
+            history_bill(125_000, "gpt-6-astra"),
+            history_bill(215_000, "gpt-6-astra"),
+        ];
+        let history = history_poll(&store, &points, &events, None);
+        assert!(history
+            .weekly_cycles
+            .iter()
+            .all(|c| c.usage.reference_limit_usd.is_none()));
+        let cycles = history.credit_usage.unwrap().weekly_cycles;
+        assert_eq!(cycles[0].usage.reference_limit_usd, None);
+        for (index, limit, reason) in [(1, 7., "conflict"), (2, 70., "incompletePricing")] {
+            let p = &cycles[index].usage;
+            let s = p.subscription_estimate.as_ref().unwrap();
+            assert_eq!(p.reference_limit_usd, Some(limit));
+            assert_eq!(p.estimated_cost_usd, Some(3.5));
+            assert_eq!(s.local_credits, Some(87.5));
+            assert_eq!(s.pricing_complete, index == 1);
+            assert_eq!(s.weekly_credits, None);
+            assert_eq!(s.hidden_reason.as_deref(), Some(reason));
+        }
+        // Simulate a prefix saved by a version without the derived field.
+        let mut old = store
+            .load_reset_cycles("codex", "one", cycle_storage_key(true))
+            .unwrap();
+        for row in &mut old {
+            row.cycle.usage.reference_limit_usd = None;
+        }
+        store
+            .save_reset_cycles("codex", "one", cycle_storage_key(true), &old)
+            .unwrap();
+        drop(store);
+        let sealed = |points: &[Point]| {
+            history_poll(&Storage::open(&path).unwrap(), points, &[], Some(200_000))
+                .credit_usage
+                .unwrap()
+                .weekly_cycles
+        };
+        let restored = sealed(&[]);
+        assert_eq!(restored[1].usage.reference_limit_usd, Some(7.));
+        assert_eq!(restored[2].usage.reference_limit_usd, Some(70.));
+        let disputed = sealed(&[history_sample(0, 20_000, 6.)]);
+        assert_eq!(disputed[2].usage.reference_limit_usd, None);
+        assert_eq!(disputed[1].usage.reference_limit_usd, Some(7.));
+        let other_reset = sealed(&[history_sample(110_000, 115_000, 25.)]);
+        assert_eq!(other_reset[1].usage.reference_limit_usd, None);
+        assert_eq!(sealed(&[])[2].usage.reference_limit_usd, None);
+    }
+
+    #[test]
+    fn history_reference_keeps_the_legacy_exhaustion_cut_and_requires_an_unbroken_plateau() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::open(&dir.path().join("weeks.db")).unwrap();
+        let points = [
+            history_sample(0, 10_000, 99.),
+            history_sample(0, 40_000, 100.),
+            history_sample(0, 50_000, 100.),
+            history_sample(HISTORY_WEEK, HISTORY_WEEK, 0.),
+        ];
+        let events = [
+            history_bill(20_000, "gpt-6-astra"),
+            history_bill(30_000, "gpt-6-astra"),
+        ];
+        let history = history_poll(&store, &points, &events, None);
+        assert_eq!(
+            history.credit_usage.unwrap().weekly_cycles[1]
+                .usage
+                .reference_limit_usd,
+            Some(7.)
+        );
+        let key = cycle_storage_key(true);
+        let mut old = store.load_reset_cycles("codex", "one", key).unwrap();
+        old[1].exhausted_at = Some(history_at(20_000));
+        old[1].cycle.usage.subscription_estimate = None;
+        store.save_reset_cycles("codex", "one", key, &old).unwrap();
+        let revised = history_poll(&store, &[], &events, None)
+            .credit_usage
+            .unwrap();
+        let usage = &revised.weekly_cycles[1].usage;
+        assert_eq!(usage.reference_limit_usd, Some(3.5));
+        assert_eq!(usage.estimated_cost_usd, Some(3.5));
+        let s = usage.subscription_estimate.as_ref().unwrap();
+        assert_eq!(s.cutoff_ms, HISTORY_START + 20_000);
+        assert_eq!(s.weekly_credits, None);
+        let late = history_poll(&store, &[history_sample(0, 25_000, 99.)], &events, None);
+        assert_eq!(
+            late.credit_usage.unwrap().weekly_cycles[1]
+                .usage
+                .reference_limit_usd,
+            None
+        );
+    }
+
     fn replay_sealed_weeks(late: Late) {
         use crate::storage::codex_archive::{checkpoint, Replay};
         let dir = tempfile::tempdir().unwrap();
@@ -1177,7 +1379,7 @@ mod tests {
                         "one",
                         &Inputs {
                             now,
-                            quotas: &[],
+                            quotas: &[weekly_quota(live)],
                             events: &events,
                             omp: &Default::default(),
                             pi: &Default::default(),
@@ -1188,6 +1390,262 @@ mod tests {
                     )
                 })
                 .unwrap()
+        }
+    }
+
+    fn native_bill(sessions: &Path, start: i64, t: i64, model: &str, input: u64, output: u64) {
+        let id = format!("request-{t}");
+        let meta = json!({"type":"session_meta","payload":{"id":id,"account_id":"account"}});
+        let row = json!({
+            "type":"event_msg", "timestamp":DateTime::from_timestamp_millis(start + t * 1000).unwrap(),
+            "payload":{"type":"token_count","model":model,"service_tier":"standard","response_id":id,
+                "info":{"last_token_usage":{
+                    "input_tokens":input,"output_tokens":output,"total_tokens":input + output
+                }}}
+        });
+        fs::write(
+            sessions.join(format!("{id}.jsonl")),
+            format!("{meta}\n{row}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recorded_week_uses_correlated_zero_and_requires_a_payment_for_every_rise() {
+        let api = crate::pricing::test_bundled_pricing();
+        let mut credits = crate::pricing::test_bundled_pricing();
+        credits.codex_credit_mode = true;
+        let start = 1_800_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let sample = |seconds: i64, percent| Point {
+            at_ms: start + seconds * 1000,
+            reset_ms: start + 604_800_000,
+            percent,
+        };
+        let poll = |t, p, points: Vec<Point>| {
+            let store = Storage::open(&home.join("ledger.db")).unwrap();
+            let (events, mut native, _) = scan_codex_with_evidence(
+                &store,
+                std::slice::from_ref(&home),
+                Some("one"),
+                Some("account"),
+                None,
+            )
+            .unwrap();
+            // Both sources have unclosed legacy records. Those are not
+            // evidence of a bill, nor proof that a jump was external.
+            native.complete = false;
+            native.activity.push((start - 60_000, i64::MAX));
+            let omp = Evidence {
+                points,
+                activity: vec![(start - 90_000, i64::MAX)],
+                ..Default::default()
+            };
+            let live = sample(t, p);
+            let mut linked = omp_usage::OmpUsage::default();
+            linked.owner = Some("one".into());
+            store
+                .codex_refresh(|db| {
+                    let timeline = observations::observe(
+                        db,
+                        "one",
+                        Scan {
+                            now: live.at_ms,
+                            live: &[live],
+                            codex: &native,
+                            omp: &omp,
+                            pi: &Evidence {
+                                complete: true,
+                                ..Default::default()
+                            },
+                        },
+                    )?;
+                    build(
+                        db,
+                        "one",
+                        &Inputs {
+                            now: DateTime::from_timestamp_millis(live.at_ms).unwrap(),
+                            quotas: &[weekly_quota(live)],
+                            events: &events,
+                            omp: &linked,
+                            pi: &Default::default(),
+                            timeline: &timeline,
+                        },
+                        &api,
+                        &credits,
+                    )
+                })
+                .unwrap()
+                .credit_usage
+                .unwrap()
+                .weekly_cycle
+                .unwrap()
+                .subscription_estimate
+                .unwrap()
+        };
+        native_bill(&sessions, start, 1, "gpt-6-astra", 0, 20_000);
+        native_bill(&sessions, start, 15, "gpt-6-astra", 0, 10_000);
+        // This bill precedes the last unchanged reading at 60. It must
+        // not retroactively explain the jump from 4% to 5%.
+        native_bill(&sessions, start, 50, "gpt-6-astra", 0, 10_000);
+        let first = poll(60, 4., vec![sample(10, 0.), sample(45, 4.)]);
+        assert_eq!(first.weekly_credits, None);
+        let missing = poll(120, 5., vec![sample(105, 5.)]);
+        assert!(!missing.reference);
+        assert_eq!(missing.weekly_credits, None);
+        // A late bill in the previously unaccounted interval restores
+        // the estimate after restart without re-sending the initial zero.
+        native_bill(&sessions, start, 100, "gpt-6-astra", 0, 10_000);
+        let s = poll(150, 5., vec![sample(135, 5.)]);
+        assert!(s.reference && s.pricing_complete && !s.coverage_complete);
+        assert_eq!(s.hidden_reason, None);
+        assert_eq!(s.suspected_external_pp, None);
+        assert_eq!(s.denominator_percent, None);
+        assert_eq!(s.shared_used_percent, Some(5.));
+        assert_eq!(s.local_credits, Some(62.5));
+        let interval = s.interval.unwrap();
+        assert_eq!(interval.start_ms, sample(10, 0.).at_ms);
+        assert_eq!(interval.local_credits, 37.5);
+        assert_eq!(s.weekly_credits, Some(750.));
+
+        native_bill(&sessions, start, 500, "gpt-6-astra", 0, 10_000);
+        let after_sleep = poll(750, 10., vec![sample(720, 10.)]);
+        assert_eq!(after_sleep.weekly_credits, Some(500.));
+        assert!(after_sleep.reference);
+        assert_eq!(poll(760, 10., vec![]).weekly_credits, Some(500.));
+
+        native_bill(&sessions, start, 770, "unlisted-model", 0, 10_000);
+        let partial = poll(780, 10., vec![sample(775, 10.)]);
+        assert_eq!(partial.weekly_credits, None);
+        assert!(!partial.reference && !partial.pricing_complete);
+    }
+
+    #[test]
+    fn nonzero_week_projects_only_credits_after_first_read_through_cutoff_on_reopen() {
+        let api = crate::pricing::test_bundled_pricing();
+        let mut credits = crate::pricing::test_bundled_pricing();
+        credits.codex_credit_mode = true;
+        let start = 1_800_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let scan = native_week_poll(std::slice::from_ref(&home), &api, &credits, start);
+        let poll = |t, p| scan(&Storage::open(&home.join("ledger.db")).unwrap(), t, p);
+        let bill =
+            |t, input, output| native_bill(&sessions, start, t, "gpt-6-astra", input, output);
+
+        // These $1.50 belong to the weekly subtotal, not the measured interval.
+        bill(5, 0, 10_000);
+        bill(10, 0, 20_000);
+        for (t, p, local) in [(10, 31.25, 37.5), (20, 36.2499, 125.)] {
+            if t == 20 {
+                // Long context costs $6.75 at API rates but only 87.5 credits.
+                bill(15, 300_000, 10_000);
+            }
+            let usage = poll(t, p);
+            let period = usage.weekly_cycle.as_ref().unwrap();
+            let s = period.subscription_estimate.as_ref().unwrap();
+            assert_eq!(s.local_credits, Some(local));
+            assert_eq!(s.shared_used_percent, Some(p));
+            assert_eq!(s.weekly_credits, None);
+            assert!(s.interval.is_none());
+        }
+
+        bill(30, 0, 40_000);
+        for t in [30, 45] {
+            let usage = poll(t, 36.25);
+            let priced = usage.credit_usage.as_deref().unwrap();
+            let raw = usage.weekly_cycle.as_ref().unwrap();
+            let s = raw.subscription_estimate.as_ref().unwrap();
+            for (basis, cost) in [(&usage, 10.25), (priced, 7.)] {
+                let period = basis.weekly_cycle.as_ref().unwrap();
+                assert_eq!(period.estimated_cost_usd, Some(cost));
+                assert_eq!(period.quota_used_percent, Some(36.25));
+                assert_eq!(period.subscription_estimate.as_ref(), Some(s));
+                assert_eq!(
+                    basis.weekly_cycles[0].usage.subscription_estimate.as_ref(),
+                    Some(s)
+                );
+            }
+            let interval = s.interval.as_ref().unwrap();
+            assert_eq!(interval.start_ms, start + 10_000);
+            assert_eq!(interval.start_percent, 31.25);
+            assert_eq!(interval.local_credits, 137.5);
+            assert_eq!(s.cutoff_ms, start + t * 1000);
+            assert_eq!(s.local_credits, Some(175.));
+            assert_eq!(s.shared_used_percent, Some(36.25));
+            assert_eq!(s.weekly_credits, Some(2750.));
+            assert_eq!(s.suspected_external_pp, None);
+            assert_eq!(s.denominator_percent, None);
+            assert_eq!(s.hidden_reason, None);
+            assert!(s.pricing_complete && s.coverage_complete);
+        }
+    }
+
+    #[test]
+    fn unpriced_prefix_does_not_price_or_disqualify_a_later_measured_interval() {
+        let api = crate::pricing::test_bundled_pricing();
+        let mut credits = crate::pricing::test_bundled_pricing();
+        credits.codex_credit_mode = true;
+        let start = 1_800_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let store = Storage::open(&home.join("ledger.db")).unwrap();
+        let poll = native_week_poll(std::slice::from_ref(&home), &api, &credits, start);
+        native_bill(&sessions, start, 5, "unlisted-model", 0, 10_000);
+        poll(&store, 10, 31.);
+        native_bill(&sessions, start, 15, "gpt-6-astra", 0, 10_000);
+        let usage = poll(&store, 20, 36.);
+        let s = usage.weekly_cycle.unwrap().subscription_estimate.unwrap();
+        assert!(!s.pricing_complete);
+        assert_eq!(s.weekly_credits, Some(250.));
+        assert_eq!(s.interval.unwrap().local_credits, 12.5);
+    }
+
+    #[test]
+    fn nonzero_week_revokes_interval_on_unmatched_jump_or_unpriced_request() {
+        let api = crate::pricing::test_bundled_pricing();
+        let mut credits = crate::pricing::test_bundled_pricing();
+        credits.codex_credit_mode = true;
+        let start = 1_800_000_000_000;
+        for unpriced in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().to_path_buf();
+            let sessions = home.join("sessions");
+            fs::create_dir(&sessions).unwrap();
+            let store = Storage::open(&home.join("ledger.db")).unwrap();
+            let poll = native_week_poll(std::slice::from_ref(&home), &api, &credits, start);
+            poll(&store, 10, 31.);
+            native_bill(&sessions, start, 15, "gpt-6-astra", 0, 10_000);
+            let eligible = poll(&store, 20, 36.);
+            let period = eligible.weekly_cycle.as_ref().unwrap();
+            assert_eq!(
+                period
+                    .subscription_estimate
+                    .as_ref()
+                    .unwrap()
+                    .weekly_credits,
+                Some(250.)
+            );
+
+            if unpriced {
+                native_bill(&sessions, start, 25, "unlisted-model", 0, 10_000);
+            }
+            let usage = poll(&store, 30, 37.);
+            for basis in [&usage, usage.credit_usage.as_deref().unwrap()] {
+                let period = basis.weekly_cycle.as_ref().unwrap();
+                let s = period.subscription_estimate.as_ref().unwrap();
+                assert_eq!(s.pricing_complete, !unpriced);
+                assert_eq!(s.shared_used_percent, Some(37.));
+                assert_eq!(s.weekly_credits, None);
+                assert!(s.interval.is_none());
+            }
         }
     }
 

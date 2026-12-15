@@ -1,15 +1,16 @@
 <script lang="ts">
   import CycleUsageChart from './CycleUsageChart.svelte';
   import {
-    apiSubtotal,
+    CREDIT_ANCHOR,
     costReading,
     costTooltip,
-    subscriptionFacts,
-    subscriptionReading,
-    subscriptionTooltip,
+    localCycleLimit,
+    observedUsage,
+    subscriptionDetail,
   } from './costDisplay';
   import { formatMetricNumber, formatMetricValue, formatObservedPercent } from './metricFormat';
   import { resolvedLanguage } from './localization';
+  import { isKnownCost } from './metrics';
   import type { CycleModelUsage, ResetCycleUsage } from './types';
 
   interface Props {
@@ -36,6 +37,7 @@
   const detailId = $props.id();
   let selectedCycle = $state<string | null>(null);
   let modelsPanel = $state<HTMLDivElement>();
+  let evidence = $state<string | null>(null);
   let pointerInside = false;
   const shares = new Intl.NumberFormat(resolvedLanguage(), {
     style: 'percent',
@@ -43,16 +45,68 @@
   });
 
   function costShareReason(cycle: ResetCycleUsage, model: CycleModelUsage) {
-    if (model.costUsd == null) return 'Model cost is unknown.';
+    if (!isKnownCost(model.costUsd)) return 'Model cost is unknown.';
     if (model.costComplete !== true) return 'Model cost is partial or unknown.';
     if (!cycle.usage.estimateComplete) return 'Cycle cost is partial or unknown.';
-    if (cycle.usage.estimatedCostUsd == null) return 'Cycle cost is unknown.';
+    if (!isKnownCost(cycle.usage.estimatedCostUsd)) return 'Cycle cost is unknown.';
     if (cycle.usage.estimatedCostUsd <= 0) return 'Cycle cost must be greater than zero.';
     return undefined;
   }
 
-  function dismissModels(event: KeyboardEvent) {
+  // The card scrolls itself inline; in the native window its parent viewport scrolls.
+  // Keep the basis out of flow so opening it never resizes the window or moves a row.
+  function positionEvidence(node: HTMLElement, key: string) {
+    const trigger = node.previousElementSibling as HTMLButtonElement;
+    const card = node.closest<HTMLElement>('.cycle-usage-detail')!;
+    const viewport = card.closest<HTMLElement>('.detail-viewport') ?? card;
+    function place() {
+      const bounds = viewport.getBoundingClientRect();
+      const anchor = trigger.getBoundingClientRect();
+      const above = anchor.top - bounds.top;
+      const below = bounds.bottom - anchor.bottom;
+      const origin = card.getBoundingClientRect().top + card.clientTop - card.scrollTop;
+      node.style.top = below >= above ? `${anchor.bottom - origin}px` : '';
+      node.style.bottom = below < above ? `${card.clientHeight - (anchor.top - origin)}px` : '';
+      node.style.maxHeight = `${Math.max(0, Math.max(above, below) - 4)}px`;
+    }
+    function onScroll() {
+      const bounds = viewport.getBoundingClientRect();
+      const anchor = trigger.getBoundingClientRect();
+      if (
+        document.activeElement === trigger &&
+        anchor.bottom > bounds.top &&
+        anchor.top < bounds.bottom
+      )
+        place();
+      else evidence = null;
+    }
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(viewport);
+    resize.observe(trigger);
+    viewport.addEventListener('scroll', onScroll);
+    return {
+      destroy() {
+        if (evidence === key) evidence = null;
+        resize.disconnect();
+        viewport.removeEventListener('scroll', onScroll);
+      },
+    };
+  }
+
+  function showModels(start: string) {
+    evidence = null;
+    selectedCycle = start;
+  }
+
+  function dismissDisclosure(event: KeyboardEvent) {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    if (evidence) {
+      evidence = null;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (selectedCycle === null || !modelsPanel) return;
     if (modelsPanel.contains(document.activeElement)) {
       modelsPanel
@@ -65,16 +119,17 @@
     event.stopPropagation();
   }
 
+  const dateTime = new Intl.DateTimeFormat(resolvedLanguage(), {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
   function range(cycle: ResetCycleUsage) {
-    const dateTime = new Intl.DateTimeFormat(resolvedLanguage(), {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-    const start = dateTime.format(new Date(cycle.startedAt));
+    const start = dateTime.format(Date.parse(cycle.startedAt));
     if (!cycle.endedAt) return `${start} – now`;
-    return `${start} – ${dateTime.format(new Date(cycle.endedAt))}`;
+    return `${start} – ${dateTime.format(Date.parse(cycle.endedAt))}`;
   }
 
   function sourceTotals(cycle: ResetCycleUsage) {
@@ -91,7 +146,7 @@
         );
         if (!source) continue;
         if (!(source in totals)) totals[source] = null;
-        if (variant.costUsd !== null) totals[source] = (totals[source] ?? 0) + variant.costUsd;
+        if (isKnownCost(variant.costUsd)) totals[source] = (totals[source] ?? 0) + variant.costUsd;
       }
     }
     return Object.entries(totals).sort((left, right) => (right[1] ?? -1) - (left[1] ?? -1));
@@ -99,13 +154,22 @@
 </script>
 
 <!-- A hover disclosure can be open while focus remains on the outer scroll region. -->
-<svelte:window onkeydowncapture={dismissModels} />
+<svelte:window
+  onkeydowncapture={dismissDisclosure}
+  onpointerdowncapture={(event) => {
+    if (
+      evidence &&
+      !(event.target instanceof Element && event.target.closest('.cycle-evidence-anchor'))
+    )
+      evidence = null;
+  }}
+/>
 
 <div
   class="cycle-usage-detail"
   class:detail-card--native={native}
   style={native ? undefined : `top:${top}px;max-height:calc(100dvh - ${top + 8}px)`}
-  role="tooltip"
+  role={credits && cycles.some((cycle) => cycle.usage.subscriptionEstimate) ? 'region' : 'tooltip'}
   tabindex="-1"
   aria-label={`${title} reset cycle history`}
   onmouseenter={() => {
@@ -127,58 +191,203 @@
   <div class="cycle-usage-list">
     {#each cycles as cycle, index (cycle.startedAt)}
       {@const sources = sourceTotals(cycle)}
-      {@const estimate = cycle.usage.subscriptionEstimate}
-      <section class:cycle-current={!cycle.endedAt}>
+      {@const estimate = credits ? subscriptionDetail(cycle) : null}
+      {@const localLimit = localOnly && !credits ? localCycleLimit(cycle.usage) : null}
+      {@const observed = observedUsage(cycle.usage)}
+      {#snippet amount(kind: 'used' | 'quota', text: string)}
+        {@const key = `${cycle.startedAt}-${kind}`}
+        {@const basisId = `${detailId}-basis-${key}`}
+        {@const active = evidence === key}
+        <div
+          class="cycle-evidence-anchor"
+          role="group"
+          onmouseleave={(event) => {
+            if (active && !event.currentTarget.contains(document.activeElement)) evidence = null;
+          }}
+        >
+          <button
+            type="button"
+            class="cycle-amount"
+            aria-controls={basisId}
+            aria-expanded={active}
+            aria-describedby={active ? basisId : undefined}
+            onmouseenter={() => (evidence = key)}
+            onmouseleave={(event) => {
+              if (
+                active &&
+                event.currentTarget !== document.activeElement &&
+                !(
+                  event.relatedTarget instanceof Node &&
+                  event.currentTarget.parentElement?.contains(event.relatedTarget)
+                )
+              )
+                evidence = null;
+            }}
+            onfocus={() => (evidence = key)}
+            onclick={() => (evidence = key)}
+            onblur={() => {
+              if (active) evidence = null;
+            }}
+          >
+            {text}
+          </button>
+          {#if active}
+            <div
+              use:positionEvidence={key}
+              class="cycle-evidence"
+              id={basisId}
+              role="tooltip"
+              aria-label="Calculation basis"
+            >
+              <strong>Calculation basis</strong>
+              {#if estimate}
+                {#if estimate.cutoff != null}
+                  <div class="subscription-row">
+                    <span>Cutoff</span><span>{dateTime.format(estimate.cutoff)}</span>
+                  </div>
+                {/if}
+                <div class="subscription-row">
+                  <span>Local credits</span><span>{estimate.localCredits}</span>
+                </div>
+                {#if estimate.interval}
+                  <div class="subscription-row">
+                    <span>Interval start</span><span>
+                      {dateTime.format(estimate.interval.startMs)}
+                    </span>
+                  </div>
+                  <div class="subscription-row">
+                    <span>Shared progress</span>
+                    <span>
+                      {formatObservedPercent(estimate.interval.startPercent)} → {estimate.shared}
+                    </span>
+                  </div>
+                {/if}
+                {#if estimate.external != null}
+                  <div class="subscription-row">
+                    <span>Suspected non-local usage</span><span>{estimate.external}</span>
+                  </div>
+                {/if}
+                {#if estimate.formula}
+                  <div class="subscription-row">
+                    <span>
+                      {estimate.historical
+                        ? 'Local credits ÷ shared usage'
+                        : estimate.interval
+                          ? 'Interval credits ÷ change'
+                          : 'Local credits ÷ share'}
+                    </span>
+                    <span>{estimate.formula}</span>
+                  </div>
+                {/if}
+                <span>{CREDIT_ANCHOR}</span>
+                {#if estimate.historical}
+                  {#if cycle.usage.subscriptionEstimate?.hiddenReason === 'conflict'}
+                    <span>Quota readings conflict.</span>
+                  {/if}
+                  <span>
+                    Usage on other devices has not been subtracted. Local records or credit prices
+                    may be missing. This is not an official quota.
+                  </span>
+                {:else if estimate.reference}
+                  <span>
+                    Based on local records since OMP observed 0%. Shared progress may include other
+                    devices. Local records may be incomplete.
+                  </span>
+                {/if}
+              {:else if localLimit != null && observed != null}
+                <div class="subscription-row">
+                  <span>Local API value ÷ cycle usage</span>
+                  <span>
+                    {costReading(cycle.usage.estimatedCostUsd, false, true)} ÷ {formatObservedPercent(
+                      observed,
+                    )}
+                  </span>
+                </div>
+                {#if !cycle.usage.estimateComplete}
+                  <span>Only priced requests are included. This is not an official quota.</span>
+                {/if}
+                <span>
+                  Based on local requests. Other devices or account switches can skew the estimate.
+                </span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/snippet}
+      <section
+        class:cycle-current={!cycle.endedAt}
+        class:cycle-subscription={estimate != null || localLimit != null}
+      >
         <div class="cycle-heading">
           <strong>{range(cycle)}</strong>
           {#if !cycle.endedAt}<i>Current</i>{/if}
         </div>
         {#if estimate}
-          <div class="cycle-values" title={subscriptionTooltip(cycle.usage, credits)}>
-            <span>{credits ? 'Weekly Credits' : 'Subscription equivalent'}</span>
-            <span>{subscriptionReading(estimate, credits, true)}</span>
-          </div>
-          <div class="cycle-evidence">
-            {#each subscriptionFacts(estimate) as fact (fact)}
-              <span>{fact}</span>
-            {/each}
-            {#if !credits}
-              <span title={costTooltip(cycle.usage.estimatedCostUsd)}>
-                {apiSubtotal(cycle.usage)}
+          {#if estimate.local != null}
+            <div class="subscription-row">
+              <span>Local plan equiv.</span>
+              {@render amount('used', estimate.local)}
+            </div>
+          {/if}
+          {#if estimate.shared != null}
+            <div class="subscription-row">
+              <span>Shared usage</span><strong>{estimate.shared}</strong>
+            </div>
+          {/if}
+          {#if estimate.weekly != null}
+            <div class="subscription-row">
+              <span>
+                {estimate.historical
+                  ? cycle.usage.subscriptionEstimate?.pricingComplete
+                    ? 'Weekly estimate (historical reference)'
+                    : 'Weekly estimate (partial pricing)'
+                  : estimate.reference
+                    ? 'Weekly estimate (local records)'
+                    : estimate.interval
+                      ? 'Weekly estimate (interval)'
+                      : 'Weekly estimate (0% start)'}
               </span>
+              {@render amount('quota', `≈${estimate.weekly}`)}
+            </div>
+          {:else}
+            <span class="subscription-reason">{estimate.reason}</span>
+          {/if}
+        {:else}
+          {@const used = isKnownCost(cycle.usage.estimatedCostUsd)
+            ? `${costReading(cycle.usage.estimatedCostUsd, credits, localOnly)}${cycle.usage.estimateComplete ? '' : ' partial'} used`
+            : '— used'}
+          <div class="cycle-values">
+            {#if localLimit != null}
+              {@render amount('used', used)}
+              {#if cycle.usage.estimateComplete}
+                {@render amount('quota', `~${costReading(localLimit, false, true)} quota`)}
+              {/if}
+            {:else}
+              <span title={costTooltip(cycle.usage.estimatedCostUsd, credits)}>{used}</span>
+              {#if !credits}
+                <span>{localOnly ? 'Quota estimate unavailable' : 'quota unavailable'}</span>
+              {/if}
             {/if}
           </div>
-        {:else}
-          <div class="cycle-values">
-            <span title={costTooltip(cycle.usage.estimatedCostUsd, credits)}>
-              {cycle.usage.estimatedCostUsd == null
-                ? '—'
-                : `${costReading(cycle.usage.estimatedCostUsd, credits)}${cycle.usage.estimateComplete ? '' : ' partial'}`}
-              used
-            </span>
-            <span
-              title={localOnly && cycle.usage.estimateComplete
-                ? costTooltip(cycle.usage.estimatedLimitUsd, credits)
-                : undefined}
-            >
-              {!localOnly || !cycle.usage.estimateComplete || cycle.usage.estimatedLimitUsd == null
-                ? localOnly
-                  ? 'Quota estimate unavailable'
-                  : 'quota unavailable'
-                : `~${costReading(cycle.usage.estimatedLimitUsd, credits)} quota`}
-            </span>
-          </div>
+          {#if localLimit != null && !cycle.usage.estimateComplete}
+            <div class="subscription-row">
+              <span>Quota reference (partial pricing)</span>
+              {@render amount('quota', `≈${costReading(localLimit, false, true)}`)}
+            </div>
+          {/if}
         {/if}
         <div class="cycle-meta">
-          <span>
-            {estimate
-              ? credits
-                ? 'Credit pricing'
-                : 'API list price estimate'
-              : cycle.usage.quotaUsedPercent == null
-                ? 'Quota observation unavailable'
-                : `${formatObservedPercent(cycle.usage.quotaUsedPercent)} observed`}
-          </span>
+          {#if estimate}
+            <span>Token usage</span>
+          {:else}
+            <span>
+              {observed == null
+                ? localOnly
+                  ? 'No quota reading this cycle.'
+                  : 'Quota observation unavailable'
+                : `${formatObservedPercent(observed)} observed`}
+            </span>
+          {/if}
           <button
             type="button"
             class="cycle-token-trigger"
@@ -186,12 +395,14 @@
             aria-expanded={selectedCycle === cycle.startedAt}
             aria-haspopup="dialog"
             aria-controls={`${detailId}-${index}`}
-            title={formatMetricValue(cycle.usage.tokens, 'count', 'full', 'tokens')}
-            onmouseenter={() => (selectedCycle = cycle.startedAt)}
-            onfocus={() => (selectedCycle = cycle.startedAt)}
-            onclick={() => (selectedCycle = cycle.startedAt)}
+            title={estimate
+              ? undefined
+              : formatMetricValue(cycle.usage.tokens, 'count', 'full', 'tokens')}
+            onmouseenter={() => showModels(cycle.startedAt)}
+            onfocus={() => showModels(cycle.startedAt)}
+            onclick={() => showModels(cycle.startedAt)}
           >
-            {formatMetricValue(cycle.usage.tokens, 'count', 'row', 'tokens')}
+            {formatMetricValue(cycle.usage.tokens, 'count', estimate ? 'full' : 'row', 'tokens')}
           </button>
         </div>
         {#if selectedCycle === cycle.startedAt}
@@ -254,14 +465,12 @@
                 </tbody>
               </table>
             {/if}
-            <p>
-              Token shares use cycle tokens. Cost shares use complete cycle costs in the selected
-              pricing basis.
-            </p>
+            <p>Token shares use cycle tokens. Cost shares require complete cycle costs.</p>
           </div>
         {/if}
         {#if sources.length}
           <div class="cycle-sources">
+            {#if estimate}<span>Clients</span>{/if}
             {#each sources as source (source[0])}
               <span title={costTooltip(source[1], credits)}>
                 {source[0]}
@@ -276,13 +485,7 @@
       </section>
     {/each}
   </div>
-  {#if localOnly}
-    <p>
-      Estimated quota = local API value ÷ server-reported share used. Usage cannot be separated by
-      device or account. No estimate for 0% used, zero cost or partial pricing. Missing historical
-      percentages stay unknown.
-    </p>
-  {:else}
+  {#if !localOnly || credits}
     <p>Server-observed windows; reset cause is not inferred.</p>
   {/if}
 </div>
@@ -290,6 +493,7 @@
 <style>
   :global {
     .cycle-usage-detail {
+      position: relative;
       box-sizing: border-box;
       padding: 14px;
       border: 1px solid var(--separator);
@@ -358,36 +562,98 @@
       line-height: 12px;
     }
 
-    .cycle-values span:first-child {
+    .cycle-values {
+      flex-wrap: wrap;
+    }
+
+    .cycle-values > span:first-child {
       font-weight: 650;
     }
 
-    .cycle-values span,
+    .cycle-values > span,
     .cycle-meta span {
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
 
-    .cycle-evidence {
-      display: grid;
-      overflow-wrap: anywhere;
-      color: var(--secondary);
+    .cycle-usage-list .cycle-subscription {
+      min-width: 0;
+      gap: 4px;
       font-size: 11px;
       font-variant-numeric: tabular-nums;
       line-height: 15px;
+      overflow-wrap: anywhere;
     }
 
-    .cycle-usage-list .cycle-values[title] {
+    .subscription-row,
+    .cycle-subscription .cycle-meta {
+      display: flex;
       flex-wrap: wrap;
-      gap: 2px 8px;
-      font-size: 11px;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1px 8px;
     }
 
-    .cycle-values[title] > span:last-child {
+    .subscription-row > :last-child,
+    .cycle-subscription .cycle-token-trigger {
       margin-left: auto;
       text-align: right;
+    }
+
+    .cycle-subscription .cycle-values,
+    .cycle-subscription .cycle-meta,
+    .cycle-subscription .cycle-sources {
+      font: inherit;
+    }
+
+    .cycle-subscription .cycle-meta span {
       white-space: normal;
-      overflow-wrap: anywhere;
+    }
+
+    .subscription-reason,
+    .cycle-evidence {
+      color: var(--secondary);
+    }
+
+    .cycle-amount {
+      padding: 0;
+      border: none;
+      border-radius: 3px;
+      color: var(--text);
+      background: none;
+      font: inherit;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      cursor: help;
+    }
+
+    .cycle-amount:hover {
+      background: var(--button-hover);
+    }
+
+    .cycle-amount:focus-visible {
+      outline: 2px solid var(--meter-fill);
+      outline-offset: 1px;
+    }
+
+    .cycle-evidence {
+      position: absolute;
+      inset-inline: 8px;
+      z-index: 2;
+      box-sizing: border-box;
+      display: grid;
+      gap: 3px;
+      padding: 9px 11px;
+      overflow-y: auto;
+      border: 1px solid var(--separator);
+      border-radius: 8px;
+      background: var(--tray);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+      text-align: left;
+    }
+
+    .cycle-evidence > strong {
+      color: var(--text);
     }
 
     .cycle-meta {

@@ -4,6 +4,7 @@ import type {
   ProviderCatalog,
   ProviderDefinition,
   ProviderSnapshot,
+  UsageHistory,
 } from './types';
 
 export class ProviderCatalogIndex {
@@ -100,10 +101,14 @@ export class ProviderCatalogIndex {
   }
 }
 
+export function isKnownCost(value: number | null | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 export function usageSourceNote(
   catalog: ProviderCatalogIndex,
   snapshot: ProviderSnapshot,
-  usage = snapshot.usage,
+  usage: UsageHistory,
 ) {
   return (
     usage.last30Days?.modelBreakdown?.sourceNote ??

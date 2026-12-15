@@ -350,6 +350,7 @@ fn local_scan_failure_keeps_cached_history_and_live_limits() {
             tokens: 42,
             estimated_cost_usd: Some(0.5),
             estimated_limit_usd: None,
+            reference_limit_usd: None,
             quota_used_percent: None,
             subscription_estimate: None,
             cost_estimated: true,

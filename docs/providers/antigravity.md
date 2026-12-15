@@ -21,9 +21,9 @@ The native reader checks standard session `transcript.jsonl` files and matching 
 
 Native logs and pi do not share a universal request ID. When nearby observations cannot be distinguished by model and counters, pi is not added a second time and the affected estimates are marked partial. Both sets of metering evidence remain local.
 
-**今天／昨天／最近 30 天**按本地自然日汇总。**5 小时／每周 API 正价**仅使用观测到重置时间的 Gemini 窗口。第三方模型不并入 Gemini，Argon 仅在有共享池证据的时段计入。完整、正数的本机 API 正价除以同窗口的正数已用比例，得到整窗 API 价值估算。例如 `$25 ÷ 25% ≈ $100` 表示整窗价值，不是剩余金额。多设备或切换账号会造成偏差。已用 0%、缺失观测、金额为零、计价不全或无法排除重复时不外推；不用本周比例填补旧周。周用量明细和下方两池观测历史是两种不同记录。
+**今天／昨天／最近 30 天**按本地自然日汇总。**5 小时／每周 API 正价**使用观测到重置时间的 Gemini 窗口。第三方模型不并入 Gemini，Argon 仅在有共享池证据的时段计入。本机 API 正价除以同窗口的已用比例，得到整窗 API 价值估算。例如 `$25 ÷ 25% ≈ $100` 表示整窗价值，不是剩余金额。计量不完整时，单独标注额度参考，只计已知金额，不表示缺失请求免费。多设备、账号切换或记录缺失都会造成偏差。已用 0%、缺少本周期观测或没有正数金额时不外推；不用本周比例填补旧周。周用量明细和下方两池观测历史是两种不同记录。
 
-**Today / Yesterday / Last 30 Days** use local calendar dates. **5h / Weekly API Value** uses only Gemini windows with an observed reset. Third-party models stay separate; Argon counts only where shared-pool membership is evidenced. Divide a positive, fully priced local API value by the positive share used in that same window. For example, `$25 ÷ 25% ≈ $100` estimates the whole window, not its remaining balance. Other devices or account switches can skew it. Zero or missing observations, zero cost, partial pricing or unresolved overlap do not support extrapolation. Current percentages never fill gaps in earlier weeks. Weekly usage details are separate from the two pools' quota histories below.
+**Today / Yesterday / Last 30 Days** use local calendar dates. **5h / Weekly API Value** uses only Gemini windows with an observed reset. Third-party models stay separate; Argon counts only where shared-pool membership is evidenced. Divide the positive local API value by the positive share used in that same window. For example, `$25 ÷ 25% ≈ $100` estimates the whole window, not its remaining balance. Incomplete metering can yield a separately labelled reference from the priced subtotal; unpriced requests are not treated as free. Other devices, account switches or missing records can skew it. Zero or missing observations and zero cost do not support extrapolation. Current percentages never fill gaps in earlier weeks. Weekly usage details are separate from the two pools' quota histories below.
 
 ## 周配额历史 / Weekly quota history
 
@@ -52,6 +52,10 @@ When a fresh snapshot has usable quotas and none of its windows has passed its r
 后备仅在临时工作区和配置中执行只读 [`/usage`](https://antigravity.google/docs/cli/commands/usage/)，不发起模型轮次、不改写你的 Antigravity 设置。若 `agy --help` 列出 `--settings`，后备会显式传入临时设置文件；探测成功但未列出时，使用临时用户目录下的默认设置文件。探测失败则不执行 `/usage`。TokenLedger OMP 不直接读取登录凭据，也不会显示 `agy` 的原始诊断输出。
 
 The fallback runs the read-only [`/usage`](https://antigravity.google/docs/cli/commands/usage/) in a disposable workspace and profile, without a model turn or changes to your Antigravity settings. It passes the temporary settings file with `--settings` when `agy --help` lists the flag. If help succeeds without listing it, the fallback uses the default settings location under the disposable home. If the probe fails, it does not run `/usage`. TokenLedger OMP does not read sign-in credentials directly or show raw CLI diagnostics.
+
+若 Windows 用户目录里的 `.agents`、`AGENTS.md` 等使默认临时工作区不再隔离，应用会在 Windows 系统临时目录创建一个仅所有者和系统可访问的空工作区，结束后删除。临时配置和输出仍留在用户临时目录中。无需删除个人规则；如果两个位置都不适用，请使用下方的快照方式。
+
+If a parent of the default workspace contains `.agents`, `AGENTS.md`, or another project marker, the app creates a disposable empty workspace restricted to its owner and SYSTEM in the Windows system temp directory. The temporary profile and output stay in the user's temp directory. Keep your personal rules intact; use the snapshot option below if neither workspace is suitable.
 
 ## 设置快照 / Set up a snapshot
 

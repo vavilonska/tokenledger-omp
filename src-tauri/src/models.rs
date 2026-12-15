@@ -128,6 +128,15 @@ pub enum QuotaFormat {
     Count,
 }
 
+/// A matched slice of the week, open at start_ms and closed at the estimate's cutoff.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionInterval {
+    pub start_ms: i64,
+    pub start_percent: f64,
+    pub local_credits: f64,
+}
+
 /// Independent subscription estimate. Amounts here are credits, never API dollars.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +146,11 @@ pub struct SubscriptionEstimate {
     pub suspected_external_pp: Option<f64>,
     pub denominator_percent: Option<f64>,
     pub weekly_credits: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<SubscriptionInterval>,
+    /// Based on recorded charges and shared progress, not verified local attribution.
+    #[serde(default)]
+    pub reference: bool,
     pub pricing_complete: bool,
     pub coverage_complete: bool,
     pub hidden_reason: Option<String>,
@@ -151,6 +165,9 @@ pub struct UsagePeriod {
     pub estimated_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_limit_usd: Option<f64>,
+    /// Same-window ratio of recorded charges to observed usage, not an attributed limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_limit_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_used_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -827,14 +844,6 @@ pub struct NotificationPreferences {
     pub will_run_out: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum CostDisplay {
-    #[default]
-    ApiUsd,
-    CodexCredits,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -850,7 +859,6 @@ pub struct AppSettings {
     pub window_mode: WindowMode,
     pub menu_bar_style: MenuBarStyle,
     pub usage_display: UsageDisplay,
-    pub cost_display: CostDisplay,
     pub reset_display: ResetDisplay,
     pub time_format: TimeFormatPreference,
     pub always_show_pacing: bool,
@@ -881,7 +889,6 @@ impl Default for AppSettings {
             window_mode: WindowMode::Popup,
             menu_bar_style: MenuBarStyle::Text,
             usage_display: UsageDisplay::Left,
-            cost_display: CostDisplay::ApiUsd,
             reset_display: ResetDisplay::Countdown,
             time_format: TimeFormatPreference::System,
             always_show_pacing: false,
@@ -950,6 +957,22 @@ mod tests {
         assert_eq!(settings.window_mode, WindowMode::Popup);
         assert!(!settings.reduce_animations);
         assert_eq!(settings.language, LanguagePreference::System);
+    }
+
+    #[test]
+    fn retired_cost_mode_does_not_reset_existing_preferences() {
+        for old in ["apiUsd", "codexCredits"] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "costDisplay": old, "showTotalSpend": false, "reduceAnimations": true
+            }))
+            .unwrap();
+            assert!(!settings.show_total_spend);
+            assert!(settings.reduce_animations);
+            assert!(serde_json::to_value(settings)
+                .unwrap()
+                .get("costDisplay")
+                .is_none());
+        }
     }
 
     #[test]

@@ -4,11 +4,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::{models::SubscriptionEstimate, providers::omp_usage::QuotaCycleAnchor};
+use crate::{
+    models::{SubscriptionEstimate, SubscriptionInterval},
+    providers::omp_usage::QuotaCycleAnchor,
+};
 
 mod coverage;
+mod history;
 mod journal;
 pub(super) use coverage::wham_loss;
+pub(super) use history::project_history;
 pub(crate) use journal::initialize;
 #[cfg(test)]
 pub(super) use journal::observe;
@@ -79,6 +84,10 @@ pub(super) struct Assessment {
     pub cutoff: i64,
     pub external: Option<f64>,
     pub reason: Option<&'static str>,
+    pub interval_start: Option<Point>,
+    /// Only for a recorded-usage estimate. Each increase needs a distinct
+    /// interval with a settled charge, not merely a still-open request.
+    pub reference_steps: Vec<(i64, i64)>,
 }
 
 pub(super) fn project(
@@ -88,6 +97,7 @@ pub(super) fn project(
     assessment: Option<&Assessment>,
     cutoff: i64,
     boundary_conflict: bool,
+    interval_cost: Option<f64>,
 ) -> SubscriptionEstimate {
     let c = cost.map(|usd| usd * 25.0).filter(|c| c.is_finite());
     let coverage_reason = if boundary_conflict {
@@ -104,36 +114,66 @@ pub(super) fn project(
             && p.is_some_and(|p| *e <= p && p <= 100.0)
     });
     let denominator = p.zip(external).map(|(used, e)| used - e);
-    let reason = if !pricing_complete {
+    // A mid-week baseline gives no evidence about the external share of the
+    // full week. Keep both attribution fields empty; only the slice is priced.
+    let reference = assessment.is_some_and(|state| !state.reference_steps.is_empty());
+    let start = assessment
+        .and_then(|state| state.interval_start)
+        .filter(|_| coverage_reason.is_none());
+    let interval = start
+        .zip(interval_cost)
+        .map(|(start, cost)| SubscriptionInterval {
+            start_ms: start.at_ms,
+            start_percent: start.percent,
+            local_credits: cost * 25.0,
+        });
+    let (amount, progress) = match &interval {
+        Some(slice) => (
+            Some(slice.local_credits),
+            p.map(|p| p - slice.start_percent),
+        ),
+        None => (c, denominator),
+    };
+    // pricing_complete describes the cumulative subtotal shown on the row.
+    // An unpriced request before the slice cannot make the slice partial.
+    let priced = if start.is_some() && !reference {
+        interval.is_some()
+    } else {
+        pricing_complete
+    };
+    let reason = if !priced {
         Some("incompletePricing")
     } else if let Some(reason) = coverage_reason {
         Some(reason)
-    } else if external.is_none() {
+    } else if external.is_none() && interval.is_none() {
         Some("incompleteCoverage")
-    } else if !c.is_some_and(|amount| amount > 0.0) {
+    } else if !amount.is_some_and(|a| a.is_finite() && a > 0.0) {
         Some("noUsage")
-    } else if !denominator.is_some_and(|d| d >= 5.0) {
+    } else if !progress.is_some_and(|d| d >= 5.0) {
         Some("lowDenominator")
     } else {
         None
     };
+    let weekly_credits = amount
+        .zip(progress)
+        .filter(|_| reason.is_none())
+        .map(|(amount, d)| amount * (100.0 / d))
+        .filter(|q| q.is_finite());
     SubscriptionEstimate {
         local_credits: c,
         shared_used_percent: p,
         suspected_external_pp: external,
         denominator_percent: denominator,
-        weekly_credits: c
-            .zip(denominator)
-            .filter(|_| reason.is_none())
-            .map(|(c, d)| c * (100.0 / d))
-            .filter(|q| q.is_finite()),
+        weekly_credits,
+        coverage_complete: !reference && (external.is_some() || interval.is_some()),
+        reference: reference && weekly_credits.is_some(),
+        interval: interval.filter(|_| weekly_credits.is_some()),
         pricing_complete,
-        coverage_complete: external.is_some(),
         hidden_reason: reason.map(str::to_owned),
         algorithm_version: (if SHADOW {
-            "silent-v1-shadow"
+            "silent-v3-shadow"
         } else {
-            "silent-v1"
+            "silent-v3"
         })
         .to_owned(),
         cutoff_ms: assessment.map_or(cutoff, |s| s.cutoff.min(cutoff)),

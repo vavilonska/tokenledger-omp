@@ -48,6 +48,9 @@ pub(crate) struct ClaudeRateLimit {
 pub struct CycleRecovery {
     pub baseline_tokens: u64,
     pub covered_until: chrono::DateTime<chrono::Utc>,
+    // Legacy scans could advance covered_until without a new quota reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cutoff_is_quota_observation: bool,
     pub boundary_conflict: bool,
     #[serde(default)]
     pub baseline_excludes_omp_image_usage: bool,
@@ -1025,6 +1028,7 @@ impl Storage {
                         ))?,
                         boundary_conflict: false,
                         baseline_excludes_omp_image_usage: false,
+                        cutoff_is_quota_observation: false,
                     },
                 };
                 Ok(StoredResetCycle {
@@ -1498,6 +1502,7 @@ mod tests {
                     tokens: 42,
                     estimated_cost_usd: Some(0.12),
                     estimated_limit_usd: None,
+                    reference_limit_usd: None,
                     quota_used_percent: None,
                     subscription_estimate: None,
                     cost_estimated: true,
@@ -1552,6 +1557,7 @@ mod tests {
                 tokens: 12,
                 estimated_cost_usd: Some(1.5),
                 estimated_limit_usd: Some(7.5),
+                reference_limit_usd: None,
                 quota_used_percent: Some(20.0),
                 subscription_estimate: None,
                 cost_estimated: true,
@@ -1581,6 +1587,7 @@ mod tests {
             recovery: CycleRecovery {
                 baseline_tokens: cycle.usage.tokens,
                 covered_until: cycle.started_at,
+                cutoff_is_quota_observation: false,
                 boundary_conflict: false,
                 baseline_excludes_omp_image_usage: true,
             },

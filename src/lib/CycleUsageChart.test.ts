@@ -199,7 +199,7 @@ describe('actual reset cycle charts', () => {
     expect(screen.getAllByRole('button', { name: 'Show cycle model usage' })).toHaveLength(14);
   });
 
-  it('keeps observed percentage and token totals unchanged when pricing display switches', async () => {
+  it('keeps observed percentage and tokens unchanged when subscription prices differ', async () => {
     const cycles = [cycle(2, 12.75, 9_876_543)];
     const props = {
       title: 'Weekly API Value',
@@ -213,8 +213,14 @@ describe('actual reset cycle charts', () => {
     const quota = within(quotaChart()).getByRole('button').getAttribute('aria-label');
     const tokens = within(tokenChart()).getByRole('button').getAttribute('title');
     expect(screen.getByText('$3.00 used')).toBeVisible();
-    await rerender({ ...props, credits: true });
-    expect(screen.getByText('75 cr used')).toBeVisible();
+    await rerender({
+      ...props,
+      title: 'Weekly plan equiv.',
+      cycles: [{ ...cycles[0], usage: { ...cycles[0].usage, estimatedCostUsd: 1.5 } }],
+      credits: true,
+    });
+    expect(screen.getByText('$1.50 used')).toBeVisible();
+    expect(screen.queryByText('quota unavailable')).not.toBeInTheDocument();
     expect(within(quotaChart()).getByRole('button')).toHaveAccessibleName(quota!);
     expect(within(tokenChart()).getByRole('button')).toHaveAttribute('title', tokens);
   });

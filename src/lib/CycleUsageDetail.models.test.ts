@@ -56,7 +56,7 @@ const cycle: ResetCycleUsage = {
 
 function show(cycles = [cycle], credits = false) {
   return render(CycleUsageDetail, {
-    title: 'Weekly API Value',
+    title: credits ? 'Weekly plan equiv.' : 'Weekly API Value',
     cycles,
     credits,
     top: 80,
@@ -90,13 +90,13 @@ describe('cycle token and cost model disclosure', () => {
       const mainCells = within(rows[0]).getAllByRole('cell');
       expect(mainCells[0]).toHaveTextContent('7,000');
       expect(mainCells[0]).toHaveTextContent('70%');
-      expect(mainCells[1]).toHaveTextContent(credits ? '2,475 cr' : '$99.00');
+      expect(mainCells[1]).toHaveTextContent('$99.00');
       expect(mainCells[1]).toHaveTextContent('99%');
       expect(mainCells[2]).toHaveTextContent('1,234');
       const foldedCells = within(rows[1]).getAllByRole('cell');
       expect(foldedCells[0]).toHaveTextContent('1,500');
       expect(foldedCells[0]).toHaveTextContent('15%');
-      expect(foldedCells[1]).toHaveTextContent(credits ? '25 cr' : '$1.00');
+      expect(foldedCells[1]).toHaveTextContent('$1.00');
       expect(foldedCells[1]).toHaveTextContent('1%');
       expect(foldedCells[2]).toHaveTextContent('17');
       expect(within(rows[2]).getAllByRole('cell').at(-1)).toHaveTextContent('0');
@@ -105,7 +105,9 @@ describe('cycle token and cost model disclosure', () => {
       expect(within(detail).getAllByRole('columnheader')).toHaveLength(4);
       expect(within(rows[0]).getAllByRole('cell')[1].querySelector('[title]')).toHaveAttribute(
         'title',
-        expect.stringContaining(credits ? '2,475 cr' : '$99.00'),
+        expect.stringContaining(
+          credits ? '$99.00 · Subscription equivalent' : '$99.00 · API list price',
+        ),
       );
       expect(within(rows[2]).getAllByRole('cell')[1]).toHaveTextContent(/^—\s*—$/);
       expect(within(rows[2]).getByTitle('Model cost is unknown.')).toHaveTextContent('—');
@@ -240,11 +242,13 @@ describe('cycle token and cost model disclosure', () => {
       await fireEvent.focus(screen.getByRole('button', { name: 'Show cycle model usage' }));
       const cells = within(screen.getAllByRole('row')[1]).getAllByRole('cell');
       expect(cells[0]).toHaveTextContent('10%');
-      expect(cells[1]).toHaveTextContent(credits ? '0.25 cr' : '$0.13');
+      expect(cells[1]).toHaveTextContent(credits ? '$0.01' : '$0.13');
       expect(cells[1]).toHaveTextContent(credits ? '5%' : '25%');
       expect(cells[1].querySelector('[title]')).toHaveAttribute(
         'title',
-        expect.stringContaining(credits ? '0.25 cr' : '$0.13'),
+        expect.stringContaining(
+          credits ? '$0.01 · Subscription equivalent' : '$0.13 · API list price',
+        ),
       );
     },
   );

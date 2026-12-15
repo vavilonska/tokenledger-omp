@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { SvelteDate } from 'svelte/reactivity';
   import { formatMetricNumber } from './metricFormat';
+  import { isKnownCost } from './metrics';
   import { resolvedLanguage } from './localization';
   import type { DailyUsage } from './types';
 
@@ -41,6 +42,13 @@
 
   function compact(value: number) {
     return formatMetricNumber(value, 'count', 'row');
+  }
+
+  function dayReading(point: DailyUsage) {
+    const tokens = `${compact(point.tokens)} tokens`;
+    if (!isKnownCost(point.estimatedCostUsd)) return tokens;
+    const amount = formatMetricNumber(point.estimatedCostUsd, 'dollars', 'row');
+    return `${amount}${point.estimateComplete ? '' : ' partial'} · ${tokens}`;
   }
 
   function dayLabel(value: string) {
@@ -86,18 +94,19 @@
         {#each points as point (point.date)}
           <span
             style={`height: ${Math.max(point.tokens > 0 ? 18 : 2, (point.tokens / max) * 100)}%`}
-            title={`${point.date}: ${compact(point.tokens)} tokens`}
+            title={`${point.date}: ${dayReading(point)}`}
           ></span>
         {/each}
       </div>
       {#if detailVisible}
         <aside class="trend-detail" onmouseenter={revealDetail} onmouseleave={concealDetail}>
           <header>
-            <strong>Usage Trend</strong><span>
-              {hoveredDate
-                ? `${dayLabel(highlightedPoint.date)} · ${compact(highlightedPoint.tokens)} tokens`
-                : `peak ${compact(peak.tokens)} tokens`}
-            </span>
+            {#if hoveredDate}
+              <strong>{dayLabel(highlightedPoint.date)}</strong>
+              <span>{dayReading(highlightedPoint)}</span>
+            {:else}
+              <strong>Usage Trend</strong><span>peak {compact(peak.tokens)} tokens</span>
+            {/if}
           </header>
           <div
             class="trend-detail__bars"
@@ -232,7 +241,7 @@
       color: var(--secondary);
       font-size: 11px;
       font-variant-numeric: tabular-nums;
-      white-space: nowrap;
+      text-align: right;
     }
 
     .trend-detail__bars {

@@ -95,14 +95,14 @@ pub(crate) fn definition() -> ProviderDefinition {
             MetricDefinition::trend("codex.trend"),
             MetricDefinition::usage(
                 "codex.sessionCycle",
-                "5h API Value",
+                "5h plan equiv.",
                 UsagePeriodSelection::SessionCycle,
                 MetricSection::OnDemand,
                 "5$",
             ),
             MetricDefinition::usage(
                 "codex.weeklyCycle",
-                "Weekly API Value",
+                "Weekly plan equiv.",
                 UsagePeriodSelection::WeeklyCycle,
                 MetricSection::OnDemand,
                 "W$",

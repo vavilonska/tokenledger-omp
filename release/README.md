@@ -22,7 +22,7 @@
 - 读取 OMP 会话 JSONL，通过同一 Codex OAuth 账号校验后合并用量；账号不匹配时跳过。明细保留 **Oh My Pi** 来源。
 - 保留 5 小时／周周期用量、服务端观察到的重置时间、历史周周期，以及折叠模型的来源明细。
 - 在独立 SQLite 的 `local_usage_events` 薄账本中留存已采集用量；归档、移动、截断或删除对话后不再丢失，重复扫描不重复计数。不保存对话正文或凭据，展示时间窗口保持不变。
-- **API USD** 与 **Codex credits** 使用独立估算和缓存，不能视为同一账单。
+- Codex 用量统一按订阅 credits 折算美元；悬停周详情中的金额或用键盘聚焦它可查看依据。按本机记录估算的整周额度可能受共享账号其他设备影响，并非官方余额。
 - 周额度金额根据可用本地用量和服务端额度占比估算。缺失日志、未知模型、未记录的云端活动影响完整性；估算不是官方余额或实际扣费。
 - 保留其他提供商、托盘／浮动窗口、主题、用量历史和设置功能。详见 [Codex 提供商文档](../docs/providers/codex.md)。
 
@@ -84,7 +84,7 @@ It does not migrate or share other TokenLedger/OpenQuota installations' data, ca
 - Reads OMP session JSONL and merges usage only after matching the Codex OAuth account. Mismatched accounts are skipped; breakdowns retain **Oh My Pi** source labels.
 - Preserves five-hour/weekly usage, server-observed reset times, historical weekly cycles and source labels inside folded model groups.
 - Retains observed usage in the independent SQLite `local_usage_events` ledger. Archiving, moving, truncating or deleting conversations does not erase collected usage, and repeat scans do not double-count it. Conversation text and credentials are not stored; rolling display windows are unchanged.
-- **API USD** and **Codex credits** have separate estimates and caches; they are not interchangeable bills.
+- Codex shows subscription credits in equivalent USD. Hover or focus the weekly detail amount for the calculation. Estimates based on local records can be affected by other devices on the shared account and are not official balances.
 - Weekly monetary capacity is estimated from available local usage and the server quota percentage. Missing logs, unknown models and unrecorded cloud activity affect completeness. Estimates are not official balances or actual charges.
 - Retains other providers, tray/floating modes, themes, history and settings. See the [Codex provider guide](../docs/providers/codex.md).
 
