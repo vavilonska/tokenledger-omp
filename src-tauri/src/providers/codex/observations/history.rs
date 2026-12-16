@@ -1,19 +1,46 @@
 //! Closed-cycle ratios do not attribute activity. Check the receipts independently
 //! of strict coverage, including for sealed weeks outside the replay suffix.
-use super::{equal_percent, WEEK};
+use super::{equal_percent, PERCENT_WOBBLE_PP, WEEK};
+use crate::models::UsagePeriod;
 use crate::storage::{StorageError, StoredResetCycle};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 
+/// Historical closed cycles can carry up to 5 minutes of pre-0.5.23 anchor
+/// clustering drift (ANCHOR_CLUSTER_SECONDS), bounded strictly by `w.end`.
+const HISTORY_JITTER_MS: u64 = 5 * 60 * 1000;
+
 // The journal is append-only. Cache both verdicts, never the amount. A late
 // reading can contradict any overlapping week, not just its own reset key.
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_history_checks')",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_version: bool = exists
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('quota_history_checks') WHERE name='rules_version')",
+            [],
+            |r| r.get(0),
+        )?;
+    if exists && !has_version {
+        // One-time migration from pre-fix strict rules: rebuild historical checks
+        // and prune legacy archived-session vetoes and zero-change wham gaps.
+        db.execute_batch(
+            "DROP TABLE IF EXISTS quota_history_checks;
+             DELETE FROM quota_vetoes WHERE source='omp_history' AND (first_ms=1 OR last_ms-first_ms>86400000);
+             DELETE FROM quota_gaps WHERE source='wham' AND first_used IS NOT NULL AND last_used IS NOT NULL AND abs(first_used-last_used)<=1e-9;
+             DELETE FROM quota_steps;",
+        )?;
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS quota_history_checks (
             identity_key TEXT NOT NULL, reset_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
             cutoff_ms INTEGER NOT NULL, used_percent REAL NOT NULL, legacy INTEGER NOT NULL,
-            valid INTEGER NOT NULL, PRIMARY KEY(identity_key,reset_ms)
+            valid INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 2,
+            PRIMARY KEY(identity_key,reset_ms)
          ) WITHOUT ROWID;
          CREATE TRIGGER IF NOT EXISTS quota_history_changed AFTER INSERT ON quota_observations BEGIN
             DELETE FROM quota_history_checks WHERE identity_key=NEW.identity_key
@@ -50,7 +77,7 @@ fn candidate(
         || end > now
         || cycle.started_at.timestamp_millis() != reset - WEEK
         || cutoff <= reset - WEEK
-        || cutoff >= end.timestamp_millis().min(reset)
+        || cutoff > end.timestamp_millis().min(reset)
         || estimate.weekly_credits.is_some()
         || !(5.0..=100.0).contains(&percent)
         || !equal_percent(period.quota_used_percent?, percent)
@@ -75,26 +102,70 @@ fn candidate(
     ))
 }
 
+fn open_partial_reference(row: &StoredResetCycle) -> Option<f64> {
+    let cycle = &row.cycle;
+    let period = &cycle.usage;
+    let estimate = period.subscription_estimate.as_ref()?;
+    if cycle.ended_at.is_some()
+        || estimate.pricing_complete
+        || estimate.weekly_credits.is_some()
+        || row.recovery.boundary_conflict
+        || estimate.hidden_reason.as_deref() == Some("conflict")
+    {
+        return None;
+    }
+    let percent = estimate.shared_used_percent?;
+    let usd = estimate.local_credits? / 25.;
+    let billed = period.estimated_cost_usd?;
+    if !(5.0..=100.0).contains(&percent)
+        || !usd.is_finite()
+        || usd <= 0.
+        || !billed.is_finite()
+        || (usd - billed).abs() > usd * 1e-9
+    {
+        return None;
+    }
+    let amount = usd * (100. / percent);
+    amount.is_finite().then_some(amount)
+}
+
 struct Check<'a> {
     window: Window,
     amount: f64,
-    output: &'a mut Option<f64>,
+    usage: &'a mut UsagePeriod,
     previous: Option<(i64, f64)>,
     witnessed: bool,
     conflict: bool,
 }
 
 impl Check<'_> {
+    fn apply(self, valid: bool) {
+        self.usage.reference_limit_usd = valid.then_some(self.amount);
+        if valid {
+            if let Some(estimate) = self.usage.subscription_estimate.as_mut() {
+                if estimate.hidden_reason.as_deref() == Some("conflict") {
+                    estimate.hidden_reason = Some(
+                        if estimate.pricing_complete {
+                            "incompleteCoverage"
+                        } else {
+                            "incompletePricing"
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     fn read(&mut self, reset: i64, at: i64, generation: i64, percent: f64, source: &str) {
         let w = self.window;
-        // OMP's whole-second deadlines sometimes alternate between adjacent
-        // seconds. Such a sample can veto a trace, never supply its denominator.
-        let exact = generation == reset;
-        if at >= w.end
-            || (!exact && (source != "omp_history" || generation.abs_diff(reset) > 1000))
-            || self
-                .previous
-                .is_some_and(|(t, p)| (at == t || percent < p) && !equal_percent(p, percent))
+        let in_cluster = generation.abs_diff(reset) <= HISTORY_JITTER_MS;
+        if (at >= w.end && generation == reset)
+            || !in_cluster
+            || self.previous.is_some_and(|(t, p)| {
+                (at == t && (p - percent).abs() > PERCENT_WOBBLE_PP)
+                    || (p - percent > PERCENT_WOBBLE_PP)
+            })
             || (percent == 100. && at < w.cutoff)
             || (w.percent == 100. && at >= w.cutoff && percent != 100.)
         {
@@ -103,8 +174,8 @@ impl Check<'_> {
         self.previous = Some((at, percent));
         // A pre-journal exhaustion can precede the first retained 100%.
         // Require a corroborating plateau and keep the earlier billing cut.
-        self.witnessed |= exact
-            && matches!(source, "wham" | "omp_history")
+        self.witnessed |= in_cluster
+            && matches!(source, "wham" | "omp_history" | "codex_jsonl")
             && (at == w.cutoff || (w.legacy && at > w.cutoff))
             && equal_percent(w.percent, percent);
     }
@@ -119,7 +190,10 @@ pub(in crate::providers::codex) fn project_history<'a>(
 ) -> Result<(), StorageError> {
     let mut pending = BTreeMap::new();
     for row in credits {
-        row.cycle.usage.reference_limit_usd = None;
+        row.cycle.usage.reference_limit_usd = open_partial_reference(row);
+        if row.cycle.usage.reference_limit_usd.is_some() {
+            continue;
+        }
         let reset = row.cycle.scheduled_reset_at.timestamp_millis();
         if let Some((window, amount)) = candidate(row, now, legacy.get(&reset).copied()) {
             pending.insert(
@@ -127,7 +201,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
                 Check {
                     window,
                     amount,
-                    output: &mut row.cycle.usage.reference_limit_usd,
+                    usage: &mut row.cycle.usage,
                     previous: None,
                     witnessed: false,
                     conflict: false,
@@ -153,7 +227,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
         };
         if pending.get(&reset).is_some_and(|c| c.window == window) {
             let c = pending.remove(&reset).expect("matched generation");
-            *c.output = r.get::<_, bool>(5)?.then_some(c.amount);
+            c.apply(r.get(5)?);
         }
     }
     if pending.is_empty() {
@@ -188,12 +262,15 @@ pub(in crate::providers::codex) fn project_history<'a>(
             );
         }
     }
-    let mut save =
-        db.prepare("INSERT OR REPLACE INTO quota_history_checks VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+    let mut save = db.prepare(
+        "INSERT OR REPLACE INTO quota_history_checks
+         (identity_key,reset_ms,end_ms,cutoff_ms,used_percent,legacy,valid,rules_version)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,2)",
+    )?;
     for (reset, c) in pending {
         let w = c.window;
         let valid = c.witnessed && !c.conflict;
-        *c.output = valid.then_some(c.amount);
+        c.apply(valid);
         save.execute(params![
             id, reset, w.end, w.cutoff, w.percent, w.legacy, valid
         ])?;

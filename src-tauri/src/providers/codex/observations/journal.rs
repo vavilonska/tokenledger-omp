@@ -272,10 +272,14 @@ fn replay(
     // Resume with the high-water state immediately before the dirty suffix.
     let seed = db.query_row("SELECT b,high FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND b<?3 ORDER BY b DESC LIMIT 1",
         params![id, reset, from], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,f64>(1)?))).optional()?;
+    let resets_json =
+        serde_json::to_string(&window.resets).unwrap_or_else(|_| format!("[{reset}]"));
     let mut stmt = db.prepare(
-        "SELECT event_ms,used_percent,source FROM quota_observations WHERE identity_key=?1 AND reset_ms=?2 AND event_ms>=?3
-         ORDER BY event_ms")?;
-    let mut rows = stmt.query(params![id, reset, seed.map_or(0, |s| s.0)])?;
+        "SELECT event_ms,used_percent,source FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2)) AND event_ms>=?3
+         ORDER BY event_ms",
+    )?;
+    let mut rows = stmt.query(params![id, resets_json, seed.map_or(0, |s| s.0)])?;
     let mut points: Vec<Reading> = Vec::new();
     while let Some(row) = rows.next()? {
         let at = row.get(0)?;
@@ -286,7 +290,7 @@ fn replay(
             _ => 4,
         };
         if let Some(last) = points.last_mut().filter(|r| r.at == at) {
-            last.conflict |= !equal_percent(last.value, value);
+            last.conflict |= (last.value - value).abs() > PERCENT_WOBBLE_PP;
             if sources == 1 {
                 last.value = value;
             }
@@ -334,8 +338,11 @@ fn replay(
 
 struct Window {
     reset: i64,
+    resets: Vec<i64>,
     first: i64,
     last: i64,
+    any_first: i64,
+    any_last: i64,
     initial: f64,
     used: f64,
     exhausted: Option<i64>,
@@ -344,61 +351,142 @@ struct Window {
     conflicted: bool,
 }
 
+fn resets_json(window: &Window) -> String {
+    serde_json::to_string(&window.resets).unwrap_or_else(|_| format!("[{}]", window.reset))
+}
+
 fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window>> {
     // A log can establish a historical boundary or earlier exhaustion, never
-    // replace the server endpoints used for attribution.
+    // replace the server endpoints used for attribution. Cluster small reset
+    // deadline jitter (e.g. 1s-5s from whole-second server/OMP rounding) into
+    // one logical cycle rather than treating it as a rival conflicting week.
     let mut stmt = db.prepare(
         "SELECT w.reset_ms,w.first_ms,w.last_ms,w.first_used,w.last_used,min(o.exhausted_ms),w.source='wham',
-         min(CASE WHEN o.source<>'codex_jsonl' THEN o.first_ms END)<max(CASE WHEN o.source<>'codex_jsonl' THEN o.last_ms END),
-         EXISTS(SELECT 1 FROM quota_windows other WHERE other.identity_key=w.identity_key AND other.reset_ms<>w.reset_ms
-           AND other.reset_ms>w.first_ms AND other.reset_ms<=w.last_ms+604800000
-           AND other.first_ms<=w.last_ms AND other.last_ms>=w.first_ms AND EXISTS(
-             SELECT 1 FROM quota_observations p WHERE p.identity_key=w.identity_key AND p.reset_ms=other.reset_ms
-               AND p.event_ms BETWEEN w.first_ms AND w.last_ms))
+         min(CASE WHEN o.source<>'codex_jsonl' THEN o.first_ms END),
+         max(CASE WHEN o.source<>'codex_jsonl' THEN o.last_ms END)
          FROM quota_windows w JOIN quota_windows o USING(identity_key,reset_ms)
          WHERE w.identity_key=?1 AND w.reset_ms>=?2 AND (w.source='wham' OR (w.source='omp_history' AND NOT EXISTS(
          SELECT 1 FROM quota_windows s WHERE s.identity_key=w.identity_key AND s.reset_ms=w.reset_ms AND s.source='wham')))
          GROUP BY w.reset_ms ORDER BY w.first_ms,w.reset_ms")?;
     let rows = stmt.query_map(params![id, floor + WEEK], |r| {
+        let reset: i64 = r.get(0)?;
+        let first: i64 = r.get(1)?;
+        let last: i64 = r.get(2)?;
+        let any_first = r.get::<_, Option<i64>>(7)?.unwrap_or(first);
+        let any_last = r.get::<_, Option<i64>>(8)?.unwrap_or(last);
         Ok(Window {
-            reset: r.get(0)?,
-            first: r.get(1)?,
-            last: r.get(2)?,
+            reset,
+            resets: vec![reset],
+            first,
+            last,
+            any_first,
+            any_last,
             initial: r.get(3)?,
             used: r.get(4)?,
             exhausted: r.get(5)?,
             server: r.get(6)?,
-            confirmed: r.get(7)?,
-            conflicted: r.get(8)?,
+            confirmed: any_first < any_last,
+            conflicted: false,
         })
     })?;
-    let mut windows = rows.collect::<Result<Vec<_>, _>>()?;
-    // A late lower reading can disprove an old 100% timestamp. The raw
-    // observation remains, but only the final uncontested plateau can cap C.
-    let mut trusted=db.prepare(
-        "SELECT min(p.event_ms) FROM quota_observations p WHERE p.identity_key=?1 AND p.reset_ms=?2 AND p.used_percent=100
-         AND NOT EXISTS(SELECT 1 FROM quota_observations q WHERE q.identity_key=p.identity_key AND q.reset_ms=p.reset_ms
-             AND q.event_ms>=p.event_ms AND q.used_percent<100)")?;
+    let raw = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut windows: Vec<Window> = Vec::with_capacity(raw.len());
+    for w in raw {
+        if let Some(cluster) = windows.iter_mut().rev().find(|c| {
+            c.reset.abs_diff(w.reset) <= RESET_JITTER_MS as u64
+                && !(w.first > c.last
+                    && ((c.used >= 100.0 && w.initial < 100.0)
+                        || (w.initial == 0.0 && c.used >= 5.0)))
+        }) {
+            if !cluster.resets.contains(&w.reset) {
+                cluster.resets.push(w.reset);
+                cluster.resets.sort_unstable();
+            }
+            if w.server && !cluster.server {
+                cluster.reset = w.reset;
+                cluster.server = true;
+                cluster.first = w.first;
+                cluster.last = w.last;
+                cluster.initial = w.initial;
+                cluster.used = w.used;
+            } else if w.server == cluster.server {
+                if w.first < cluster.first {
+                    cluster.first = w.first;
+                    cluster.initial = w.initial;
+                }
+                if w.last > cluster.last || (w.last == cluster.last && w.used > cluster.used) {
+                    cluster.last = w.last;
+                    cluster.used = w.used;
+                }
+            }
+            cluster.any_first = cluster.any_first.min(w.any_first);
+            cluster.any_last = cluster.any_last.max(w.any_last);
+            cluster.confirmed = cluster.any_first < cluster.any_last;
+            cluster.exhausted = cluster.exhausted.into_iter().chain(w.exhausted).min();
+        } else {
+            windows.push(w);
+        }
+    }
+    windows.sort_by_key(|w| (w.first, w.reset));
+    // Check only genuinely distinct non-jitter generations overlapping [first, last].
+    let mut overlap = db.prepare(
+        "SELECT EXISTS(
+           SELECT 1 FROM quota_observations p
+           WHERE p.identity_key=?1
+             AND p.event_ms BETWEEN ?2 AND ?3
+             AND p.reset_ms>?2 AND p.reset_ms<=?3+604800000
+             AND abs(p.reset_ms-?4)>?5
+             AND p.reset_ms NOT IN (SELECT value FROM json_each(?6))
+         )",
+    )?;
+    // A late significantly lower reading can disprove an old 100% timestamp.
+    // The raw observation remains, but only the final uncontested plateau can cap C.
+    let mut trusted = db.prepare(
+        "SELECT min(p.event_ms) FROM quota_observations p
+         WHERE p.identity_key=?1 AND p.reset_ms IN (SELECT value FROM json_each(?2)) AND p.used_percent=100
+         AND NOT EXISTS(SELECT 1 FROM quota_observations q
+           WHERE q.identity_key=p.identity_key AND q.reset_ms IN (SELECT value FROM json_each(?2))
+             AND q.event_ms>=p.event_ms AND q.used_percent<100)",
+    )?;
+    let mut major_drop = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM quota_observations q
+         WHERE q.identity_key=?1 AND q.reset_ms IN (SELECT value FROM json_each(?2))
+           AND q.event_ms>=?3 AND q.used_percent<?4)",
+    )?;
     for w in &mut windows {
+        let json = resets_json(w);
+        w.conflicted = overlap.query_row(
+            params![id, w.first, w.last, w.reset, RESET_JITTER_MS, json],
+            |r| r.get(0),
+        )?;
         if let Some(raw) = w.exhausted {
-            w.exhausted = trusted.query_row(params![id, w.reset], |r| r.get(0))?;
-            w.conflicted |= w.exhausted != Some(raw);
+            w.exhausted = trusted.query_row(params![id, json], |r| r.get(0))?;
+            if w.exhausted != Some(raw) {
+                let severe: bool = major_drop
+                    .query_row(params![id, json, raw, 100.0 - PERCENT_WOBBLE_PP], |r| {
+                        r.get(0)
+                    })?;
+                w.conflicted |= severe;
+            }
         }
     }
     // Resolve by event order, not by deadline order. In A -> B -> A the
     // returning A cannot extend an earlier cycle or erase a confirmed B.
-    let mut prior=db.prepare(
+    let mut prior = db.prepare(
         "SELECT event_ms,used_percent FROM quota_observations
-         WHERE identity_key=?1 AND reset_ms=?2 AND source=?3 AND event_ms<?4 ORDER BY event_ms DESC LIMIT 1")?;
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2))
+           AND source=?3 AND event_ms<?4 ORDER BY event_ms DESC LIMIT 1",
+    )?;
     let mut accepted: Vec<Window> = Vec::new();
     for mut w in windows {
         let start = w.reset - WEEK;
         if let Some(prev) = accepted.last_mut().filter(|p| start < p.reset) {
+            let prev_resets = resets_json(prev);
             let before = prior
                 .query_row(
                     params![
                         id,
-                        prev.reset,
+                        prev_resets,
                         if prev.server { "wham" } else { "omp_history" },
                         w.first
                     ],
@@ -451,10 +539,11 @@ fn interval_start(
     // Move the whole baseline forward to the next settled server reading.
     let mut stmt = db.prepare(
         "SELECT event_ms,used_percent FROM quota_observations
-         WHERE identity_key=?1 AND reset_ms=?2 AND source='wham'
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2)) AND source='wham'
            AND event_ms>=?3 AND event_ms<?4 ORDER BY event_ms",
     )?;
-    let mut rows = stmt.query(params![id, w.reset, after, cutoff])?;
+    let json = resets_json(w);
+    let mut rows = stmt.query(params![id, json, after, cutoff])?;
     while let Some(row) = rows.next()? {
         let at_ms = row.get(0)?;
         let percent: f64 = row.get(1)?;
@@ -472,67 +561,59 @@ fn interval_start(
     Ok(None)
 }
 
-// The local trace can be too incomplete to establish *absence* of activity
-// (e.g. old open turns). A measured zero plus matching account observations
-// still supports a different question: what would a week cost at the ratio
-// of recorded charges to shared progress? Never infer an external deduction.
-fn recorded_usage(db: &Connection, id: &str, w: &Window) -> rusqlite::Result<Option<Assessment>> {
+// When strict continuous coverage cannot prove exclusive local attribution
+// (e.g. sleep gaps, stale open turns, exhaustion, or uncalibrated bumps),
+// fall back to a clearly labelled local-records estimate whenever we have
+// real server readings and either an early-cycle baseline (<= 5%), exhaustion,
+// or a closed week without major quota contradictions.
+fn local_records_reference(
+    db: &Connection,
+    id: &str,
+    w: &Window,
+    cutoff: i64,
+) -> rusqlite::Result<Option<Assessment>> {
     let mut stmt = db.prepare(
         "SELECT event_ms,used_percent,source FROM quota_observations
-         WHERE identity_key=?1 AND reset_ms=?2 AND event_ms BETWEEN ?3 AND ?4
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2))
+           AND event_ms BETWEEN ?3 AND ?4
          ORDER BY event_ms",
     )?;
-    let mut rows = stmt.query(params![id, w.reset, w.reset - WEEK, w.last])?;
-    let mut start = None;
-    let mut steps = Vec::new();
-    let mut previous = None;
-    let mut omp_at = None;
-    let mut server_at = None;
-    let mut corroborated = false;
+    let json = resets_json(w);
+    let mut rows = stmt.query(params![id, json, w.reset - WEEK, cutoff])?;
+    let mut first_percent: Option<f64> = None;
+    let mut previous: Option<(i64, f64)> = None;
+    let mut has_server = false;
     while let Some(row) = rows.next()? {
         let at: i64 = row.get(0)?;
         let percent: f64 = row.get(1)?;
         let source = row.get_ref(2)?.as_str().unwrap_or_default();
+        if source == "wham" {
+            has_server = true;
+        }
+        if first_percent.is_none() {
+            first_percent = Some(percent);
+        }
         if let Some((prior_at, prior)) = previous {
-            if !equal_percent(prior, percent) {
-                if prior_at == at || percent < prior {
-                    return Ok(None);
-                }
-                steps.push((prior_at, at));
-                omp_at = None;
-                server_at = None;
+            if (prior_at == at && (prior - percent).abs() > PERCENT_WOBBLE_PP)
+                || (prior - percent > PERCENT_WOBBLE_PP)
+            {
+                return Ok(None);
             }
-        } else if percent != 0.0 {
-            return Ok(None);
-        }
-        if source == "omp_history" {
-            if percent == 0.0 && start.is_none() {
-                start = Some(Point {
-                    at_ms: at,
-                    reset_ms: w.reset,
-                    percent,
-                });
-            }
-            omp_at = Some(at);
-        } else if source == "wham" {
-            server_at = Some(at);
-        }
-        // Require independent agreement on a positive plateau, not a
-        // historical zero combined with an unrelated or stale endpoint.
-        if let (Some(a), Some(b)) = (omp_at, server_at) {
-            corroborated |= percent > 0.0 && (a - b).abs() <= POLL_GAP;
         }
         previous = Some((at, percent));
     }
-    if !corroborated || start.is_none() || steps.is_empty() {
+    let Some(start_pct) = first_percent else {
+        return Ok(None);
+    };
+    if !has_server || (start_pct > 5.0 && w.exhausted.is_none() && w.reset > cutoff) {
         return Ok(None);
     }
     Ok(Some(Assessment {
-        cutoff: w.last,
+        cutoff,
         external: None,
         reason: None,
-        interval_start: start,
-        reference_steps: steps,
+        interval_start: None,
+        reference: true,
     }))
 }
 
@@ -562,10 +643,7 @@ fn assess(
         .map(|&(_, b)| b)
         .max();
     let mut interval = None;
-    let reason = if w.conflicted
-        || gate.conflicts.overlaps(w.reset - WEEK, w.last)
-        || issue.as_deref() == Some("conflict")
-    {
+    let reason = if w.conflicted || issue.as_deref() == Some("conflict") {
         Some("conflict")
     } else if !w.server {
         Some("incompleteCoverage")
@@ -590,24 +668,22 @@ fn assess(
     } else {
         None
     };
-    // A polling gap can preclude attribution ("mixed") without invalidating
-    // the two actual readings. Require priced evidence inside each rise.
-    // Rebuild from the retained same-account journal, not just this poll's
-    // OMP cursor suffix: the latter no longer contains closed weeks.
-    if matches!(reason, Some("incompleteCoverage" | "coldStart" | "mixed"))
-        && w.server
+    if matches!(
+        reason,
+        Some(
+            "incompleteCoverage"
+                | "coldStart"
+                | "mixed"
+                | "pending"
+                | "shadow"
+                | "exhaustionBoundary"
+        )
+    ) && w.server
         && (is_current || w.reset <= scan.now)
         && w.used >= 5.0
-        && w.exhausted.is_none()
-        && last_pi.is_none()
-        && matches!(
-            issue.as_deref(),
-            None | Some("incompleteCoverage" | "mixed")
-        )
-        && total == 0.0
-        && coverage::complete(scan.pi, scan.now)
+        && (w.exhausted.is_none() || equal_percent(w.used, 100.0))
     {
-        if let Some(reference) = recorded_usage(db, id, w)? {
+        if let Some(reference) = local_records_reference(db, id, w, cutoff)? {
             return Ok(reference);
         }
     }
@@ -615,7 +691,7 @@ fn assess(
         cutoff,
         external: (reason.is_none() && interval.is_none()).then_some(total),
         interval_start: interval,
-        reference_steps: Vec::new(),
+        reference: false,
         reason,
     })
 }
@@ -662,7 +738,13 @@ pub(in crate::providers::codex) fn observe_from(
             &evidence.points
         };
         ingest(db, id, source, scan.now, points, complete, &mut dirty)?;
-        ranges.extend_from_slice(&evidence.activity);
+        ranges.extend(evidence.activity.iter().map(|&(a, b)| {
+            if coverage::is_stale_open(a, b, scan.now) {
+                (a, a)
+            } else {
+                (a, b)
+            }
+        }));
     }
     // Failure does not erase previously certified time. The retained
     // watermark bounds that prefix; gaps can still revoke any part of it.
@@ -720,7 +802,7 @@ pub(in crate::providers::codex) fn observe_from(
                 replay(db, id, w, at, &gate)?;
             }
             if fresh
-                && scan.live[0].reset_ms == w.reset
+                && w.resets.contains(&scan.live[0].reset_ms)
                 && w.last == scan.now
                 && all.last().is_some_and(|latest| latest.reset == w.reset)
             {

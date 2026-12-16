@@ -1,8 +1,15 @@
 //! Coverage is negative evidence: a successful read bounds an outage, but does
 //! not prove what happened inside it. Keep the uncovered milliseconds, not a
 //! sampling grid. The journal calls track before moving any source cursor.
-use super::{equal_percent, Activity, Evidence, Point, Scan, GUARD, POLL_GAP, WEEK};
+use super::{
+    equal_percent, Activity, Evidence, Point, Scan, GUARD, POLL_GAP, RESET_JITTER_MS,
+    STALE_OPEN_MS, WEEK,
+};
 use rusqlite::{params, Connection, OptionalExtension};
+
+pub(super) fn is_stale_open(start: i64, end: i64, now: i64) -> bool {
+    end == i64::MAX && start > 0 && now.saturating_sub(start) > STALE_OPEN_MS
+}
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -38,10 +45,12 @@ impl Gaps {
 
 pub(super) fn complete(evidence: &Evidence, now: i64) -> bool {
     evidence.complete
+        && evidence.activity.iter().all(|&(a, b)| {
+            a > 0 && a <= now && (is_stale_open(a, b, now) || (a <= b && b <= now && b != i64::MAX))
+        })
         && evidence
-            .activity
+            .conflicts
             .iter()
-            .chain(&evidence.conflicts)
             .all(|&(a, b)| a > 0 && a <= b && b <= now && b != i64::MAX)
         && evidence.points.iter().all(|p| p.valid(now))
 }
@@ -83,7 +92,10 @@ fn bridges(points: &[Point], gap: &Gap) -> bool {
     let b = last + 1;
     let trace =
         &points[points.partition_point(|p| p.at_ms < a)..points.partition_point(|p| p.at_ms <= b)];
-    if !trace.iter().all(|p| p.reset_ms == reset) {
+    if !trace
+        .iter()
+        .all(|p| p.reset_ms.abs_diff(reset) <= RESET_JITTER_MS as u64)
+    {
         return false;
     }
     trace
@@ -110,6 +122,9 @@ fn pending_start(log: &Evidence, now: i64) -> Option<(i64, &str)> {
     }
     let mut pending = None;
     for &(a, b) in &log.activity {
+        if is_stale_open(a, b, now) {
+            continue;
+        }
         if a <= 0 || a > now || b < a || (b != i64::MAX && b > now) {
             return None;
         }
@@ -230,9 +245,12 @@ fn track_sources<const N: usize>(
     let prior = previous.and_then(|(_, p)| p);
     let new_week =
         live.filter(|p| p.percent == 0.0 && previous.is_some_and(|(at, _)| at < p.reset_ms - WEEK));
-    let missed = live
-        .zip(prior)
-        .is_some_and(|(p, old)| old.reset_ms == p.reset_ms && p.at_ms - old.at_ms > POLL_GAP);
+    let missed = live.zip(prior).is_some_and(|(p, old)| {
+        old.reset_ms.abs_diff(p.reset_ms) <= RESET_JITTER_MS as u64
+            && p.at_ms - old.at_ms > POLL_GAP
+            && p.percent > old.percent
+            && !equal_percent(old.percent, p.percent)
+    });
     let sources = logs.map(|(name, e)| (name, e, complete(e, now)));
     let mut read = db.prepare(
         "SELECT first_ms,last_ms,pending_ms,reset_ms,first_used,last_used,pending_digest FROM quota_gaps
@@ -268,7 +286,9 @@ fn track_sources<const N: usize>(
             None => log.filter(|_| !ok).and_then(|e| {
                 e.activity
                     .iter()
-                    .filter_map(|&(a, b)| (a > 0 && b == i64::MAX).then_some(a))
+                    .filter_map(|&(a, b)| {
+                        (a > 0 && b == i64::MAX && !is_stale_open(a, b, now)).then_some(a)
+                    })
                     .min()
             }),
         };
@@ -335,7 +355,10 @@ fn track_sources<const N: usize>(
                 // The successful instant itself is not missing. A fresh zero
                 // in a different week cannot inherit an earlier outage.
                 gap.last = Some((new_week.map_or(now, |p| p.reset_ms - WEEK) - 1).max(gap.first));
-                if let Some(p) = live.filter(|p| Some(p.reset_ms) == gap.reset) {
+                if let Some(p) = live.filter(|p| {
+                    gap.reset
+                        .is_some_and(|r| p.reset_ms.abs_diff(r) <= RESET_JITTER_MS as u64)
+                }) {
                     gap.right = Some(p.percent);
                 }
             }
@@ -479,7 +502,8 @@ mod tests {
     fn an_earlier_pending_turn_extends_an_open_failure_across_weeks_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.db");
-        let start = START - WEEK + 5000;
+        // A recent (<2h) open turn extends an open failure; stale abandoned turns (>2h) do not.
+        let start = START - 30 * 60_000;
         {
             let db = Connection::open(&path).unwrap();
             initialize(&db).unwrap();
@@ -499,7 +523,7 @@ mod tests {
             assert!(widened.overlaps(start, start));
             assert_eq!(track(&db, "a", &scan).unwrap().changed_from, None);
             record(&db, point(30_000), &pending);
-            // Both files are now gone. The previous week is still unverified.
+            // Both files are now gone. The earlier range is still unverified.
             record(&db, point(45_000), &idle());
         }
         let db = Connection::open(&path).unwrap();
@@ -521,6 +545,9 @@ mod tests {
         assert!(gaps.overlaps(start, start));
         assert!(gaps.overlaps(START + 44_999, START + 44_999));
         assert!(!gaps.overlaps(START + 45_000, START + 60_000));
+        // A stale open turn older than STALE_OPEN_MS (>2h) never blocks coverage.
+        let stale = linked(START - WEEK, i64::MAX, "abandoned");
+        assert!(complete(&stale, START + 60_000));
     }
 
     #[test]
@@ -872,16 +899,42 @@ mod tests {
 
     #[test]
     fn flat_outage_needs_one_complete_generation_matched_trace() {
-        let db = db();
+        // A zero-change poll gap (0% -> 0%) does not create a coverage gap at all.
+        let flat = db();
         let last = 2 * POLL_GAP;
-        record(&db, point(last), &idle());
+        record(&flat, point(last), &idle());
+        let no_gap = track(
+            &flat,
+            "a",
+            &Scan {
+                now: START + last + 15_000,
+                live: &[point(last + 15_000)],
+                codex: &idle(),
+                omp: &idle(),
+                pi: &idle(),
+            },
+        )
+        .unwrap();
+        assert!(!no_gap.overlaps(START + POLL_GAP, START + POLL_GAP));
+
+        // When usage actually increased across the gap (0% -> 5%), bridging requires
+        // one complete generation-matched trace.
+        let db = db();
+        let end_pt = Point {
+            percent: 5.0,
+            ..point(last)
+        };
+        record(&db, end_pt, &idle());
         let check = |points, complete| {
             track(
                 &db,
                 "a",
                 &Scan {
                     now: START + last + 15_000,
-                    live: &[point(last + 15_000)],
+                    live: &[Point {
+                        percent: 5.0,
+                        ..point(last + 15_000)
+                    }],
                     codex: &Evidence {
                         points,
                         complete,
@@ -893,18 +946,28 @@ mod tests {
             )
             .unwrap()
         };
-        let mid = point(POLL_GAP);
-        let trace = || vec![point(0), point(last), mid];
+        let mid = Point {
+            percent: 2.0,
+            ..point(POLL_GAP)
+        };
+        let trace = || vec![point(0), end_pt, mid];
         for invalid in [
-            vec![point(0), point(last)],
-            vec![point(0), point(POLL_GAP + 1), point(last)],
+            vec![point(0), end_pt],
             vec![
                 point(0),
                 Point {
-                    reset_ms: mid.reset_ms + 1,
+                    percent: 2.0,
+                    ..point(POLL_GAP + 1)
+                },
+                end_pt,
+            ],
+            vec![
+                point(0),
+                Point {
+                    reset_ms: mid.reset_ms + 30_000,
                     ..mid
                 },
-                point(last),
+                end_pt,
             ],
             vec![
                 point(0),
@@ -913,14 +976,14 @@ mod tests {
                     percent: 1.0,
                     ..mid
                 },
-                point(last),
+                end_pt,
             ],
             vec![
                 point(0),
                 mid,
                 Point {
                     percent: 1.0,
-                    ..point(last)
+                    ..end_pt
                 },
             ],
         ] {

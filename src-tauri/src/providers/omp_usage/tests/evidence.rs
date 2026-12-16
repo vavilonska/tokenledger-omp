@@ -276,7 +276,9 @@ fn receipts_replay_uncertainty_and_expire_only_inactive_historical_turns() {
     let old = scan(later);
     assert!(old.complete && old.links.is_empty());
     assert!(old.activity.iter().all(|&(_, end)| end != i64::MAX));
-    assert!(old.conflicts.iter().any(|&(a, b)| a == at && b > at));
+    // Archived open turns clamp cleanly to closed activity rather than emitting conflict vetoes.
+    assert!(old.conflicts.is_empty());
+    assert!(old.activity.contains(&(at, at)));
     assert_eq!(
         conn.query_row("SELECT count(*) FROM omp_open_activity", [], |r| r
             .get::<_, i64>(0))

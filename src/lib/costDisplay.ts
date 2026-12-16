@@ -204,7 +204,6 @@ function weeklyQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
   if (
     estimate.hiddenReason !== null ||
     (estimate.reference !== undefined && typeof estimate.reference !== 'boolean') ||
-    (reference && interval == null) ||
     ((reference || interval == null) && estimate.pricingComplete !== true) ||
     (reference ? estimate.coverageComplete !== false : estimate.coverageComplete !== true) ||
     !validCutoff(cutoffMs, cycle) ||
@@ -235,6 +234,9 @@ function weeklyQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
       return null;
     usage = interval.localCredits;
     share = shared - startPercent;
+  } else if (reference) {
+    if (external !== null || denominator !== null) return null;
+    share = shared;
   } else {
     if (
       !validPercent(external) ||
@@ -260,7 +262,7 @@ function weeklyQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
 function historicalQuota(estimate: SubscriptionEstimate, cycle: ResetCycleUsage) {
   const { localCredits, sharedUsedPercent, cutoffMs } = estimate;
   if (
-    cycle.endedAt == null ||
+    (cycle.endedAt == null && estimate.pricingComplete !== false) ||
     cycle.usage.referenceLimitUsd == null ||
     estimate.weeklyCredits != null ||
     estimate.interval != null ||

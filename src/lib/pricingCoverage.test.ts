@@ -831,7 +831,6 @@ describe('weekly subscription projection', () => {
     { hiddenReason: 'conflict' },
     { denominatorPercent: 31 },
     { suspectedExternalPp: 0 },
-    { interval: null },
     { sharedUsedPercent: 4, weeklyCredits: 18_500.75 * 25 },
     { weeklyCredits: Infinity },
     { weeklyCredits: 18_500.75 },
@@ -843,6 +842,52 @@ describe('weekly subscription projection', () => {
       weekly: null,
       reference: false,
       formula: null,
+    });
+  });
+
+  it('supports full-cycle local-records reference without requiring an OMP 0% interval', async () => {
+    const { cycle, estimate } = referenceDashboard();
+    estimate.interval = null;
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      weekly: '$2,387.19',
+      reference: true,
+      historical: false,
+      formula: '18,500.75 cr ÷ 31%',
+    });
+    render(CycleUsageDetail, { title: 'Weekly plan equiv.', credits: true, cycles: [cycle] });
+    const card = screen.getByRole('region');
+    expect(within(card).getByText('Weekly estimate (local records)')).toBeVisible();
+    const total = within(card).getByRole('button', { name: '≈$2,387.19' });
+    await fireEvent.mouseEnter(total);
+    const basis = within(card).getByRole('tooltip', { name: 'Calculation basis' });
+    expect(basis).toHaveTextContent('Local credits ÷ shared usage');
+    expect(basis).toHaveTextContent('18,500.75 cr ÷ 31%');
+    expect(basis).toHaveTextContent('Based on local records in this cycle.');
+    setLanguagePreference('simplifiedChinese');
+    expect(within(card).getByText('整周额度估算（按本机记录）')).toBeVisible();
+    expect(within(card).getByRole('tooltip', { name: '计算依据' })).toHaveTextContent(
+      '按本周期已记录的本机用量估算。',
+    );
+  });
+
+  it('shows partial-pricing reference on open cycles when pricing is incomplete', () => {
+    const cycle = closedCycle();
+    cycle.endedAt = null;
+    Object.assign(cycle.usage, {
+      estimateComplete: false,
+      estimatedCostUsd: 100,
+      referenceLimitUsd: 100 / 0.5,
+    });
+    Object.assign(cycle.usage.subscriptionEstimate!, {
+      localCredits: 2500,
+      sharedUsedPercent: 50,
+      pricingComplete: false,
+      hiddenReason: 'incompletePricing',
+    });
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      weekly: '$200.00',
+      historical: true,
+      formula: '2,500 cr ÷ 50%',
     });
   });
 

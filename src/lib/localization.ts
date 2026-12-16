@@ -28,6 +28,8 @@ const zhHans: Record<string, string> = {
   'No quota reading this cycle.': '本周期无额度观测值。',
   'Based on local records since OMP observed 0%. Shared progress may include other devices. Local records may be incomplete.':
     '从 OMP 观测到 0% 时起，按本机记录估算。共享进度可能包含其他设备的用量，本机记录不保证完整。',
+  'Based on local records in this cycle. Shared progress may include other devices. Local records may be incomplete. This is not an official quota.':
+    '按本周期已记录的本机用量估算。共享进度可能包含其他设备的用量，本机记录不保证完整，并非官方额度。',
   'Weekly estimate (interval)': '整周额度估算（区间外推）',
   'Weekly estimate (0% start)': '整周额度估算（从 0% 起）',
   'Calculation basis': '计算依据',

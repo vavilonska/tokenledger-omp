@@ -87,7 +87,7 @@ pub(super) fn build(
                 .is_some_and(|cut| r.cycle.ended_at.is_some_and(|end| end <= cut))
         })
     };
-    let (past_api, mut api_saved) = split(api_saved);
+    let (mut past_api, mut api_saved) = split(api_saved);
     let (mut past_credit, mut credit_saved) = split(credit_saved);
     for record in &mut api_saved {
         if let Some(other) = credit_saved.iter_mut().find(|r| same_week(r, record)) {
@@ -168,6 +168,19 @@ pub(super) fn build(
         &legacy,
         credit_cycles.iter_mut().chain(&mut past_credit),
     )?;
+    for (peers, sources) in [
+        (&mut api_cycles, &credit_cycles),
+        (&mut past_api, &past_credit),
+    ] {
+        for peer in peers.iter_mut() {
+            if let Some(source) = sources.iter().find(|r| same_week(r, peer)) {
+                peer.cycle
+                    .usage
+                    .subscription_estimate
+                    .clone_from(&source.cycle.usage.subscription_estimate);
+            }
+        }
+    }
     for (history, cycles) in [(&mut dollars, &api_cycles), (&mut credit, &credit_cycles)] {
         if let Some(period) = &mut history.weekly_cycle {
             period.estimated_limit_usd = None;
@@ -409,7 +422,11 @@ mod tests {
                         row.estimated_cost_usd,
                         Some(estimate_cost(&events[0], price).unwrap() * n)
                     );
-                    assert_eq!(estimate.weekly_credits, None);
+                    if dt == 30000 {
+                        assert!(!estimate.coverage_complete && estimate.reference);
+                    } else {
+                        assert_eq!(estimate.weekly_credits, None);
+                    }
                     assert_eq!(
                         estimate.cutoff_ms,
                         start + if dt == 30000 { 20000 } else { 30000 }
@@ -1058,7 +1075,8 @@ mod tests {
             .all(|c| c.usage.reference_limit_usd.is_none()));
         let cycles = history.credit_usage.unwrap().weekly_cycles;
         assert_eq!(cycles[0].usage.reference_limit_usd, None);
-        for (index, limit, reason) in [(1, 7., "conflict"), (2, 70., "incompletePricing")] {
+        for (index, limit, reason) in [(1, 7., "incompleteCoverage"), (2, 70., "incompletePricing")]
+        {
             let p = &cycles[index].usage;
             let s = p.subscription_estimate.as_ref().unwrap();
             assert_eq!(p.reference_limit_usd, Some(limit));
@@ -1068,12 +1086,15 @@ mod tests {
             assert_eq!(s.weekly_credits, None);
             assert_eq!(s.hidden_reason.as_deref(), Some(reason));
         }
-        // Simulate a prefix saved by a version without the derived field.
+        // Simulate a prefix saved by a version without the derived field and with a stale conflict reason.
         let mut old = store
             .load_reset_cycles("codex", "one", cycle_storage_key(true))
             .unwrap();
         for row in &mut old {
             row.cycle.usage.reference_limit_usd = None;
+            if let Some(estimate) = row.cycle.usage.subscription_estimate.as_mut() {
+                estimate.hidden_reason = Some("conflict".into());
+            }
         }
         store
             .save_reset_cycles("codex", "one", cycle_storage_key(true), &old)
@@ -1088,10 +1109,36 @@ mod tests {
         let restored = sealed(&[]);
         assert_eq!(restored[1].usage.reference_limit_usd, Some(7.));
         assert_eq!(restored[2].usage.reference_limit_usd, Some(70.));
-        let disputed = sealed(&[history_sample(0, 20_000, 6.)]);
+        assert_eq!(
+            restored[1]
+                .usage
+                .subscription_estimate
+                .as_ref()
+                .and_then(|s| s.hidden_reason.as_deref()),
+            Some("incompleteCoverage")
+        );
+        assert_eq!(
+            restored[2]
+                .usage
+                .subscription_estimate
+                .as_ref()
+                .and_then(|s| s.hidden_reason.as_deref()),
+            Some("incompletePricing")
+        );
+        // A major contradiction (>2pp) at the same instant still invalidates that week only.
+        let disputed = sealed(&[history_sample(0, 20_000, 10.)]);
         assert_eq!(disputed[2].usage.reference_limit_usd, None);
+        assert_eq!(
+            disputed[2]
+                .usage
+                .subscription_estimate
+                .as_ref()
+                .and_then(|s| s.hidden_reason.as_deref()),
+            Some("conflict")
+        );
         assert_eq!(disputed[1].usage.reference_limit_usd, Some(7.));
-        let other_reset = sealed(&[history_sample(110_000, 115_000, 25.)]);
+        // A non-jitter rival reset (> 5 min) still invalidates that week.
+        let other_reset = sealed(&[history_sample(100_000 - 400_000, 115_000, 25.)]);
         assert_eq!(other_reset[1].usage.reference_limit_usd, None);
         assert_eq!(sealed(&[])[2].usage.reference_limit_usd, None);
     }
@@ -1270,17 +1317,15 @@ mod tests {
                 assert_eq!(cycle(&cycles, 1), cycle(&sealed, 1));
                 assert_eq!(shadow, 6.);
                 assert_eq!(cycle(&cycles, 2).usage.tokens, 100110);
-                assert_eq!(limit(&cycles, 2), None);
-                assert_eq!(
-                    cycle(&cycles, 2)
-                        .usage
-                        .subscription_estimate
-                        .as_ref()
-                        .unwrap()
-                        .hidden_reason
-                        .as_deref(),
-                    Some("conflict")
-                );
+                let s = cycle(&cycles, 2)
+                    .usage
+                    .subscription_estimate
+                    .as_ref()
+                    .unwrap();
+                // Contradictory OMP copy revokes strict coverage without falsely
+                // reporting a quota reading conflict.
+                assert!(!s.coverage_complete);
+                assert_ne!(s.hidden_reason.as_deref(), Some("conflict"));
             }
             return;
         }
@@ -1315,7 +1360,8 @@ mod tests {
                 assert_eq!(cycle(&cycles, 0), cycle(&sealed, 0));
                 assert_eq!(cycle(&cycles, 1), cycle(&sealed, 1));
                 assert_eq!(shadow, 6.);
-                assert_eq!(limit(&cycles, 2), None);
+                // Stale (>2h) open turn from 7 weeks ago no longer poisons week 2.
+                assert!(limit(&cycles, 2).is_some());
             }
             return;
         }
@@ -1323,7 +1369,14 @@ mod tests {
         std::fs::write(&late,json!({"type":"model_usage","id":"late","timestamp":START+12000,"provider":"openai-codex","model":"other","usage":{"input":100}}).to_string()+"\n").unwrap();
         let (revised, shadow, cut) = scan(9, 30000, 0.);
         assert_eq!(cut, None);
-        assert_eq!(limit(&revised, 0), None);
+        assert!(
+            !cycle(&revised, 0)
+                .usage
+                .subscription_estimate
+                .as_ref()
+                .unwrap()
+                .coverage_complete
+        );
         assert_eq!(shadow, 6.);
         Storage::open(&path)
             .unwrap()
@@ -1336,7 +1389,14 @@ mod tests {
             let (cycles, shadow, cut) = scan(9, t, 0.);
             assert_eq!(cut.is_none(), reopened);
             assert_eq!(shadow, 0.);
-            assert_eq!(limit(&cycles, 0), None);
+            assert!(
+                !cycle(&cycles, 0)
+                    .usage
+                    .subscription_estimate
+                    .as_ref()
+                    .unwrap()
+                    .coverage_complete
+            );
             assert_eq!(cycle(&cycles, 2), cycle(&sealed, 2));
         }
     }
@@ -1488,34 +1548,36 @@ mod tests {
         };
         native_bill(&sessions, start, 1, "gpt-6-astra", 0, 20_000);
         native_bill(&sessions, start, 15, "gpt-6-astra", 0, 10_000);
-        // This bill precedes the last unchanged reading at 60. It must
-        // not retroactively explain the jump from 4% to 5%.
         native_bill(&sessions, start, 50, "gpt-6-astra", 0, 10_000);
+        // Below 5% still withholds weekly estimate.
         let first = poll(60, 4., vec![sample(10, 0.), sample(45, 4.)]);
         assert_eq!(first.weekly_credits, None);
-        let missing = poll(120, 5., vec![sample(105, 5.)]);
-        assert!(!missing.reference);
-        assert_eq!(missing.weekly_credits, None);
-        // A late bill in the previously unaccounted interval restores
-        // the estimate after restart without re-sending the initial zero.
+        // Once >= 5%, local-records reference works directly without requiring
+        // per-step bill matching or failing on 1-second reset jitter.
+        let jittered = Point {
+            reset_ms: sample(105, 5.).reset_ms + 1000,
+            ..sample(105, 5.)
+        };
+        let reached = poll(120, 5., vec![jittered]);
+        assert!(reached.reference && reached.pricing_complete && !reached.coverage_complete);
+        assert_eq!(reached.hidden_reason, None);
+        assert_eq!(reached.suspected_external_pp, None);
+        assert_eq!(reached.denominator_percent, None);
+        assert_eq!(reached.shared_used_percent, Some(5.));
+        assert_eq!(reached.local_credits, Some(50.));
+        assert_eq!(reached.weekly_credits, Some(1000.));
+
         native_bill(&sessions, start, 100, "gpt-6-astra", 0, 10_000);
         let s = poll(150, 5., vec![sample(135, 5.)]);
         assert!(s.reference && s.pricing_complete && !s.coverage_complete);
-        assert_eq!(s.hidden_reason, None);
-        assert_eq!(s.suspected_external_pp, None);
-        assert_eq!(s.denominator_percent, None);
-        assert_eq!(s.shared_used_percent, Some(5.));
         assert_eq!(s.local_credits, Some(62.5));
-        let interval = s.interval.unwrap();
-        assert_eq!(interval.start_ms, sample(10, 0.).at_ms);
-        assert_eq!(interval.local_credits, 37.5);
-        assert_eq!(s.weekly_credits, Some(750.));
+        assert_eq!(s.weekly_credits, Some(1250.));
 
         native_bill(&sessions, start, 500, "gpt-6-astra", 0, 10_000);
         let after_sleep = poll(750, 10., vec![sample(720, 10.)]);
-        assert_eq!(after_sleep.weekly_credits, Some(500.));
+        assert_eq!(after_sleep.weekly_credits, Some(750.));
         assert!(after_sleep.reference);
-        assert_eq!(poll(760, 10., vec![]).weekly_credits, Some(500.));
+        assert_eq!(poll(760, 10., vec![]).weekly_credits, Some(750.));
 
         native_bill(&sessions, start, 770, "unlisted-model", 0, 10_000);
         let partial = poll(780, 10., vec![sample(775, 10.)]);
@@ -1845,7 +1907,9 @@ mod tests {
             .unwrap();
             let pending = poll(15, 6.);
             assert!(pending.local_credits.is_some_and(|c| c > 0.));
-            assert_eq!(pending.weekly_credits, None);
+            // Fresh open turn withholds strict exclusive coverage while keeping
+            // the clearly labelled local-records reference available.
+            assert!(!pending.coverage_complete);
             let (dest, id) = if same {
                 (file, "first")
             } else {
@@ -1865,7 +1929,7 @@ mod tests {
             for t in [30, 45] {
                 let estimate = poll(t, 6.);
                 assert_eq!(estimate.local_credits, pending.local_credits);
-                assert_eq!(estimate.weekly_credits.is_some(), same, "{estimate:?}");
+                assert_eq!(estimate.coverage_complete, same, "{estimate:?}");
             }
         }
     }

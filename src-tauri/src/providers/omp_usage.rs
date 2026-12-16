@@ -408,23 +408,18 @@ fn event_key(event: &SessionUsageEvent) -> Result<String, serde_json::Error> {
 impl JournalSummary {
     fn replay(self, now: DateTime<Utc>, evidence: &mut Evidence) {
         // Neither an old start in a still-written journal nor a recent turn
-        // in a restored file can expire. Keep a full weekly window plus the
-        // silence guard on BOTH sides of the historical uncertainty bound.
+        // in a restored file can expire. Inactive historical journals clamp
+        // abandoned open turns rather than emitting multi-week conflict vetoes.
         const WINDOW: i64 = 604_800_000 + 600_000;
         let through = self.latest_ms.saturating_add(WINDOW);
         let archived = self.latest_ms > 0 && through < now.timestamp_millis() - WINDOW;
         if !archived {
             evidence.complete &= !self.incomplete;
             evidence.links.extend(self.links);
-        } else if self.incomplete {
-            // A damaged entry has no trustworthy lower bound. Its history
-            // cannot certify silence, but must not poison every future poll.
-            evidence.conflicts.push((1, through));
         }
         for (start, end) in self.activity {
             if archived && end == i64::MAX && start <= self.latest_ms {
-                // Not a witnessed completion: never emit a repair link.
-                evidence.conflicts.push((start, through));
+                evidence.activity.push((start, self.latest_ms.max(start)));
             } else {
                 evidence.activity.push((start, end));
             }

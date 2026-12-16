@@ -24,6 +24,15 @@ mod tests;
 const WEEK: i64 = 604_800_000;
 const GUARD: i64 = 600_000;
 const POLL_GAP: i64 = 330_000;
+/// Tolerate small server/OMP rounding drift in reset_at (e.g. 1s-5s) without
+/// splitting a cycle or triggering a false quota reading conflict.
+pub(super) const RESET_JITTER_MS: i64 = 15_000;
+/// An unclosed local turn older than this is treated as abandoned (e.g. Ctrl+C
+/// or closed terminal) rather than an active in-flight request blocking coverage.
+const STALE_OPEN_MS: i64 = 2 * 60 * 60 * 1000;
+/// Tolerate minor server-side percentage wobbles (e.g. 21% -> 20%) without
+/// flagging a fatal quota reading conflict.
+const PERCENT_WOBBLE_PP: f64 = 2.0;
 // Arithmetic noise in fraction * 100 is not a metering event. Never use
 // this tolerance for exhaustion, explicit zero, or the display threshold.
 const PP_EPSILON: f64 = 1e-9;
@@ -46,7 +55,7 @@ impl Point {
         self.at_ms > 0
             && self.at_ms <= now
             && self.reset_ms > self.at_ms
-            && self.reset_ms - self.at_ms <= WEEK
+            && self.reset_ms - self.at_ms <= WEEK + RESET_JITTER_MS
             && (0.0..=100.0).contains(&self.percent)
             && DateTime::from_timestamp_millis(self.reset_ms).is_some()
     }
@@ -85,9 +94,9 @@ pub(super) struct Assessment {
     pub external: Option<f64>,
     pub reason: Option<&'static str>,
     pub interval_start: Option<Point>,
-    /// Only for a recorded-usage estimate. Each increase needs a distinct
-    /// interval with a settled charge, not merely a still-open request.
-    pub reference_steps: Vec<(i64, i64)>,
+    /// True when projecting directly from recorded local usage vs shared progress
+    /// without claiming verified exclusive local attribution.
+    pub reference: bool,
 }
 
 pub(super) fn project(
@@ -114,9 +123,9 @@ pub(super) fn project(
             && p.is_some_and(|p| *e <= p && p <= 100.0)
     });
     let denominator = p.zip(external).map(|(used, e)| used - e);
-    // A mid-week baseline gives no evidence about the external share of the
-    // full week. Keep both attribution fields empty; only the slice is priced.
-    let reference = assessment.is_some_and(|state| !state.reference_steps.is_empty());
+    // A mid-week baseline or local-records reference gives no evidence about
+    // the external share of the full week. Keep both attribution fields empty.
+    let reference = assessment.is_some_and(|state| state.reference);
     let start = assessment
         .and_then(|state| state.interval_start)
         .filter(|_| coverage_reason.is_none());
@@ -132,6 +141,7 @@ pub(super) fn project(
             Some(slice.local_credits),
             p.map(|p| p - slice.start_percent),
         ),
+        None if reference => (c, p),
         None => (c, denominator),
     };
     // pricing_complete describes the cumulative subtotal shown on the row.
@@ -145,7 +155,7 @@ pub(super) fn project(
         Some("incompletePricing")
     } else if let Some(reason) = coverage_reason {
         Some(reason)
-    } else if external.is_none() && interval.is_none() {
+    } else if !reference && external.is_none() && interval.is_none() {
         Some("incompleteCoverage")
     } else if !amount.is_some_and(|a| a.is_finite() && a > 0.0) {
         Some("noUsage")
@@ -236,15 +246,15 @@ impl Gate {
             high: high.max(last.value),
             ..Step::default()
         };
-        if self.conflicts.overlaps(first.at - GUARD, last.at + GUARD)
-            || points.iter().any(|p| p.conflict)
+        if points.iter().any(|p| p.conflict)
             || points
                 .windows(2)
-                .any(|w| w[1].value < w[0].value && !equal_percent(w[1].value, w[0].value))
+                .any(|w| w[0].value - w[1].value > PERCENT_WOBBLE_PP)
         {
             step.issue = Some("conflict");
             return step;
         }
+        let disputed_log = self.conflicts.overlaps(first.at - GUARD, last.at + GUARD);
         let common = first.sources & last.sources;
         let mut a = first;
         let mut level = high;
@@ -263,6 +273,8 @@ impl Gate {
                         || self.activity.overlaps(end + 1, (end + GUARD).max(b.at)))
                 {
                     step.issue = Some("exhaustionBoundary");
+                } else if disputed_log {
+                    step.issue = Some("mixed");
                 } else if local {
                     if b.at - a.at > POLL_GAP {
                         step.issue = Some("mixed");

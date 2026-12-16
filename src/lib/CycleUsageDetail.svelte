@@ -270,7 +270,7 @@
                 {#if estimate.formula}
                   <div class="subscription-row">
                     <span>
-                      {estimate.historical
+                      {estimate.historical || (estimate.reference && !estimate.interval)
                         ? 'Local credits ÷ shared usage'
                         : estimate.interval
                           ? 'Interval credits ÷ change'
@@ -290,8 +290,13 @@
                   </span>
                 {:else if estimate.reference}
                   <span>
-                    Based on local records since OMP observed 0%. Shared progress may include other
-                    devices. Local records may be incomplete.
+                    {#if estimate.interval}
+                      Based on local records since OMP observed 0%. Shared progress may include
+                      other devices. Local records may be incomplete.
+                    {:else}
+                      Based on local records in this cycle. Shared progress may include other
+                      devices. Local records may be incomplete. This is not an official quota.
+                    {/if}
                   </span>
                 {/if}
               {:else if localLimit != null && observed != null}

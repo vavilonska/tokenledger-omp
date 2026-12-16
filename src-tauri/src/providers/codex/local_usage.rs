@@ -102,10 +102,8 @@ struct CycleBucket {
 struct SubscriptionSubtotal {
     cutoff_ms: i64,
     credits: bool,
-    later_activity: bool,
     interval_start_ms: Option<i64>,
     interval_cost: Option<f64>,
-    reference_steps: Vec<(i64, i64, bool)>,
 }
 
 #[path = "weekly.rs"]
@@ -255,9 +253,15 @@ fn scan_usage_basis(
     } = *inputs;
 
     let session_start = super::cycle_start(quotas, "session", now);
-    let weekly_start = current_weekly_anchor(quotas, now)
-        .filter(|a| Some(a.scheduled_reset_at.timestamp_millis()) == timeline.current_reset)
-        .map(|a| a.started_at);
+    let weekly_start = current_weekly_anchor(quotas, now).and_then(|a| {
+        let live_reset = a.scheduled_reset_at.timestamp_millis();
+        timeline
+            .current_reset
+            .filter(|&canonical| {
+                canonical.abs_diff(live_reset) <= observations::RESET_JITTER_MS as u64
+            })
+            .and_then(|canonical| DateTime::from_timestamp_millis(canonical - 604_800_000))
+    });
     let mut accumulator = DailyUsageAccumulator::default();
     let mut session_accumulator = DailyUsageAccumulator::default();
     let mut weekly_accumulator = DailyUsageAccumulator::default();
@@ -276,20 +280,8 @@ fn scan_usage_basis(
                     .exhausted_at
                     .map_or(state.cutoff, |t| t.timestamp_millis().min(state.cutoff)),
                 credits: pricing.codex_credit_mode,
-                later_activity: false,
                 interval_start_ms: state.interval_start.map(|p| p.at_ms),
-                // A prior OMP trace alone cannot authorize this scan's charges.
-                interval_cost: (state.reference_steps.is_empty() || omp.owner.is_some())
-                    .then_some(0.0),
-                reference_steps: if pricing.codex_credit_mode {
-                    state
-                        .reference_steps
-                        .iter()
-                        .map(|&(start, end)| (start, end, false))
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                interval_cost: Some(0.0),
             });
         }
     }
@@ -502,8 +494,16 @@ fn restore_cycle_buckets(
             return false;
         }
         if let Some(bucket) = buckets.iter_mut().find(|bucket| {
-            bucket.started_at == candidate.started_at
-                && bucket.scheduled_reset_at == candidate.scheduled_reset_at
+            bucket
+                .started_at
+                .timestamp_millis()
+                .abs_diff(candidate.started_at.timestamp_millis())
+                <= observations::RESET_JITTER_MS as u64
+                && bucket
+                    .scheduled_reset_at
+                    .timestamp_millis()
+                    .abs_diff(candidate.scheduled_reset_at.timestamp_millis())
+                    <= observations::RESET_JITTER_MS as u64
         }) {
             bucket.used_percent = Some(candidate.used_percent);
             bucket.exhausted_at = bucket
@@ -594,18 +594,7 @@ fn add_cycle_event(
             && subtotal.interval_start_ms.is_some_and(|start| at > start)
         {
             subtotal.interval_cost = subtotal.interval_cost.zip(cost).map(|(sum, c)| sum + c);
-            if !subtotal.reference_steps.is_empty() && cost.is_some_and(|c| c > 0.0) {
-                // Native and OMP requests arrive in separate passes. Attribute
-                // each settled charge to just one rise, irrespective of order.
-                let index = subtotal
-                    .reference_steps
-                    .partition_point(|&(_, end, _)| end < at);
-                if let Some((start, _, matched)) = subtotal.reference_steps.get_mut(index) {
-                    *matched |= at > *start;
-                }
-            }
         }
-        subtotal.later_activity |= past && !extra;
         past
     });
     let cost = if extra || past_observation {
@@ -753,22 +742,14 @@ fn build_history(
                 if let Some(subtotal) = bucket.subscription.filter(|s| s.credits) {
                     let state = timeline
                         .estimates
-                        .get(&bucket.scheduled_reset_at.timestamp_millis())
-                        .filter(|_| {
-                            subtotal
-                                .reference_steps
-                                .iter()
-                                .all(|&(_, _, matched)| matched)
-                        });
+                        .get(&bucket.scheduled_reset_at.timestamp_millis());
                     usage.subscription_estimate = Some(observations::project(
                         usage.estimated_cost_usd,
                         bucket.used_percent,
                         usage.estimate_complete,
                         state,
                         subtotal.cutoff_ms,
-                        recovery.boundary_conflict
-                            || subtotal.later_activity
-                            || state.is_some_and(|s| s.cutoff != subtotal.cutoff_ms),
+                        recovery.boundary_conflict,
                         // A retained balance without request times may fall on either side.
                         subtotal.interval_cost.filter(|_| missing_tokens == 0),
                     ));
