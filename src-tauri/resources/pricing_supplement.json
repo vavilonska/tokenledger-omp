@@ -1,6 +1,6 @@
 {
   "$comment": "TokenLedger OMP pricing supplement. Supplies model prices, speed multipliers and aliases missing from the public catalogs. Rates are USD per million tokens.",
-  "updated_at": "2026-12-15T00:00:00Z",
+  "updated_at": "2026-12-20T00:00:00Z",
   "pricing": {
     "gemini-4-neon": {
       "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/pricing#gemini-4-neon.",
@@ -25,6 +25,24 @@
       "input_per_million": 4.0,
       "cache_read_per_million": 0.2,
       "output_per_million": 20.0
+    },
+    "gemini-helium": {
+      "$comment": "Gemini Developer API paid Standard text pricing, https://aistudio.google.com/docs/pricing#gemini-helium.",
+      "input_per_million": 1.5,
+      "cache_read_per_million": 0.075,
+      "output_per_million": 7.5
+    },
+    "gemini-3.8-flash": {
+      "$comment": "Standard from January 1, 2027; half price through December 31, 2026. https://aistudio.google.com/docs/pricing#gemini-3.8-flash.",
+      "input_per_million": 1.5,
+      "cache_read_per_million": 0.15,
+      "output_per_million": 7.5
+    },
+    "gemini-3.6-flash": {
+      "$comment": "Standard from January 1, 2027; half price through December 31, 2026. https://aistudio.google.com/docs/pricing#gemini-3.6-flash.",
+      "input_per_million": 1.5,
+      "cache_read_per_million": 0.15,
+      "output_per_million": 7.5
     },
     "auto": {
       "input_per_million": 1.25,
@@ -101,6 +119,38 @@
       "cache_read_per_million": 1.0,
       "output_per_million": 12.0
     },
+    "grok-4.7": {
+      "$comment": "Cursor/xAI standard list price verified 2026-12-20: https://cursor.com/docs/models-and-pricing. Overrides models.dev cache_write bug ($0.50).",
+      "input_per_million": 2.0,
+      "cache_write_per_million": 2.0,
+      "cache_read_per_million": 0.5,
+      "output_per_million": 6.0,
+      "input_above_200k_per_million": 4.0,
+      "cache_write_above_200k_per_million": 4.0,
+      "cache_read_above_200k_per_million": 1.0,
+      "output_above_200k_per_million": 12.0
+    },
+    "grok-4.7-fast": {
+      "$comment": "Cursor Grok 4.7 Fast list price verified 2026-12-20: https://cursor.com/docs/models-and-pricing.",
+      "input_per_million": 4.0,
+      "cache_write_per_million": 4.0,
+      "cache_read_per_million": 1.0,
+      "output_per_million": 12.0
+    },
+    "grok-4.7-500k": {
+      "$comment": "Cursor Grok 4.7 500k list price verified 2026-12-20: https://cursor.com/docs/models-and-pricing.",
+      "input_per_million": 4.0,
+      "cache_write_per_million": 4.0,
+      "cache_read_per_million": 1.0,
+      "output_per_million": 12.0
+    },
+    "grok-4.7-500k-fast": {
+      "$comment": "Cursor Grok 4.7 500k Fast list price verified 2026-12-20 (1.5x of 500k, not 2x): https://cursor.com/docs/models-and-pricing.",
+      "input_per_million": 6.0,
+      "cache_write_per_million": 6.0,
+      "cache_read_per_million": 1.5,
+      "output_per_million": 18.0
+    },
     "kimi-k2.7-code": {
       "$comment": "Cursor's published Kimi K2.7 Code rates. Public catalogs disagree (some bare keys are $0), so this override wins.",
       "input_per_million": 0.95,
@@ -150,6 +200,62 @@
       "cache_read_per_million": 1.0,
       "output_per_million": 50.0
     },
+    "claude-opus-5-5": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Cache hits are 0.05x input.",
+      "input_per_million": 4.0,
+      "cache_write_per_million": 5.0,
+      "cache_read_per_million": 0.2,
+      "output_per_million": 20.0
+    },
+    "claude-opus-5-5-fast": {
+      "$comment": "Anthropic Opus 5.5 fast mode (2x standard) verified 2026-12-20: https://platform.claude.com/docs/en/build-with-claude/fast-mode. Overrides models.dev cache_write bug ($8.00).",
+      "input_per_million": 8.0,
+      "cache_write_per_million": 10.0,
+      "cache_read_per_million": 0.4,
+      "output_per_million": 40.0
+    },
+    "claude-fable-5-1": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Cache hits are 0.025x input.",
+      "input_per_million": 10.0,
+      "cache_write_per_million": 12.5,
+      "cache_read_per_million": 0.25,
+      "output_per_million": 50.0
+    },
+    "claude-fable-5-2": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Cache hits are 0.025x input.",
+      "input_per_million": 8.0,
+      "cache_write_per_million": 10.0,
+      "cache_read_per_million": 0.2,
+      "output_per_million": 40.0
+    },
+    "claude-fable-5-2-fast": {
+      "$comment": "Anthropic Fable 5.2 fast mode (2x standard) verified 2026-12-20: https://platform.claude.com/docs/en/build-with-claude/fast-mode.",
+      "input_per_million": 16.0,
+      "cache_write_per_million": 20.0,
+      "cache_read_per_million": 0.4,
+      "output_per_million": 80.0
+    },
+    "claude-mythos-5-1": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Cache hits are 0.025x input.",
+      "input_per_million": 10.0,
+      "cache_write_per_million": 12.5,
+      "cache_read_per_million": 0.25,
+      "output_per_million": 50.0
+    },
+    "claude-mythos-5-2": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Cache hits are 0.025x input.",
+      "input_per_million": 8.0,
+      "cache_write_per_million": 10.0,
+      "cache_read_per_million": 0.2,
+      "output_per_million": 40.0
+    },
+    "claude-mythos-5-2-fast": {
+      "$comment": "Anthropic Mythos 5.2 fast mode (2x standard) verified 2026-12-20: https://platform.claude.com/docs/en/build-with-claude/fast-mode.",
+      "input_per_million": 16.0,
+      "cache_write_per_million": 20.0,
+      "cache_read_per_million": 0.4,
+      "output_per_million": 80.0
+    },
     "claude-sonnet-5": {
       "$comment": "Anthropic made the original Sonnet 5 launch rate its standard price; this overrides stale catalog entries.",
       "input_per_million": 2.0,
@@ -163,6 +269,29 @@
       "cache_write_per_million": 2.5,
       "cache_read_per_million": 0.1,
       "output_per_million": 10.0
+    },
+    "claude-haiku-5-5": {
+      "$comment": "Anthropic standard price verified 2026-12-20: https://platform.claude.com/docs/en/about-claude/pricing. Prompts >100k combined input tokens use the higher tier.",
+      "input_per_million": 0.1,
+      "cache_write_per_million": 0.125,
+      "cache_read_per_million": 0.01,
+      "output_per_million": 0.5,
+      "long_context_threshold_tokens": 100000,
+      "input_above_200k_per_million": 0.5,
+      "cache_write_above_200k_per_million": 0.625,
+      "cache_read_above_200k_per_million": 0.05,
+      "output_above_200k_per_million": 2.5
+    },
+    "claude-sonnet-4-20250514": {
+      "$comment": "Retained historical Sonnet 4 rate after bare-key removal from public catalogs. https://platform.claude.com/docs/en/about-claude/pricing.",
+      "input_per_million": 3.0,
+      "cache_write_per_million": 3.75,
+      "cache_read_per_million": 0.3,
+      "output_per_million": 15.0,
+      "input_above_200k_per_million": 6.0,
+      "cache_write_above_200k_per_million": 7.5,
+      "cache_read_above_200k_per_million": 0.6,
+      "output_above_200k_per_million": 22.5
     },
     "claude-4-sonnet-1m": {
       "$comment": "Cursor's long-context Sonnet 4 tier: the whole request bills at the >200k rate.",
@@ -416,6 +545,30 @@
       "cache_read_per_million": 1.25,
       "output_per_million": 75.0
     },
+    "gpt-6-cyber": {
+      "$comment": "Published Daybreak Standard API rate verified 2026-12-20: https://developers.openai.com/api/docs/pricing.",
+      "input_per_million": 20.0,
+      "cache_write_per_million": 25.0,
+      "cache_read_per_million": 2.0,
+      "output_per_million": 100.0,
+      "long_context_threshold_tokens": 272000,
+      "input_above_200k_per_million": 40.0,
+      "cache_write_above_200k_per_million": 50.0,
+      "cache_read_above_200k_per_million": 4.0,
+      "output_above_200k_per_million": 150.0
+    },
+    "gpt-6-rosalind": {
+      "$comment": "Published Rosalind Standard API rate verified 2026-12-20: https://developers.openai.com/api/docs/pricing.",
+      "input_per_million": 10.0,
+      "cache_write_per_million": 12.5,
+      "cache_read_per_million": 1.0,
+      "output_per_million": 50.0,
+      "long_context_threshold_tokens": 272000,
+      "input_above_200k_per_million": 20.0,
+      "cache_write_above_200k_per_million": 25.0,
+      "cache_read_above_200k_per_million": 2.0,
+      "output_above_200k_per_million": 75.0
+    },
     "gpt-rosalind-research": {
       "$comment": "Published API rate; billing starts 2026-10-05. Cache writes have no separate price.",
       "input_per_million": 5.0,
@@ -425,6 +578,9 @@
     }
   },
   "fast_multipliers": {
+    "claude-fable-5-2": 2.0,
+    "claude-mythos-5-2": 2.0,
+    "claude-opus-5-5": 2.0,
     "claude-opus-5": 2.0,
     "gpt-5": 2.0,
     "gpt-5.1-codex": 2.0,
@@ -447,9 +603,14 @@
     "gpt-5.6-luna": 2.0
   },
   "alias_rules": [
-    {"pattern": "(?i)^(?:models/)?gemini[- ]4[- ]carbon(?:-(?:low|medium|high)| \\((?:low|medium|high)\\))?$", "canonical": "gemini-4-carbon"},
-    {"pattern": "(?i)^(?:models/)?gemini[- ]4[- ]argon(?:-(?:low|medium|high)| \\((?:low|medium|high)\\))?$", "canonical": "gemini-4-argon"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini(?:[- ]4)?[- ]carbon(?:-(?:low|medium|high|xhigh)| \\((?:low|medium|high|xhigh)\\))?$", "canonical": "gemini-4-carbon"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini(?:[- ]4)?[- ]argon(?:-(?:low|medium|high|xhigh)| \\((?:low|medium|high|xhigh)\\))?$", "canonical": "gemini-4-argon"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini(?:[- ]4)?[- ]neon(?:-(?:low|medium|high|xhigh)| \\((?:low|medium|high|xhigh)\\))?$", "canonical": "gemini-4-neon"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini(?:[- ]4)?[- ]hydrogen(?:-(?:low|medium|high|xhigh)| \\((?:low|medium|high|xhigh)\\))?$", "canonical": "gemini-4-hydrogen"},
     {"pattern": "(?i)^gemini-4-hydrogen-tiered-(?:high|xhigh)$", "canonical": "gemini-4-hydrogen"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini(?:[- ]4)?[- ]helium(?:-eap)?(?:-(?:minimal|low|medium|high|xhigh)| \\((?:minimal|low|medium|high|xhigh)\\))?$", "canonical": "gemini-helium"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini-3\\.8-flash(?:-preview)?$", "canonical": "gemini-3.8-flash"},
+    {"pattern": "(?i)^(?:models/|gemini/)?gemini-3\\.6-flash(?:-preview)?$", "canonical": "gemini-3.6-flash"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "gpt-6.3-astra-fast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?-fast(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "gpt-6.3-astra-fast"},
     {"pattern": "^(?:(?:openai|openai-codex)/)?gpt-6\\.3-astra(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "gpt-6.3-astra"},
@@ -501,8 +662,16 @@
     { "pattern": "^(?:cursor-)?grok-4\\.6-fast(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.6-fast" },
     { "pattern": "^(?:cursor-)?grok-4\\.6(?:-(?:low|medium|high|xhigh))?-fast$", "canonical": "grok-4.6-fast" },
     { "pattern": "^(?:cursor-)?grok-4\\.6(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.6" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7-500k-fast(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.7-500k-fast" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7-500k(?:-(?:low|medium|high|xhigh))?-fast$", "canonical": "grok-4.7-500k-fast" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7-500k(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.7-500k" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7-fast(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.7-fast" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7(?:-(?:low|medium|high|xhigh))?-fast$", "canonical": "grok-4.7-fast" },
+    { "pattern": "^(?:cursor-|xai/)?grok-4\\.7(?:-latest)?(?:-(?:low|medium|high|xhigh))?$", "canonical": "grok-4.7" },
     { "pattern": "^kimi-k2\\.7(?:-code)?$", "canonical": "kimi-k2.7-code" },
     { "pattern": "^kimi-k2p7(?:-code)?$", "canonical": "kimi-k2.7-code" },
+    { "pattern": "^kimi-k3\\.1(?:-pro)?-highspeed(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "moonshot/kimi-k3.1-pro-highspeed" },
+    { "pattern": "^kimi-k3\\.1(?:-pro)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "moonshot/kimi-k3.1-pro" },
     { "pattern": "^kimi-k3(?:-code)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "kimi-k3" },
     { "pattern": "^claude-4\\.5-haiku(?:-thinking)?$", "canonical": "claude-haiku-4-5" },
     { "pattern": "^claude-4\\.5-opus-(?:low|medium|high)(?:-thinking)?$", "canonical": "claude-opus-4-5" },
@@ -518,9 +687,19 @@
     { "pattern": "^claude-opus-4-7(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-opus-4-7" },
     { "pattern": "^claude-opus-4-8(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "claude-opus-4-8-fast" },
     { "pattern": "^claude-opus-4-8(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-opus-4-8" },
+    { "pattern": "^(?:anthropic/)?claude-opus-5(?:-|\\.)5(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "claude-opus-5-5-fast" },
+    { "pattern": "^(?:anthropic/)?claude-opus-5(?:-|\\.)5(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-opus-5-5" },
     { "pattern": "^claude-opus-5(?:\\[1m\\])?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "claude-opus-5-fast" },
     { "pattern": "^claude-opus-5(?:\\[1m\\])?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-opus-5" },
+    { "pattern": "^(?:anthropic/)?claude-fable-5(?:-|\\.)2(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "claude-fable-5-2-fast" },
+    { "pattern": "^(?:anthropic/)?claude-fable-5(?:-|\\.)2(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-fable-5-2" },
+    { "pattern": "^(?:anthropic/)?claude-fable-5(?:-|\\.)1(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-fable-5-1" },
     { "pattern": "^claude-fable-5(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-fable-5" },
+    { "pattern": "^(?:anthropic/)?claude-mythos-5(?:-|\\.)2(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?-fast$", "canonical": "claude-mythos-5-2-fast" },
+    { "pattern": "^(?:anthropic/)?claude-mythos-5(?:-|\\.)2(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-mythos-5-2" },
+    { "pattern": "^(?:anthropic/)?claude-mythos-5(?:-|\\.)1(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-mythos-5-1" },
+    { "pattern": "^(?:anthropic/)?claude-mythos-5(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-mythos-5" },
+    { "pattern": "^(?:anthropic/)?claude-haiku-5(?:-|\\.)5(?:\\[1m\\])?(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-haiku-5-5" },
     { "pattern": "^claude-sonnet-5(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-sonnet-5" },
     { "pattern": "^(?:anthropic/)?claude-sonnet-5(?:-|\\.)5(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-thinking)?(?:-(?:low|medium|high|xhigh|max))?$", "canonical": "claude-sonnet-5-5" },
     { "pattern": "^gemini-2\\.5-flash$", "canonical": "gemini-2.5-flash" },
@@ -563,6 +742,9 @@
     { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-5\\.5(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:none|low|medium|high|xhigh|extra-high|max|ultra))?-fast$", "canonical": "gpt-5.5-fast" },
     { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-5\\.5(?:-\\d{4}-?\\d{2}-?\\d{2})?-fast(?:-(?:none|low|medium|high|xhigh|extra-high|max|ultra))?$", "canonical": "gpt-5.5-fast" },
     { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-5\\.5(?:-\\d{4}-?\\d{2}-?\\d{2})?(?:-(?:none|low|medium|high|xhigh|extra-high|max|ultra))?$", "canonical": "gpt-5.5" },
+    { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-6-cyber(?:-\\d{4}-?\\d{2}-?\\d{2})?$", "canonical": "gpt-6-cyber" },
+    { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-6-rosalind(?:-research)?(?:-\\d{4}-?\\d{2}-?\\d{2})?$", "canonical": "gpt-6-rosalind" },
+    { "pattern": "^(?:(?:openai|openai-codex)/)?gpt-5\\.5-rosalind-(?:research|discovery)(?:-\\d{4}-?\\d{2}-?\\d{2})?$", "canonical": "gpt-rosalind-research" },
     { "pattern": "^(?:gpt-)?daybreak-blue-latest$", "canonical": "gpt-5.6-sol" },
     { "pattern": "^(?:gpt-)?daybreak-red-latest$", "canonical": "gpt-5.6-cyber" },
     { "pattern": "^gpt-5\\.6(?:-(?:none|low|medium|high|xhigh|max|ultra))?-fast$", "canonical": "gpt-5.6-sol-fast" },
@@ -577,6 +759,9 @@
     { "pattern": "^kimi-k2\\.5$", "canonical": "moonshot/kimi-k2.5" },
     { "pattern": "^kimi-k2p5$", "canonical": "moonshot/kimi-k2.5" },
     { "pattern": "^glm-5\\.2(?:-(?:high|max))?$", "canonical": "glm-5.2" },
+    { "pattern": "^glm-5\\.3-flash$", "canonical": "zai/glm-5.3-flash" },
+    { "pattern": "^glm-5\\.3(?:-(?:high|max))?$", "canonical": "glm-5.3" },
+    { "pattern": "^glm-5\\.4(?:-(?:high|max))?$", "canonical": "zai/glm-5.4" },
     { "pattern": "^[Pp]remium \\((?:[Gg][Pp][Tt]-5\\.3-[Cc]odex|[Cc]odex 5\\.3)\\)$", "canonical": "gpt-5.3-codex" },
     { "pattern": "(?i)^Composer 2\\.5 Fast \\(Auto[^)]*\\)$", "canonical": "composer-2.5-fast" },
     { "pattern": "(?i)^Composer 2\\.5 \\(Auto[^)]*\\)$", "canonical": "composer-2.5" },
@@ -586,17 +771,42 @@
     { "pattern": "(?i)^(?:Cursor )?Grok 4\\.5 \\(Auto[^)]*\\)$", "canonical": "grok-4.5" },
     { "pattern": "(?i)^(?:Cursor )?Grok 4\\.6 Fast \\(Auto[^)]*\\)$", "canonical": "grok-4.6-fast" },
     { "pattern": "(?i)^(?:Cursor )?Grok 4\\.6 \\(Auto[^)]*\\)$", "canonical": "grok-4.6" },
+    { "pattern": "(?i)^(?:Cursor )?Grok 4\\.7 500k Fast \\(Auto[^)]*\\)$", "canonical": "grok-4.7-500k-fast" },
+    { "pattern": "(?i)^(?:Cursor )?Grok 4\\.7 500k \\(Auto[^)]*\\)$", "canonical": "grok-4.7-500k" },
+    { "pattern": "(?i)^(?:Cursor )?Grok 4\\.7 Fast \\(Auto[^)]*\\)$", "canonical": "grok-4.7-fast" },
+    { "pattern": "(?i)^(?:Cursor )?Grok 4\\.7 \\(Auto[^)]*\\)$", "canonical": "grok-4.7" },
     { "pattern": "(?i)^(?:Claude )?Haiku 4\\.5 \\(Auto[^)]*\\)$", "canonical": "claude-haiku-4-5" },
+    { "pattern": "(?i)^(?:Claude )?Haiku 5\\.5 \\(Auto[^)]*\\)$", "canonical": "claude-haiku-5-5" },
     { "pattern": "(?i)^(?:Claude )?Opus 4\\.8 \\(Auto[^)]*\\)$", "canonical": "claude-opus-4-8" },
+    { "pattern": "(?i)^(?:Claude )?Opus 5\\.5 \\(Auto[^)]*\\)$", "canonical": "claude-opus-5-5" },
     { "pattern": "(?i)^(?:Claude )?Opus 5 \\(Auto[^)]*\\)$", "canonical": "claude-opus-5" },
+    { "pattern": "(?i)^(?:Claude )?Sonnet 5\\.5 \\(Auto[^)]*\\)$", "canonical": "claude-sonnet-5-5" },
     { "pattern": "(?i)^(?:Claude )?Sonnet 5 \\(Auto[^)]*\\)$", "canonical": "claude-sonnet-5" },
+    { "pattern": "(?i)^(?:Claude )?Fable 5\\.2 \\(Auto[^)]*\\)$", "canonical": "claude-fable-5-2" },
+    { "pattern": "(?i)^(?:Claude )?Fable 5\\.1 \\(Auto[^)]*\\)$", "canonical": "claude-fable-5-1" },
     { "pattern": "(?i)^(?:Claude )?Fable 5 \\(Auto[^)]*\\)$", "canonical": "claude-fable-5" },
     { "pattern": "(?i)^GPT-5\\.5 \\(Auto[^)]*\\)$", "canonical": "gpt-5.5" },
     { "pattern": "(?i)^GPT-5\\.6 Sol \\(Auto[^)]*\\)$", "canonical": "gpt-5.6-sol" },
     { "pattern": "(?i)^GPT-5\\.6 Terra \\(Auto[^)]*\\)$", "canonical": "gpt-5.6-terra" },
     { "pattern": "(?i)^GPT-5\\.6 Luna \\(Auto[^)]*\\)$", "canonical": "gpt-5.6-luna" },
+    { "pattern": "(?i)^GPT-6\\.3 Astra \\(Auto[^)]*\\)$", "canonical": "gpt-6.3-astra" },
+    { "pattern": "(?i)^GPT-6\\.2 Astra \\(Auto[^)]*\\)$", "canonical": "gpt-6.2-astra" },
+    { "pattern": "(?i)^GPT-6\\.2 Sol \\(Auto[^)]*\\)$", "canonical": "gpt-6.2-sol" },
+    { "pattern": "(?i)^GPT-6\\.1 Sol \\(Auto[^)]*\\)$", "canonical": "gpt-6.1-sol" },
+    { "pattern": "(?i)^GPT-6\\.1 Terra \\(Auto[^)]*\\)$", "canonical": "gpt-6.1-terra" },
+    { "pattern": "(?i)^GPT-6 Astra \\(Auto[^)]*\\)$", "canonical": "gpt-6-astra" },
+    { "pattern": "(?i)^GPT-6 Sol \\(Auto[^)]*\\)$", "canonical": "gpt-6-sol" },
+    { "pattern": "(?i)^GPT-6 Luna \\(Auto[^)]*\\)$", "canonical": "gpt-6-luna" },
     { "pattern": "(?i)^Gemini 3\\.1 Pro \\(Auto[^)]*\\)$", "canonical": "gemini-3.1-pro-preview" },
+    { "pattern": "(?i)^Gemini 3\\.8 Flash \\(Auto[^)]*\\)$", "canonical": "gemini-3.8-flash" },
+    { "pattern": "(?i)^Gemini (?:4 )?Carbon \\(Auto[^)]*\\)$", "canonical": "gemini-4-carbon" },
+    { "pattern": "(?i)^Gemini (?:4 )?Neon \\(Auto[^)]*\\)$", "canonical": "gemini-4-neon" },
+    { "pattern": "(?i)^Gemini (?:4 )?Hydrogen \\(Auto[^)]*\\)$", "canonical": "gemini-4-hydrogen" },
+    { "pattern": "(?i)^Gemini (?:4 )?Helium \\(Auto[^)]*\\)$", "canonical": "gemini-helium" },
     { "pattern": "(?i)^GLM 5\\.2 \\(Auto[^)]*\\)$", "canonical": "glm-5.2" },
+    { "pattern": "(?i)^GLM 5\\.3 Flash \\(Auto[^)]*\\)$", "canonical": "zai/glm-5.3-flash" },
+    { "pattern": "(?i)^GLM 5\\.3 \\(Auto[^)]*\\)$", "canonical": "glm-5.3" },
+    { "pattern": "(?i)^GLM 5\\.4 \\(Auto[^)]*\\)$", "canonical": "zai/glm-5.4" },
     { "pattern": "(?i)^Kimi K3 \\(Auto[^)]*\\)$", "canonical": "kimi-k3" }
   ]
 }

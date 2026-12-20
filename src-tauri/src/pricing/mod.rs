@@ -208,6 +208,194 @@ mod bundled_resource_tests {
     }
 
     #[test]
+    fn december_2026_new_models_overrides_and_date_boundaries_match_official_cards() {
+        let pricing = test_bundled_pricing();
+        let assert_rates = |model: &str, expected: [f64; 4]| {
+            let rates = pricing.resolve(model).unwrap_or_else(|| panic!("{model}"));
+            assert_eq!(
+                [
+                    rates.input_per_million,
+                    rates.cache_write_per_million,
+                    rates.cache_read_per_million,
+                    rates.output_per_million,
+                ],
+                expected,
+                "{model}"
+            );
+        };
+
+        // Gemini Helium
+        for model in [
+            "gemini-helium",
+            "models/gemini-helium",
+            "Gemini Helium (XHigh)",
+            "gemini-4-helium-eap",
+        ] {
+            assert_rates(model, [1.5, 1.5, 0.075, 7.5]);
+        }
+
+        // Gemini 3.8 Flash and 3.6 Flash promo boundary (2027-01-01 UTC)
+        let before = "2026-12-31T23:59:59.999Z".parse().unwrap();
+        let after = "2027-01-01T00:00:00Z".parse().unwrap();
+        for model in ["gemini-3.8-flash", "gemini-3.6-flash"] {
+            for (tokens, std_cost) in [
+                (
+                    TokenBreakdown {
+                        input: 1_000_000,
+                        ..Default::default()
+                    },
+                    1.5,
+                ),
+                (
+                    TokenBreakdown {
+                        cache_read: 1_000_000,
+                        ..Default::default()
+                    },
+                    0.15,
+                ),
+                (
+                    TokenBreakdown {
+                        output: 1_000_000,
+                        ..Default::default()
+                    },
+                    7.5,
+                ),
+            ] {
+                assert!(
+                    (pricing
+                        .estimated_cost_at(model, tokens, true, before)
+                        .unwrap()
+                        - std_cost * 0.5)
+                        .abs()
+                        < 1e-12,
+                    "{model} before"
+                );
+                assert!(
+                    (pricing
+                        .estimated_cost_at(model, tokens, true, after)
+                        .unwrap()
+                        - std_cost)
+                        .abs()
+                        < 1e-12,
+                    "{model} after"
+                );
+            }
+        }
+
+        // Claude Opus 5.5 / Fable / Mythos / retained Sonnet 4
+        assert_rates("claude-opus-5-5", [4.0, 5.0, 0.2, 20.0]);
+        assert_rates("claude-opus-5-5-fast", [8.0, 10.0, 0.4, 40.0]);
+        assert_rates("claude-opus-5.5-high-fast", [8.0, 10.0, 0.4, 40.0]);
+        assert_rates("claude-fable-5-1", [10.0, 12.5, 0.25, 50.0]);
+        assert_rates("claude-fable-5-2", [8.0, 10.0, 0.2, 40.0]);
+        assert_rates("claude-fable-5-2-fast", [16.0, 20.0, 0.4, 80.0]);
+        assert_rates("claude-mythos-5-1", [10.0, 12.5, 0.25, 50.0]);
+        assert_rates("claude-mythos-5-2", [8.0, 10.0, 0.2, 40.0]);
+        assert_rates("claude-mythos-5-2-fast", [16.0, 20.0, 0.4, 80.0]);
+        assert_rates("claude-sonnet-4-20250514", [3.0, 3.75, 0.3, 15.0]);
+        assert_rates("claude-4-sonnet", [3.0, 3.75, 0.3, 15.0]);
+
+        // Claude Haiku 5.5 prompt-length threshold at 100,000 combined input tokens
+        let haiku_short = TokenBreakdown {
+            input: 40_000,
+            cache_write_5m: 30_000,
+            cache_read: 30_000,
+            output: 10_000,
+            ..Default::default()
+        };
+        let haiku_short_expected =
+            (40_000.0 * 0.1 + 30_000.0 * 0.125 + 30_000.0 * 0.01 + 10_000.0 * 0.5) / 1_000_000.0;
+        assert!(
+            (pricing
+                .estimated_cost_dollars("claude-haiku-5-5", haiku_short, true)
+                .unwrap()
+                - haiku_short_expected)
+                .abs()
+                < 1e-12
+        );
+        let haiku_long = TokenBreakdown {
+            cache_read: 30_001,
+            ..haiku_short
+        };
+        let haiku_long_expected =
+            (40_000.0 * 0.5 + 30_000.0 * 0.625 + 30_001.0 * 0.05 + 10_000.0 * 2.5) / 1_000_000.0;
+        assert!(
+            (pricing
+                .estimated_cost_dollars("claude-haiku-5-5", haiku_long, true)
+                .unwrap()
+                - haiku_long_expected)
+                .abs()
+                < 1e-12
+        );
+
+        // Grok 4.7 variants (overrides models.dev cache_write bug and 1.5x 500k-fast)
+        assert_rates("grok-4.7", [2.0, 2.0, 0.5, 6.0]);
+        assert_rates("grok-4.7-fast", [4.0, 4.0, 1.0, 12.0]);
+        assert_rates("grok-4.7-500k", [4.0, 4.0, 1.0, 12.0]);
+        assert_rates("grok-4.7-500k-fast", [6.0, 6.0, 1.5, 18.0]);
+        let grok_long = TokenBreakdown {
+            input: 200_001,
+            output: 100_000,
+            ..Default::default()
+        };
+        assert!(
+            (pricing
+                .estimated_cost_dollars("grok-4.7", grok_long, true)
+                .unwrap()
+                - (200_001.0 * 4.0 + 100_000.0 * 12.0) / 1_000_000.0)
+                .abs()
+                < 1e-12
+        );
+
+        // OpenAI GPT-6 Cyber and GPT-6 Rosalind (272k long-context threshold)
+        assert_rates("gpt-6-cyber", [20.0, 25.0, 2.0, 100.0]);
+        assert_rates("gpt-6-rosalind", [10.0, 12.5, 1.0, 50.0]);
+        let gpt_long = TokenBreakdown {
+            input: 272_001,
+            output: 10_000,
+            ..Default::default()
+        };
+        assert!(
+            (pricing
+                .estimated_cost_dollars("gpt-6-cyber", gpt_long, true)
+                .unwrap()
+                - (272_001.0 * 40.0 + 10_000.0 * 150.0) / 1_000_000.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (pricing
+                .estimated_cost_dollars("gpt-6-rosalind", gpt_long, true)
+                .unwrap()
+                - (272_001.0 * 20.0 + 10_000.0 * 75.0) / 1_000_000.0)
+                .abs()
+                < 1e-12
+        );
+
+        // GLM 5.3 / 5.3-flash / 5.4 and Kimi K3.1 Pro aliases
+        let assert_rates_approx = |model: &str, expected: [f64; 4]| {
+            let rates = pricing.resolve(model).unwrap_or_else(|| panic!("{model}"));
+            let actual = [
+                rates.input_per_million,
+                rates.cache_write_per_million,
+                rates.cache_read_per_million,
+                rates.output_per_million,
+            ];
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert!(
+                    (a - e).abs() < 1e-12,
+                    "{model}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        };
+        assert_rates_approx("glm-5.3", [1.4, 1.4, 0.26, 4.4]);
+        assert_rates_approx("glm-5.3-flash", [0.15, 0.0, 0.03, 0.5]);
+        assert_rates_approx("glm-5.4", [1.4, 0.0, 0.26, 4.4]);
+        assert_rates_approx("kimi-k3.1-pro", [2.0, 2.0, 0.2, 10.0]);
+        assert_rates_approx("kimi-k3.1-pro-highspeed", [4.0, 4.0, 0.2, 20.0]);
+    }
+
+    #[test]
     fn bundled_engine_prices_cache_and_long_context_buckets() {
         let pricing = test_bundled_pricing();
         let cost = pricing

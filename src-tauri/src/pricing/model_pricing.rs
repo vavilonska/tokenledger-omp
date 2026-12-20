@@ -160,6 +160,13 @@ impl ModelPricing {
         {
             return rates.scaled(0.5);
         }
+        const GEMINI_FLASH_STANDARD_START: chrono::NaiveDate =
+            chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        if matches!(model, "gemini-3.8-flash" | "gemini-3.6-flash")
+            && timestamp.date_naive() < GEMINI_FLASH_STANDARD_START
+        {
+            return rates.scaled(0.5);
+        }
         let base = model.strip_suffix("-fast").unwrap_or(model);
         if !matches!(base, "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra") {
             return rates;

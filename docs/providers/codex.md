@@ -192,7 +192,7 @@ Codex amounts in the overview, usage rows, details, tray and shares are always c
 credits and displayed in USD. Other providers keep their own pricing. The comparison below
 explains why the equivalent can differ from API list prices; it is not a second charge.
 
-Standard list rates per million tokens (GPT-5.6 Sol list rates verified on 2026-12-04):
+Standard list rates per million tokens (rates verified on 2026-12-20; GPT-5.6 Sol list rates verified on 2026-12-04):
 
 | Model         | Standard API input / cached / output (USD) | Codex input / cached / output (credits) | API Fast | Purchased credit Fast |
 | ------------- | ------------------------------------------ | --------------------------------------- | -------- | --------------------- |

@@ -1,4 +1,4 @@
-//! Codex purchased-credit rate card; currently listed rates verified 2026-12-04:
+//! Codex purchased-credit rate card; currently listed rates verified 2026-12-20:
 //! https://learn.chatgpt.com/docs/pricing#token-rates
 //! https://learn.chatgpt.com/docs/agent-configuration/speed
 //! Kept separate from API catalogs, promotions, Batch/Flex and API Fast rates.
@@ -86,6 +86,8 @@ pub(super) fn equivalent_usd_at(
         "gpt-5.6-terra" => (50.0, 5.0, 300.0, 2.0),
         "gpt-5.6-luna" => (5.0, 0.5, 30.0, 2.0),
         "gpt-5.6-cyber" => (312.5, 31.25, 1875.0, 2.0),
+        // Promotional rate available at least through 2026-12-31 per learn.chatgpt.com/docs/pricing#token-rates.
+        "gpt-6-rosalind" => (250.0, 25.0, 1250.0, 1.0),
         "gpt-rosalind-research" => (125.0, 12.5, 625.0, 1.0),
         // Historical rows retained after removal from the current published card.
         "gpt-5.5" => (125.0, 12.5, 750.0, 2.0),
@@ -175,6 +177,44 @@ mod tests {
         assert_eq!(
             equivalent_usd(&pricing, "gpt-rosalind-research", tokens),
             Some(30.5)
+        );
+        assert_eq!(
+            equivalent_usd(&pricing, "gpt-6-rosalind", tokens),
+            Some(61.0)
+        );
+        assert_eq!(
+            equivalent_usd(&pricing, "gpt-5.5-rosalind-research", tokens),
+            Some(30.5)
+        );
+        assert_eq!(
+            equivalent_usd(&pricing, "gpt-5.5-rosalind-discovery", tokens),
+            Some(30.5)
+        );
+        assert_eq!(
+            equivalent_usd(&pricing, "gpt-6.3-astra", tokens),
+            Some(48.4)
+        );
+        assert_eq!(
+            equivalent_usd(
+                &pricing,
+                "gpt-6.3-astra",
+                TokenBreakdown {
+                    speed: RequestSpeed::Fast,
+                    ..tokens
+                }
+            ),
+            Some(96.8)
+        );
+        assert_eq!(
+            equivalent_usd(
+                &pricing,
+                "gpt-6.3-astra",
+                TokenBreakdown {
+                    speed: RequestSpeed::Ultrafast,
+                    ..tokens
+                }
+            ),
+            None
         );
     }
 

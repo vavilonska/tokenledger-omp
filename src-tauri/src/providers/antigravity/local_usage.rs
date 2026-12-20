@@ -43,10 +43,10 @@ pub(in crate::providers) fn safe_model_name(raw: &str) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^(?:",
-            r"(?:models/)?gemini[- ][2-9](?:\.[0-9])?[- ](?:carbon|neon|argon|hydrogen|pro|flash|ultra)(?:[- ](?:lite|image|live|preview|tiered)){0,2}",
+            r"(?:models/)?gemini(?:[- ][2-9](?:\.[0-9])?[- ](?:carbon|neon|argon|hydrogen|helium|pro|flash|ultra)|[- ](?:carbon|neon|argon|hydrogen|helium))(?:[- ](?:lite|image|live|preview|tiered)){0,2}",
             r"|claude[- ](?:haiku|sonnet|opus|fable)[- ][3-9](?:[.-][0-9])?(?:-20[0-9]{6})?",
             r"|gpt[- ](?:oss[- ](?:20b|120b)|[4-9](?:\.[0-9]|o)?(?:[- ](?:astra|sol|luna|terra|mini|nano|codex|pro))?)",
-            r")(?:-(?:thinking|low|medium|high|xhigh|extra|max)| \((?:thinking|low|medium|high|xhigh|extra|max)\))?$"
+            r")(?:-(?:thinking|minimal|low|medium|high|xhigh|extra|max)| \((?:thinking|minimal|low|medium|high|xhigh|extra|max)\))?$"
         )).expect("valid model identifier grammar")
     });
     raw.len() <= 96 && raw.is_ascii() && NAME.is_match(raw)
@@ -923,24 +923,35 @@ fn model_slug(raw: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(value)
     };
-    let base = ["low", "medium", "high", "extra", "xhigh", "thinking"]
-        .into_iter()
-        .find_map(|effort| {
-            lower
-                .strip_suffix(effort)
-                .and_then(|prefix| prefix.strip_suffix('-'))
-                .or_else(|| {
-                    lower
-                        .strip_suffix(')')
-                        .and_then(|prefix| prefix.strip_suffix(effort))
-                        .and_then(|prefix| prefix.strip_suffix(" ("))
-                })
-        })
-        .unwrap_or(&lower);
+    let base = [
+        "minimal", "low", "medium", "high", "extra", "xhigh", "thinking",
+    ]
+    .into_iter()
+    .find_map(|effort| {
+        lower
+            .strip_suffix(effort)
+            .and_then(|prefix| prefix.strip_suffix('-'))
+            .or_else(|| {
+                lower
+                    .strip_suffix(')')
+                    .and_then(|prefix| prefix.strip_suffix(effort))
+                    .and_then(|prefix| prefix.strip_suffix(" ("))
+            })
+    })
+    .unwrap_or(&lower);
     match base {
         "gemini-3.1-pro" | "gemini 3.1 pro" => "gemini-3.1-pro-preview".into(),
+        "gemini-helium" | "gemini helium" | "gemini-4-helium" | "gemini 4 helium" => {
+            "gemini-helium".into()
+        }
+        "gemini-carbon" | "gemini carbon" => "gemini-4-carbon".into(),
+        "gemini-neon" | "gemini neon" => "gemini-4-neon".into(),
+        "gemini-hydrogen" | "gemini hydrogen" => "gemini-4-hydrogen".into(),
         "claude-sonnet-5.5" | "claude sonnet 5.5" => "claude-sonnet-5-5".into(),
         "claude-opus-5.5" | "claude opus 5.5" => "claude-opus-5-5".into(),
+        "claude-haiku-5.5" | "claude haiku 5.5" => "claude-haiku-5-5".into(),
+        "claude-fable-5.2" | "claude fable 5.2" => "claude-fable-5-2".into(),
+        "claude-fable-5.1" | "claude fable 5.1" => "claude-fable-5-1".into(),
         _ if base.contains(' ') => Cow::Owned(base.replace(' ', "-")),
         _ => {
             let length = base.len();
@@ -962,6 +973,7 @@ fn gemini_model(model: &str) -> bool {
         "gemini-4-carbon"
             | "gemini-4-neon"
             | "gemini-4-hydrogen"
+            | "gemini-helium"
             | "gemini-3.8-flash"
             | "gemini-3.7-flash"
             | "gemini-3.6-flash"
@@ -1387,6 +1399,61 @@ mod tests {
         let model = &week.model_usage.as_ref().unwrap()[0];
         assert_eq!(model.model, "gemini-4-hydrogen");
         assert_eq!(model.request_count, Some(3));
+    }
+
+    #[test]
+    fn native_helium_and_short_gemini_names_normalize_and_count_in_gemini_pool() {
+        let timestamp = time("2026-12-20T12:00:00Z");
+        let now = timestamp + Duration::seconds(1);
+        let window = Window {
+            start: timestamp - Duration::days(1),
+            reset: timestamp + Duration::days(6),
+        };
+        let events = [
+            "gemini-helium",
+            "Gemini Helium (XHigh)",
+            "gemini-helium-minimal",
+            "Gemini Neon (High)",
+        ]
+        .into_iter()
+        .map(|model| LocalEvent {
+            timestamp,
+            model: model.into(),
+            source: "Antigravity App",
+            tokens: TokenBreakdown {
+                input: 1_000_000,
+                cache_read: 0,
+                output: 0,
+                ..TokenBreakdown::default()
+            },
+            total: 1_000_000,
+            cache_usage: Some((0, 1_000_000)),
+            pricing_complete: true,
+        })
+        .collect();
+        let usage = aggregate(
+            native(events),
+            now,
+            &PRICING,
+            None,
+            true,
+            &mut [Week::new(window)],
+            false,
+        );
+        let daily = usage.last_30_days.unwrap();
+        assert_eq!(daily.tokens, 4_000_000);
+        assert!(daily.estimate_complete);
+        assert!((daily.estimated_cost_usd.unwrap() - 7.5).abs() < 1e-12);
+        let week = &usage.weekly_cycles[0];
+        assert_eq!(week.usage.tokens, 4_000_000);
+        assert!(week.usage.estimate_complete);
+        let models = week.model_usage.as_ref().unwrap();
+        let helium = models.iter().find(|m| m.model == "gemini-helium").unwrap();
+        assert_eq!(helium.request_count, Some(3));
+        assert!((helium.cost_usd.unwrap() - 4.5).abs() < 1e-12);
+        let neon = models.iter().find(|m| m.model == "gemini-4-neon").unwrap();
+        assert_eq!(neon.request_count, Some(1));
+        assert!((neon.cost_usd.unwrap() - 3.0).abs() < 1e-12);
     }
 
     #[test]
