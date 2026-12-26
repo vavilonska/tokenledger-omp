@@ -573,6 +573,62 @@ describe('weekly subscription projection', () => {
     expect(section).not.toHaveTextContent(/未知|估算分母|疑似非本机|≈/);
   });
 
+  it('shows both the shared threshold and the coverage gap without attributing usage', () => {
+    const cycle = dashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!, {
+      sharedUsedPercent: 4,
+      suspectedExternalPp: null,
+      denominatorPercent: null,
+      weeklyCredits: null,
+      coverageComplete: false,
+      hiddenReason: 'incompleteCoverage',
+    });
+    render(CycleUsageDetail, { title: 'Weekly plan equiv.', credits: true, cycles: [cycle] });
+    const card = screen.getByRole('region');
+    expect(card).toHaveTextContent('Shared usage is below the 5% threshold for a weekly estimate.');
+    expect(card).toHaveTextContent('Local activity records also have gaps.');
+    expect(card).not.toHaveTextContent(/attributed|Suspected non-local|≈/);
+    setLanguagePreference('simplifiedChinese');
+    expect(card).toHaveTextContent('共享进度未达到整周估算所需的 5%，本机用量记录也有缺口。');
+  });
+
+  it.each([
+    [0, 250, 'incompleteCoverage', 'Gaps in local activity'],
+    [5, 250, 'incompleteCoverage', 'Gaps in local activity'],
+    [4, 0, 'incompleteCoverage', 'Gaps in local activity'],
+    [4, 0, 'noUsage', 'No local credit usage'],
+    [4, 250, 'conflict', 'Conflicting quota readings'],
+    [4, 250, 'incompletePricing', 'Missing credit prices'],
+  ] as const)('keeps %s%% / %s cr / %s distinct', (shared, local, reason, message) => {
+    const cycle = dashboard().snapshot.usage.creditUsage!.weeklyCycles![0];
+    Object.assign(cycle.usage.subscriptionEstimate!, {
+      sharedUsedPercent: shared,
+      localCredits: local,
+      pricingComplete: reason !== 'incompletePricing',
+      weeklyCredits: null,
+      coverageComplete: false,
+      hiddenReason: reason,
+    });
+    const detail = subscriptionDetail(cycle);
+    expect(detail?.weekly).toBeNull();
+    expect(detail?.reason).toContain(message);
+  });
+
+  it('keeps a valid historical reference ahead of a low-progress coverage warning', () => {
+    const cycle = closedCycle();
+    Object.assign(cycle.usage.subscriptionEstimate!, {
+      sharedUsedPercent: 4,
+      coverageComplete: false,
+      hiddenReason: 'incompleteCoverage',
+    });
+    cycle.usage.referenceLimitUsd = 10 / 0.04;
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      weekly: '$250.00',
+      historical: true,
+      reason: null,
+    });
+  });
+
   function closedCycle() {
     const cycle = dashboard().snapshot.usage.creditUsage!.weeklyCycles![1];
     cycle.usage.referenceLimitUsd = 10 / 0.57;
@@ -842,6 +898,22 @@ describe('weekly subscription projection', () => {
       weekly: null,
       reference: false,
       formula: null,
+    });
+  });
+
+  it('shows a supplied local reference at exactly 5% without claiming full coverage', () => {
+    const { cycle, estimate } = referenceDashboard();
+    Object.assign(estimate, {
+      interval: null,
+      localCredits: 250,
+      sharedUsedPercent: 5,
+      weeklyCredits: 5000,
+    });
+    expect(subscriptionDetail(cycle)).toMatchObject({
+      weekly: '$200.00',
+      reference: true,
+      reason: null,
+      formula: '250 cr ÷ 5%',
     });
   });
 

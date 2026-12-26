@@ -7,7 +7,7 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use crate::models::{ProviderSnapshot, QuotaFormat, QuotaWindow, WeeklyQuotaCycle};
+use crate::models::{QuotaFormat, QuotaWindow, WeeklyQuotaCycle};
 
 struct Bucket {
     key: &'static str,
@@ -18,7 +18,8 @@ struct Bucket {
 }
 
 const WEEK_SECONDS: u64 = 7 * 24 * 60 * 60;
-const RESET_JITTER: Duration = Duration::minutes(5);
+pub(super) const RESET_JITTER: Duration = Duration::minutes(5);
+pub(super) const GEMINI_WEEKLY: &str = "geminiWeekly";
 const RETAINED_WEEKS_PER_POOL: usize = 16;
 
 const BUCKETS: [Bucket; 4] = [
@@ -32,7 +33,7 @@ const BUCKETS: [Bucket; 4] = [
     Bucket {
         key: "gemini-weekly",
         alias: None,
-        id: "geminiWeekly",
+        id: GEMINI_WEEKLY,
         label: "Weekly",
         period_seconds: WEEK_SECONDS,
     },
@@ -75,12 +76,16 @@ impl Measurement {
         if !(0.0..=1.0).contains(&remaining) {
             return None;
         }
-        let resets_at = bucket
-            .get("reset_time")
-            .and_then(Value::as_str)
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.to_utc())
-            .filter(|value| *value > DateTime::<Utc>::UNIX_EPOCH);
+        // Missing/empty timers and the CLI's epoch sentinels represent an
+        // untimed bucket. A malformed timer is not evidence of an idle reset.
+        let resets_at = match bucket.get("reset_time") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(value) => {
+                let reset = DateTime::parse_from_rfc3339(value.as_str()?).ok()?.to_utc();
+                (reset > DateTime::<Utc>::UNIX_EPOCH).then_some(reset)
+            }
+        };
         Some(Self {
             remaining,
             resets_at,
@@ -182,50 +187,167 @@ fn quota_report(
     }
 }
 
-/// Keep local history separate from the live report, which may come from a
-/// different account. Older observations cannot rewrite a superseded window.
-pub(crate) fn observe_weekly_quotas(
+/// The usage archive may predate quota receipts. It can establish a boundary,
+/// but without a reading it cannot establish a manual reset.
+#[derive(Clone, Copy)]
+pub(super) struct WeekAnchor {
+    pub start: DateTime<Utc>,
+    pub reset: DateTime<Utc>,
+    pub end: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+pub(super) struct WeeklyUpdate {
+    pub changed: bool,
+    pub gemini_end: Option<DateTime<Utc>>,
+    pub gemini_percent: Option<f64>,
+    pub uncertain_until: Option<DateTime<Utc>>,
+}
+
+fn cutover(
+    prior: WeekAnchor,
+    target: DateTime<Utc>,
+    before: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    // Cycle keys are in milliseconds, even when the report has finer precision.
+    let first = DateTime::from_timestamp_millis(prior.start.timestamp_millis() + 1)?;
+    let last = before
+        .min(prior.reset)
+        .checked_sub_signed(Duration::nanoseconds(1))?;
+    (first <= last).then(|| target.clamp(first, last))
+}
+
+/// Advance both pools once. Gemini's local usage projection consumes the exact
+/// committed cut and start, never a second inference from reset minus seven days.
+pub(super) fn observe_weekly_quotas(
     cycles: &mut Vec<WeeklyQuotaCycle>,
-    snapshot: &ProviderSnapshot,
-) -> bool {
-    let observed_at = snapshot.refreshed_at;
-    let mut changed = false;
-    for quota in &snapshot.quotas {
-        if quota.period_seconds != WEEK_SECONDS || quota.estimated {
+    quotas: &[QuotaWindow],
+    observed_at: DateTime<Utc>,
+    usage_anchor: Option<WeekAnchor>,
+) -> WeeklyUpdate {
+    let mut update = WeeklyUpdate::default();
+    for quota in quotas {
+        let gemini = quota.id == GEMINI_WEEKLY;
+        if (!gemini && quota.id != "claudeWeekly")
+            || quota.period_seconds != WEEK_SECONDS
+            || quota.estimated
+            || !quota.used_percent.is_finite()
+        {
             continue;
         }
-        let Some(reset) = quota.resets_at.filter(|reset| *reset > observed_at) else {
+        let mut latest = cycles.iter_mut().find(|cycle| cycle.quota_id == quota.id);
+        if latest
+            .as_ref()
+            .is_some_and(|row| observed_at < row.last_observed_at)
+        {
+            continue;
+        }
+        let mut prior = latest.as_ref().map(|row| WeekAnchor {
+            start: row.started_at,
+            reset: row.scheduled_reset_at,
+            end: row.ended_at,
+        });
+        if let Some(anchor) =
+            usage_anchor.filter(|a| gemini && prior.is_none_or(|p| p.start < a.start))
+        {
+            prior = Some(anchor);
+            latest = None;
+        }
+        let used = quota.used_percent.clamp(0.0, 100.0);
+        let Some(reset) = quota.resets_at else {
+            if let (Some(row), Some(anchor)) = (latest, prior) {
+                if quota.used_percent == 0.0
+                    && row.last_observed_used_percent >= 5.0
+                    && anchor.end.is_none()
+                    && observed_at < anchor.reset
+                    && observed_at.timestamp_millis() > anchor.start.timestamp_millis()
+                {
+                    row.ended_at = Some(observed_at);
+                    if gemini {
+                        update.gemini_end = row.ended_at;
+                    }
+                    update.changed = true;
+                }
+            }
             continue;
         };
-        let Some(start) = reset
-            .checked_sub_signed(Duration::weeks(1))
-            .filter(|start| *start <= observed_at)
-        else {
+        let Some(mut start) = reset.checked_sub_signed(Duration::weeks(1)) else {
             continue;
         };
-        let latest = cycles.iter_mut().find(|cycle| cycle.quota_id == quota.id);
-        if let Some(latest) = latest {
-            let shift = start - latest.started_at;
-            if shift < -RESET_JITTER || observed_at < latest.last_observed_at {
+        if reset <= observed_at {
+            continue;
+        }
+        let mut close = None;
+        let mut uncertain_until = None;
+        if let Some(anchor) = prior {
+            let shift = reset - anchor.reset;
+            if shift < -RESET_JITTER {
                 continue;
             }
-            if shift <= RESET_JITTER {
-                // Anchor to the first inferred start, rather than allowing successive
-                // small adjustments to drift across a previous week's boundary.
-                if latest.scheduled_reset_at != reset
-                    || latest.last_observed_at != observed_at
-                    || latest.last_observed_used_percent != quota.used_percent
+            let same = shift <= RESET_JITTER;
+            if let Some(end) = anchor.end {
+                // An idle report closed the segment without opening another.
+                // Neither a replay nor a resumed timer can reopen it.
+                if observed_at < end || (same && end == anchor.reset) {
+                    continue;
+                }
+                start = if same { end } else { start.max(end) };
+            } else if same {
+                if let Some(row) = latest.as_ref().filter(|row| {
+                    let old = row.last_observed_used_percent;
+                    observed_at < anchor.reset
+                        && ((quota.used_percent == 0.0 && old >= 5.0)
+                            || (used > 0.0 && old - used >= 10.0))
+                }) {
+                    let (target, before) = if used == 0.0 {
+                        (observed_at, reset)
+                    } else {
+                        (row.last_observed_at, observed_at)
+                    };
+                    let Some(at) = cutover(anchor, target, before).filter(|at| *at <= observed_at)
+                    else {
+                        continue;
+                    };
+                    start = at;
+                    close = Some(at);
+                    if used != 0.0 && observed_at - at > Duration::minutes(10) {
+                        uncertain_until = Some(observed_at);
+                    }
+                } else {
+                    start = anchor.start;
+                }
+            } else if start.timestamp_millis() > anchor.start.timestamp_millis() {
+                close = Some(start.min(anchor.reset));
+            } else {
+                // A shifted nominal week may still begin before a manual cut.
+                // Keep the real boundary rather than overlap the closed segment.
+                start = anchor.start;
+            }
+        }
+        if start > observed_at {
+            continue;
+        }
+        if gemini {
+            update.gemini_end = close;
+            update.gemini_percent = Some(quota.used_percent);
+            update.uncertain_until = uncertain_until;
+        }
+        if let Some(row) = latest {
+            if row.started_at == start {
+                if row.scheduled_reset_at != reset
+                    || row.last_observed_at != observed_at
+                    || row.last_observed_used_percent != used
                 {
-                    latest.scheduled_reset_at = reset;
-                    latest.last_observed_at = observed_at;
-                    latest.last_observed_used_percent = quota.used_percent;
-                    changed = true;
+                    row.scheduled_reset_at = reset;
+                    row.last_observed_at = observed_at;
+                    row.last_observed_used_percent = used;
+                    update.changed = true;
                 }
                 continue;
             }
-            // An overlapping observation implies an earlier cutover, not a
-            // provider-attested reset time or a usage attribution.
-            latest.ended_at = Some(latest.scheduled_reset_at.min(start));
+            if close.is_some() {
+                row.ended_at = close;
+            }
         }
         cycles.push(WeeklyQuotaCycle {
             quota_id: quota.id.clone(),
@@ -233,7 +355,7 @@ pub(crate) fn observe_weekly_quotas(
             scheduled_reset_at: reset,
             ended_at: None,
             last_observed_at: observed_at,
-            last_observed_used_percent: quota.used_percent,
+            last_observed_used_percent: used,
         });
         cycles.sort_unstable_by(|left, right| {
             right
@@ -249,9 +371,15 @@ pub(crate) fn observe_weekly_quotas(
             retained += 1;
             retained <= RETAINED_WEEKS_PER_POOL
         });
-        changed = true;
+        update.changed = true;
     }
-    changed
+    for cycle in cycles {
+        if cycle.ended_at.is_none() && cycle.scheduled_reset_at <= observed_at {
+            cycle.ended_at = Some(cycle.scheduled_reset_at);
+            update.changed = true;
+        }
+    }
+    update
 }
 
 fn read_json_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, QuotaParseError> {
@@ -621,6 +749,57 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn invalid_timers_are_not_idle_observations() {
+        for timer in [json!("garbage"), json!(42), json!({}), json!(false)] {
+            let payload = json!({"quota":{
+                "gemini-weekly":{"remaining_fraction":1,"reset_time":timer},
+                "claude-weekly":{"remaining_fraction":0.5}
+            }});
+            let (_, windows) =
+                active_statusline(&serde_json::to_vec(&payload).unwrap(), now()).unwrap();
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].id, "claudeWeekly");
+        }
+        for timer in [
+            json!(null),
+            json!(""),
+            json!("0001-01-01T00:00:00Z"),
+            json!("1970-01-01T00:00:00Z"),
+        ] {
+            let payload =
+                json!({"quota":{"gemini-weekly":{"remaining_fraction":1,"reset_time":timer}}});
+            let (_, windows) =
+                active_statusline(&serde_json::to_vec(&payload).unwrap(), now()).unwrap();
+            assert_eq!((windows[0].used_percent, windows[0].resets_at), (0.0, None));
+        }
+    }
+
+    #[test]
+    fn cut_requires_a_distinct_millisecond_inside_the_old_window() {
+        let start = now() + Duration::microseconds(100);
+        let reset = start + Duration::weeks(1);
+        let mut quota = Measurement {
+            remaining: 0.5,
+            resets_at: Some(reset),
+        }
+        .into_window(&BUCKETS[1]);
+        let mut history = Vec::new();
+        let mut observe = |at, used| {
+            quota.used_percent = used;
+            observe_weekly_quotas(&mut history, std::slice::from_ref(&quota), at, None)
+        };
+        observe(start, 50.0);
+        assert!(!observe(start + Duration::microseconds(1), 10.0).changed);
+        assert!(!observe(start + Duration::microseconds(2), 0.0).changed);
+        let cut = observe(start + Duration::seconds(1), 10.0);
+        let first = now() + Duration::milliseconds(1);
+        assert_eq!(cut.gemini_end, Some(first));
+        assert_eq!(history[0].started_at, first);
+        assert_eq!(history[1].ended_at, Some(first));
+        assert_eq!(history[1].last_observed_used_percent, 50.0);
     }
 
     #[test]

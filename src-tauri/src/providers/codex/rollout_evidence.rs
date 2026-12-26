@@ -13,7 +13,7 @@ use super::{
     TokenEvent, LOG_CACHE_SCHEMA_VERSION, OLDEST_RECOVERABLE_LOG_SCHEMA,
 };
 use crate::providers::{
-    codex::observations::{Evidence, Point},
+    codex::observations::{Evidence, Point, STALE_OPEN_MS},
     log_usage::{guarded_file_stamp, guarded_fingerprint, read_guarded_log, LogFileFingerprint},
 };
 
@@ -36,6 +36,8 @@ impl Owner {
             "chatgpt_account_id",
             "accountId",
             "chatgptAccountId",
+            "creator_account_id",
+            "creatorAccountId",
         ] {
             let Some(id) = value.get(key).filter(|v| !v.is_null()) else {
                 continue;
@@ -377,7 +379,7 @@ fn weekly_point(window: &Value, at_ms: i64) -> Option<Point> {
     })
 }
 
-const BLOCK_VERSION: u8 = 5;
+const BLOCK_VERSION: u8 = 6;
 const DAY_MS: i64 = 86_400_000;
 const GUARD_MS: i64 = 600_000;
 const OPEN_DAY: i64 = i64::MAX / DAY_MS;
@@ -419,8 +421,10 @@ struct Checkpoint {
     file_proof: Option<String>,
     #[serde(default)]
     pending: bool,
+    // Older `detached` only retired the open block. It did not bound the
+    // outage from an incomplete receipt, so it cannot attest to settlement.
     #[serde(default)]
-    detached: bool,
+    settled: bool,
 }
 
 #[derive(Deserialize)]
@@ -561,7 +565,7 @@ struct Scan<'a> {
     expected: Option<&'a str>,
     stamp: String,
     evidence: Evidence,
-    lost_pending: bool,
+    lost_rollout: bool,
 }
 
 impl Scan<'_> {
@@ -643,7 +647,7 @@ impl Scan<'_> {
             complete: evidence.complete,
             file_proof,
             pending: days.contains_key(&OPEN_DAY),
-            detached: false,
+            settled: false,
         };
         let blocks = days
             .into_iter()
@@ -685,7 +689,7 @@ impl Scan<'_> {
                     && hit.blocks_version == BLOCK_VERSION
                     && proof.is_some()
                     && hit.file_proof == proof
-                    && !hit.detached
+                    && !hit.settled
             })
         {
             if !revision.current(&file, path) {
@@ -719,7 +723,7 @@ impl Scan<'_> {
         Ok(revision.current(&file, path))
     }
 
-    fn recover(&mut self, paths: &[PathBuf]) -> Result<(), LogCacheError> {
+    fn recover(&mut self, paths: &[PathBuf], discovered: bool) -> Result<(), LogCacheError> {
         let current = paths.iter().map(PathBuf::as_path).collect();
         let (legacy_owner, rows) =
             self.storage
@@ -730,33 +734,25 @@ impl Scan<'_> {
                 if saved.identity_hash == self.stamp {
                     let supported = saved.schema_version == LOG_CACHE_SCHEMA_VERSION
                         && (1..=BLOCK_VERSION).contains(&saved.blocks_version);
-                    // Preserve original times even across a restart between the
-                    // parser checkpoint and observation-store commit.
-                    let missing = matches!(path.try_exists(), Ok(false));
-                    self.evidence.complete &= supported
-                        && saved.blocks_version == BLOCK_VERSION
-                        && missing
-                        && saved.complete
-                        && saved.file_proof.is_some();
-                    if supported
-                        && missing
-                        && !saved.detached
-                        && (saved.pending || saved.blocks_version == 1)
-                    {
-                        // A vanished file cannot vouch for a completion. Keep
-                        // closed historical activity, drop only the open block
-                        // and fail coverage on this transition, without a link.
-                        saved.detached = true;
-                        let detached = serde_json::to_string(&saved)?;
-                        if self.storage.detach_open_rollout(
+                    if !supported || !discovered || !matches!(path.try_exists(), Ok(false)) {
+                        self.evidence.complete = false;
+                        continue;
+                    }
+                    if !saved.settled || saved.pending {
+                        // Atomically retire any open block (including v1, which
+                        // had no pending flag). Never upgrade the old parser's
+                        // completeness, ownership or closed historical evidence.
+                        saved.settled = true;
+                        saved.pending = false;
+                        saved.file_proof = None;
+                        self.storage.detach_rollout(
                             (self.identity, &self.stamp),
                             &path,
                             &json,
-                            &detached,
+                            &serde_json::to_string(&saved)?,
                             OPEN_DAY,
-                        )? {
-                            self.lost_pending = true;
-                        }
+                        )?;
+                        self.lost_rollout = true;
                     }
                 }
                 continue;
@@ -818,6 +814,7 @@ pub(super) fn scan(
     account_identity: Option<&str>,
     expected_account_id: Option<&str>,
     replay_from: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
 ) -> Result<ReplayResult, LogCacheError> {
     let (paths, discovered) = discover_rollouts(homes);
     let identity = account_identity.unwrap_or_default();
@@ -825,7 +822,7 @@ pub(super) fn scan(
         .map(str::trim)
         .filter(|id| !id.is_empty() && !identity.is_empty());
     let mut scan = Scan {
-        lost_pending: false,
+        lost_rollout: false,
         storage,
         identity,
         expected,
@@ -835,7 +832,7 @@ pub(super) fn scan(
             ..Evidence::default()
         },
     };
-    scan.recover(&paths)?;
+    scan.recover(&paths, discovered)?;
     for path in &paths {
         if scan.ingest(path)? {
             crate::logging::local_usage_file_recovered(PROVIDER, path);
@@ -844,8 +841,7 @@ pub(super) fn scan(
             crate::logging::local_usage_file_failed(PROVIDER, path);
         }
     }
-    // Earlier review watermarks could not distinguish a missing fact from a
-    // proven contradiction. Reconcile that prefix once under the new rules.
+    // Reconcile the archived prefix once under the current ownership rules.
     let review_key = usage_event_key(&(BLOCK_VERSION, &scan.stamp))?;
     let prior = storage.rollout_review(identity, &review_key)?;
     if !scan.evidence.complete && prior.is_some() {
@@ -855,7 +851,15 @@ pub(super) fn scan(
     }
     // With no proof for the prefix, establish agreement once from the full
     // journal. Unknown attribution is not a reason to reread years of logs.
-    let requested = replay_from.filter(|_| !scan.evidence.complete || prior.is_some());
+    // A loss must reach the observation store even if another source would
+    // otherwise invalidate the suffix and trigger a second native scan.
+    let requested = replay_from.filter(|cut| {
+        // A recent unproved write can age out before the next poll. Do not
+        // strand it behind a moving replay cut with its old review verdict.
+        let since = cut.timestamp_millis().saturating_sub(GUARD_MS);
+        !scan.lost_rollout
+            && (!scan.evidence.complete || prior.is_some_and(|verified| verified >= since))
+    });
     let (mut events, actual): (Vec<TokenEvent>, _) = storage.codex_replay(identity, requested)?;
     let since = actual.map_or(i64::MIN, |t| t.timestamp_millis().saturating_sub(GUARD_MS));
     if actual.is_some() {
@@ -920,8 +924,10 @@ pub(super) fn scan(
             })
         });
     }
-    // Localized disagreements veto their actual intervals, not the week in
-    // which a copy was discovered. Unknown ownership still blocks coverage.
+    // Unknown live sources already failed the scan. A durable keyed fact
+    // with no proof is never a match: veto its actual time even after it
+    // ages out of the window in which it might be an in-flight write.
+    let stale_before = now.timestamp_millis().saturating_sub(STALE_OPEN_MS);
     let mut verified = i64::MAX;
     for event in &mut events {
         let at = event.timestamp.timestamp_millis();
@@ -949,7 +955,9 @@ pub(super) fn scan(
         } else if (legacy.is_empty() || legacy.remove(&usage_event_key(event)?).is_none())
             && scan.evidence.complete
         {
-            verified = verified.min(at);
+            if event.source_id.is_none() || at <= 0 || at >= stale_before {
+                verified = verified.min(at);
+            }
             scan.evidence.conflicts.push((at, at));
         }
         if !unpriced.is_empty()
@@ -982,7 +990,7 @@ pub(super) fn scan(
             storage.set_rollout_review(identity, &review_key, Some(verified))?;
         }
     }
-    evidence.complete &= !scan.lost_pending;
+    evidence.complete &= !scan.lost_rollout;
     evidence.activity.sort_unstable();
     // Two open calls can start at the same instant. Preserve multiplicity
     // even if one lacks credentials; no single completion can certify both.

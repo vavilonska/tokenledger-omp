@@ -63,6 +63,29 @@ impl DiscoveredFiles {
         })
     }
 
+    /// A truncated default journal may have lost even its header. The canonical
+    /// UTC/UUIDv7 pair dates damage only, never a request or an account.
+    pub(super) fn damage_start(&self, path: &Path) -> Option<i64> {
+        let relative = path.strip_prefix(self.home.join("agent/sessions")).ok()?;
+        let depth = relative.components().count();
+        let stem = path.file_stem()?.to_str()?;
+        let directory = path.parent()?;
+        let parent = directory.file_name()?.to_str()?;
+        if let Some((start, _)) = session_clock(parent) {
+            // Only a direct companion of a main file in this same guarded scan.
+            let main = directory.with_extension("jsonl");
+            if !(2..=3).contains(&depth)
+                || session_clock(stem).is_some()
+                || self.paths.binary_search(&main).is_err()
+            {
+                return None;
+            }
+            return Some(start);
+        }
+        let (start, _) = session_clock(stem)?;
+        (depth <= 2).then_some(start)
+    }
+
     /// Only a securely missing path returns None. An unsafe replacement must
     /// not be mistaken for a deleted journal that can be recovered from cache.
     /// This does not prevent writers from changing an ordinary file in place.
@@ -109,13 +132,54 @@ impl DiscoveredFiles {
         };
         let mut file = opened.file;
         if let Some(expected) = self.headers.get(path) {
-            if read_header(&mut file)?.as_ref() != Some(expected) {
+            if read_header(&file)?.as_ref() != Some(expected) {
                 return Err(rejected_path());
             }
             file.rewind()?;
         }
         Ok(Some(file))
     }
+}
+
+/// Check the declaration seen by the full journal parser, not the bounded
+/// discovery prefix. Damage before a readable header must not erase its ID.
+pub(super) fn clock_matches_header(path: &Path, id: Option<&str>, parent: Option<&str>) -> bool {
+    let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    if let Some((_, expected)) = path.file_stem().and_then(|s| session_clock(s.to_str()?)) {
+        return id == expected;
+    }
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    let Some((_, expected)) = directory
+        .file_name()
+        .and_then(|s| session_clock(s.to_str()?))
+    else {
+        return false;
+    };
+    parent.is_some_and(|declared| {
+        declared == expected || parent_is_path(declared, &directory.with_extension("jsonl"))
+    })
+}
+
+pub(super) fn session_clock(stem: &str) -> Option<(i64, &str)> {
+    static V7: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z",
+        )
+        .unwrap()
+    });
+    let (utc, id) = stem.split_once('_')?;
+    if !V7.is_match(id) {
+        return None;
+    }
+    let ms = (i64::from_str_radix(&id[..8], 16).ok()? << 16)
+        | i64::from_str_radix(&id[9..13], 16).ok()?;
+    let created = chrono::DateTime::from_timestamp_millis(ms)?;
+    (ms >= 1_000_000_000_000 && created.format("%Y-%m-%dT%H-%M-%S-%3fZ").to_string() == utc)
+        .then_some((ms, id))
 }
 
 /// Collect the authorized path set for an already approved OMP home.
@@ -333,13 +397,13 @@ struct HeaderRecord {
 }
 
 fn read_journal(path: &Path) -> io::Result<Option<Journal>> {
-    let Some(Opened { mut file, path }) = platform::open(path, Kind::File)?.present() else {
+    let Some(Opened { file, path }) = platform::open(path, Kind::File)?.present() else {
         return Ok(None);
     };
-    Ok(read_header(&mut file)?.map(|header| Journal { path, header }))
+    Ok(read_header(&file)?.map(|header| Journal { path, header }))
 }
 
-fn read_header(file: &mut File) -> io::Result<Option<Header>> {
+fn read_header(file: &File) -> io::Result<Option<Header>> {
     let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES + 1));
     let mut line = Vec::new();
     let mut read = 0;

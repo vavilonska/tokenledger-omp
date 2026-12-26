@@ -52,6 +52,9 @@ pub struct CycleRecovery {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cutoff_is_quota_observation: bool,
     pub boundary_conflict: bool,
+    // A non-zero Antigravity reset can only be dated to an observation interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub baseline_excludes_omp_image_usage: bool,
 }
@@ -194,6 +197,7 @@ impl Storage {
                      DROP TABLE legacy_log_file_cache;",
                 )?;
             }
+            Self::migrate_antigravity_keys(&transaction)?;
             transaction.commit()?;
         }
         omp_cache::initialize(&connection)?;
@@ -215,6 +219,47 @@ impl Storage {
         Ok(Self {
             connection: Mutex::new(connection),
         })
+    }
+
+    fn migrate_antigravity_keys(db: &Connection) -> Result<(), StorageError> {
+        // Parse the original instant, not a floating-point Julian day: SQLite
+        // rounds fractional seconds, while timestamp_millis truncates them.
+        let mut changes = Vec::new();
+        {
+            let mut query = db.prepare(
+                "SELECT rowid,cycle_key,payload -> 'startedAt' FROM reset_cycle_usage
+                 WHERE provider_id='antigravity'",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let start: DateTime<Utc> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                let key: i64 = row.get(1)?;
+                if key == start.timestamp().div_euclid(300) && key != start.timestamp_millis() {
+                    changes.push((row.get::<_, i64>(0)?, start.timestamp_millis()));
+                }
+            }
+        }
+        for (rowid, key) in changes {
+            // A mixed-version database can contain both keys for the same
+            // snapshot. Keep the newer receipt (canonical key wins a tie).
+            // A different start colliding on the key aborts the transaction.
+            db.execute(
+                "DELETE FROM reset_cycle_usage WHERE rowid=(
+                   SELECT CASE WHEN julianday(old.updated_at)>julianday(ms.updated_at)
+                               THEN ms.rowid ELSE old.rowid END
+                   FROM reset_cycle_usage old JOIN reset_cycle_usage ms
+                     USING(provider_id,identity_key,window_id)
+                   WHERE old.rowid=?1 AND ms.cycle_key=?2
+                     AND old.payload -> 'startedAt' = ms.payload -> 'startedAt'
+                 )",
+                params![rowid, key],
+            )?;
+            db.execute(
+                "UPDATE reset_cycle_usage SET cycle_key=?2 WHERE rowid=?1",
+                params![rowid, key],
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -362,16 +407,30 @@ impl Storage {
             .map_err(StorageError::from)
     }
 
+    #[cfg(test)]
     pub(crate) fn save_antigravity_quota_history(
         &self,
         cycles: &[WeeklyQuotaCycle],
     ) -> Result<(), StorageError> {
-        let payload = serde_json::to_string(cycles)?;
-        self.connection()?.execute(
+        self.save_antigravity_weeks(cycles, &[])
+    }
+
+    pub(crate) fn save_antigravity_weeks(
+        &self,
+        history: &[WeeklyQuotaCycle],
+        changed: &[StoredResetCycle],
+    ) -> Result<(), StorageError> {
+        let payload = serde_json::to_string(history)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "INSERT INTO antigravity_quota_history (id, payload) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+             WHERE antigravity_quota_history.payload <> excluded.payload",
             [payload],
         )?;
+        Self::write_cycles_on(&transaction, "antigravity", "", "geminiWeekly", changed)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1027,6 +1086,7 @@ impl Storage {
                             updated_at,
                         ))?,
                         boundary_conflict: false,
+                        uncertain_until: None,
                         baseline_excludes_omp_image_usage: false,
                         cutoff_is_quota_observation: false,
                     },
@@ -1040,6 +1100,7 @@ impl Storage {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn save_reset_cycles(
         &self,
         provider_id: &str,
@@ -1064,7 +1125,7 @@ impl Storage {
         for cycle in cycles {
             let payload = serde_json::to_string(cycle)?;
             let legacy_key = cycle.cycle.started_at.timestamp().div_euclid(300);
-            let cycle_key = if provider_id == "codex" {
+            if provider_id == "codex" {
                 // Rekey only the exact snapshot being replaced. Two confirmed
                 // resets can fall inside the same old five-minute bucket.
                 transaction.execute(
@@ -1079,6 +1140,8 @@ impl Storage {
                         cycle.cycle.started_at.to_rfc3339()
                     ],
                 )?;
+            }
+            let cycle_key = if matches!(provider_id, "codex" | "antigravity") {
                 cycle.cycle.started_at.timestamp_millis()
             } else {
                 legacy_key
@@ -1357,6 +1420,55 @@ mod tests {
     use crate::providers::CacheIdentity;
 
     #[test]
+    fn failed_gemini_write_cannot_publish_a_one_sided_quota_split() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("usage.db")).unwrap();
+        let start = "2026-12-19T22:00:51Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let reset = start + chrono::Duration::weeks(1);
+        let mut history = [crate::models::WeeklyQuotaCycle {
+            quota_id: "geminiWeekly".into(),
+            started_at: start,
+            scheduled_reset_at: reset,
+            ended_at: None,
+            last_observed_at: start + chrono::Duration::days(1),
+            last_observed_used_percent: 50.0,
+        }];
+        storage.save_antigravity_weeks(&history, &[]).unwrap();
+        let split = start + chrono::Duration::days(2);
+        history[0].ended_at = Some(split);
+        let closed = StoredResetCycle {
+            cycle: serde_json::from_value(serde_json::json!({
+                "startedAt": start, "scheduledResetAt": reset, "endedAt": split,
+                "usage": {"tokens": 123, "estimatedCostUsd": 2.0, "estimateComplete": true}
+            }))
+            .unwrap(),
+            recovery: CycleRecovery {
+                baseline_tokens: 123,
+                covered_until: history[0].last_observed_at,
+                cutoff_is_quota_observation: true,
+                boundary_conflict: false,
+                uncertain_until: None,
+                baseline_excludes_omp_image_usage: false,
+            },
+            exhausted_at: None,
+        };
+        storage
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_week BEFORE INSERT ON reset_cycle_usage
+             BEGIN SELECT RAISE(ABORT, 'cannot store week'); END;",
+            )
+            .unwrap();
+        assert!(storage.save_antigravity_weeks(&history, &[closed]).is_err());
+        let saved = storage.load_antigravity_quota_history().unwrap();
+        assert_eq!(saved[0].ended_at, None);
+        assert_eq!(saved[0].last_observed_used_percent, 50.0);
+    }
+
+    #[test]
     fn retained_usage_evidence_cannot_merge_across_accounts_or_schemas() {
         use serde_json::{json, Value};
 
@@ -1542,6 +1654,113 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_migrates_buckets_in_place_and_keeps_close_resets_across_restarts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let storage = Storage::open(&path).unwrap();
+        let start = "2026-12-19T22:00:51.123987Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let reset = start + chrono::Duration::weeks(1);
+        let payload = serde_json::json!({
+            "startedAt":start, "scheduledResetAt":reset,
+            "usage":{"tokens":125,"estimatedCostUsd":1.25,"estimateComplete":true}
+        })
+        .to_string();
+        let bucket = start.timestamp().div_euclid(300);
+        let db = storage.connection().unwrap();
+        db.execute(
+            "INSERT INTO reset_cycle_usage VALUES ('antigravity','','geminiWeekly',?1,?2,?3)",
+            rusqlite::params![bucket, payload, start.to_rfc3339()],
+        )
+        .unwrap();
+        let original = db.last_insert_rowid();
+        drop(db);
+        drop(storage);
+
+        let load = |s: &Storage| {
+            s.load_reset_cycles("antigravity", "", "geminiWeekly")
+                .unwrap()
+        };
+        let storage = Storage::open(&path).unwrap();
+        let mut second = load(&storage).pop().unwrap();
+        second.cycle.started_at += chrono::Duration::milliseconds(1);
+        second.cycle.usage.tokens = 17;
+        storage
+            .save_antigravity_weeks(&[], std::slice::from_ref(&second))
+            .unwrap();
+        // A downgrade may write the bucket key again before the next startup.
+        storage.connection().unwrap().execute(
+            "INSERT INTO reset_cycle_usage SELECT provider_id,identity_key,window_id,?1,payload,
+             updated_at FROM reset_cycle_usage WHERE cycle_key=?2",
+            rusqlite::params![bucket, second.cycle.started_at.timestamp_millis()],
+        ).unwrap();
+        drop(storage);
+        for _ in 0..2 {
+            let storage = Storage::open(&path).unwrap();
+            let records = load(&storage);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0], second);
+            assert_eq!(records[1].cycle.usage.tokens, 125);
+            let (key, saved, stamp): (i64, String, String) = storage
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT cycle_key,payload,updated_at FROM reset_cycle_usage WHERE rowid=?1",
+                    [original],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(key, start.timestamp_millis());
+            assert_eq!(saved, payload);
+            assert_eq!(stamp, start.to_rfc3339());
+        }
+    }
+
+    #[test]
+    fn antigravity_rolls_back_the_entire_key_migration_on_a_collision() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let storage = Storage::open(&path).unwrap();
+        let db = storage.connection().unwrap();
+        let start = "2026-12-19T22:00:51Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let next = start + chrono::Duration::weeks(1);
+        let bucket = start.timestamp().div_euclid(300);
+        for (key, at) in [
+            (bucket, start),
+            (next.timestamp().div_euclid(300), next),
+            (
+                next.timestamp_millis(),
+                next + chrono::Duration::microseconds(50),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO reset_cycle_usage VALUES ('antigravity','','geminiWeekly',?1,?2,?3)",
+                rusqlite::params![
+                    key,
+                    serde_json::json!({"startedAt":at}).to_string(),
+                    at.to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+        drop(storage);
+        assert!(Storage::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT count(*),min(cycle_key) FROM reset_cycle_usage",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (3, bucket));
+    }
+
+    #[test]
     fn reset_cycle_history_is_account_scoped_and_round_trips() {
         let directory = tempdir().unwrap();
         let storage = Storage::open(&directory.path().join("tokenledger-omp.db")).unwrap();
@@ -1589,6 +1808,7 @@ mod tests {
                 covered_until: cycle.started_at,
                 cutoff_is_quota_observation: false,
                 boundary_conflict: false,
+                uncertain_until: None,
                 baseline_excludes_omp_image_usage: true,
             },
             cycle,

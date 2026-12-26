@@ -108,6 +108,247 @@ fn only_explicit_main_weekly_windows_with_absolute_resets_are_samples() {
 }
 
 #[test]
+fn creator_aliases_bind_only_consistent_explicit_accounts() {
+    let read = |payload: Value, expected| {
+        parse_rollout(
+            &lines(&[
+                json!({"type":"session_meta","payload":payload}),
+                sample(1, 10),
+            ]),
+            expected,
+        )
+    };
+    for payload in [
+        json!({"id":"live","account_scoped":true,"creator_account_id":"a"}),
+        json!({"id":"live","creatorAccountId":" a "}),
+        json!({"id":"live","accountId":"a","creatorAccountId":"a","creator_account_id":"a"}),
+    ] {
+        let (events, proof) = read(payload, Some("a"));
+        assert_eq!(events[0].total, 12);
+        assert!(proof.complete);
+        assert_eq!(proof.points[0].percent, 10.);
+    }
+    for payload in [
+        json!({"id":"live","account_id":"b","creatorAccountId":"a"}),
+        json!({"id":"live","creator_account_id":"a","creatorAccountId":"b"}),
+        json!({"id":"live","creator_account_id":"b","creatorAccountId":"a"}),
+        json!({"id":"live","accountId":"a","creator_account_id":"  "}),
+        json!({"id":"live","creatorAccountId":42,"chatgpt_account_id":"a"}),
+    ] {
+        let (events, proof) = read(payload, Some("a"));
+        assert!(events.is_empty() && !proof.complete && proof.points.is_empty());
+    }
+    for payload in [
+        json!({"id":"live","account_scoped":true}),
+        json!({"id":"live","creator_account_id":null}),
+    ] {
+        let (events, proof) = read(payload, Some("a"));
+        assert_eq!(events[0].total, 12);
+        assert!(!proof.complete && proof.points.is_empty());
+    }
+    let (_, proof) = read(json!({"id":"live","creator_account_id":"a"}), None);
+    assert!(!proof.complete && proof.points.is_empty());
+    let mut other = sample(1, 10);
+    other["payload"]["creatorAccountId"] = json!("a");
+    let (events, proof) = parse_rollout(&lines(&[meta("b"), other]), Some("a"));
+    assert!(events.is_empty() && !proof.complete && proof.points.is_empty());
+}
+
+#[test]
+fn creator_upgrade_reparses_an_unchanged_live_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_path_buf()];
+    let file = dir.path().join("sessions/live.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let header = json!({"type":"session_meta","payload":{
+        "id":"live","creator_account_id":"a","account_scoped":true
+    }});
+    std::fs::write(&file, lines(&[header, sample(1, 10)])).unwrap();
+    let db = dir.path().join("usage.db");
+    let read =
+        |store: &Storage| scan(store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
+    let store = Storage::open(&db).unwrap();
+    let (original, proof, _) = read(&store);
+    // v5 knew the file stamp but not this creator. It retained usage, not
+    // the account claim or the quota point.
+    store
+        .codex_refresh(|db| {
+            db.execute_batch(
+                "UPDATE log_file_cache SET events_json=json_remove(
+               json_set(events_json,'$.blocks_version',5,'$.complete',json('false')),'$.settled');
+             UPDATE codex_rollout_days SET payload=json_remove(
+               json_set(payload,'$.points',json('[]')),'$.claims');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let (events, upgraded, _) = read(&Storage::open(&db).unwrap());
+    assert_eq!(events, original);
+    assert!(upgraded.complete && upgraded.conflicts.is_empty());
+    assert_eq!(upgraded.points, proof.points);
+    assert_eq!(upgraded.points[0].percent, 10.);
+}
+
+#[test]
+fn missing_incomplete_receipt_bounds_one_gap_without_certifying_its_history() {
+    use crate::providers::codex::observations;
+    use chrono::Duration;
+    for detached in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let home = [dir.path().to_path_buf()];
+        let file = dir.path().join("sessions/old.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = at(1) - Duration::days(90);
+        let cut = at(0) - Duration::days(40);
+        let unknown = json!({"type":"session_meta","payload":{"id":"old","account_scoped":true}});
+        std::fs::write(
+            &file,
+            lines(&[
+                unknown,
+                task(old, "task_started", "old"),
+                timed_sample(old, 20, 10),
+                task(old + Duration::seconds(1), "task_complete", "old"),
+            ]),
+        )
+        .unwrap();
+        let store = Storage::open(&db).unwrap();
+        let read = |store: &Storage, cut, now| {
+            scan(store, &home, Some("scope"), Some("a"), cut, now).unwrap()
+        };
+        let (retained, original, _) = read(&store, None, at(1));
+        assert!(!original.complete && original.points.is_empty());
+        assert_eq!(retained.len(), 1);
+        store
+            .codex_refresh(|db| {
+                // A v5 detached receipt kept pending=true after dropping OPEN_DAY.
+                db.execute(
+                    "UPDATE log_file_cache SET events_json=json_remove(
+                   json_set(events_json,'$.blocks_version',5,'$.detached',json(?1),
+                     '$.pending',json(?1)),'$.settled')",
+                    [if detached { "true" } else { "false" }],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        seal_before(&store, cut);
+        std::fs::remove_file(file).unwrap();
+        let record = |store: &Storage, codex: &Evidence, now: DateTime<Utc>| {
+            let idle = Evidence {
+                complete: true,
+                ..Evidence::default()
+            };
+            store.codex_refresh(|db| {
+                observations::observe(db, "scope", observations::Scan {
+                    now: now.timestamp_millis(), codex, live: &[], omp: &idle, pi: &idle,
+                })?;
+                Ok(db.query_row(
+                    "SELECT last_ms, through_ms FROM quota_gaps JOIN quota_coverage
+                     USING(identity_key,source) WHERE identity_key='scope' AND source='codex_jsonl'",
+                    [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )?)
+            }).unwrap()
+        };
+        let (events, lost, actual) = read(&store, Some(cut), at(2));
+        assert_eq!(actual, None);
+        assert!(!lost.complete);
+        assert_eq!(events, retained);
+        assert_eq!(record(&store, &lost, at(2)), (None, None));
+        drop(store);
+        let store = Storage::open(&db).unwrap();
+        let (events, restored, _) = read(&store, None, at(3));
+        assert!(restored.complete);
+        assert_eq!(events, retained);
+        assert_eq!(restored.activity, original.activity);
+        assert!(restored.points.is_empty() && restored.links.is_empty());
+        assert_eq!(
+            restored.conflicts,
+            [(old.timestamp_millis(), old.timestamp_millis())]
+        );
+        assert_eq!(
+            record(&store, &restored, at(3)),
+            (
+                Some(at(3).timestamp_millis() - 1),
+                Some(at(3).timestamp_millis())
+            )
+        );
+        seal_before(&store, cut);
+        let (events, rolling, actual) = read(&store, Some(cut), at(4));
+        assert_eq!(actual, Some(cut));
+        assert!(rolling.complete && rolling.conflicts.is_empty() && events.is_empty());
+    }
+}
+
+#[test]
+fn recent_unproved_write_stays_untrusted_even_when_the_replay_cut_moves() {
+    use chrono::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_path_buf()];
+    std::fs::create_dir(dir.path().join("sessions")).unwrap();
+    let store = Storage::open(&dir.path().join("usage.db")).unwrap();
+    let (events, _) = parse_rollout(&lines(&[meta("a"), sample(1, 10)]), Some("a"));
+    store
+        .record_usage_events(PROVIDER, "scope", 1, &events, event_key)
+        .unwrap();
+    let boundary = at(1) + Duration::milliseconds(STALE_OPEN_MS);
+    let read = |cut, now| scan(&store, &home, Some("scope"), Some("a"), cut, now).unwrap();
+    let (_, recent, _) = read(None, boundary);
+    assert!(!recent.complete);
+    assert_eq!(
+        recent.conflicts,
+        [(at(1).timestamp_millis(), at(1).timestamp_millis())]
+    );
+    let cut = at(1) + Duration::minutes(20);
+    seal_before(&store, cut);
+    let (retained, old, actual) = read(Some(cut), boundary + Duration::milliseconds(1));
+    assert_eq!(actual, None);
+    assert_eq!(retained, events);
+    assert!(old.complete && old.points.is_empty());
+    assert_eq!(old.conflicts, recent.conflicts);
+}
+
+#[test]
+fn missing_directory_and_read_errors_cannot_settle_a_live_open_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().join("home")];
+    let sessions = home[0].join("sessions");
+    let file = sessions.join("pending.jsonl");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let store = Storage::open(&dir.path().join("usage.db")).unwrap();
+    let read = || {
+        scan(&store, &home, Some("scope"), Some("a"), None, at(59))
+            .unwrap()
+            .1
+    };
+    std::fs::write(
+        &file,
+        lines(&[meta("a"), task(at(1), "turn_started", "live")]),
+    )
+    .unwrap();
+    let active = read();
+    assert_eq!(active.activity, [(at(1).timestamp_millis(), i64::MAX)]);
+    std::fs::write(&file, [0xff]).unwrap();
+    let unreadable = read();
+    assert!(!unreadable.complete);
+    assert_eq!(unreadable.links, active.links);
+    std::fs::rename(&home[0], dir.path().join("offline")).unwrap();
+    let offline = read();
+    assert!(!offline.complete);
+    assert_eq!(offline.activity, active.activity);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let lost = read();
+    assert!(!lost.complete && lost.links.is_empty() && lost.activity.is_empty());
+    assert!(read().complete);
+    std::fs::write(
+        &file,
+        lines(&[meta("a"), task(at(5), "turn_started", "new")]),
+    )
+    .unwrap();
+    assert_eq!(read().activity, [(at(5).timestamp_millis(), i64::MAX)]);
+}
+
+#[test]
 fn missing_binding_untrusted_times_and_invalid_rows_never_prove_silence() {
     let row = sample(1, 10);
     let (events, unknown) = parse_rollout(&row.to_string(), Some("a"));
@@ -175,6 +416,7 @@ fn replay_after_v11_and_restart_preserves_source_times_and_first_owner() {
             Some(identity),
             Some(expected),
             None,
+            at(59),
         )
         .unwrap();
         (events, evidence)
@@ -220,6 +462,7 @@ fn conflicting_copies_unreadable_files_and_discovery_errors_block_coverage() {
             Some("scope"),
             Some("a"),
             None,
+            at(59),
         )
         .unwrap();
         (events, evidence)
@@ -294,7 +537,8 @@ fn new_database_rolls_across_months_and_reopens_for_late_facts_and_quota_only_ch
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let db = dir.path().join("usage.db");
     let home = [dir.path().to_path_buf()];
-    let read = |store: &Storage, cut| scan(store, &home, Some("scope"), Some("a"), cut).unwrap();
+    let read =
+        |store: &Storage, cut| scan(store, &home, Some("scope"), Some("a"), cut, at(59)).unwrap();
     let old = at(0) - Duration::days(110);
     let cut = at(0) + Duration::milliseconds(850);
     let boundary = cut - Duration::minutes(10);
@@ -373,8 +617,9 @@ fn rolling_coverage_distinguishes_unknown_ownership_from_localized_conflicts() {
         std::fs::create_dir_all(&sessions).unwrap();
         let db = dir.path().join("usage.db");
         let home = [dir.path().to_path_buf()];
-        let read =
-            |store: &Storage, cut| scan(store, &home, Some("scope"), Some("a"), cut).unwrap();
+        let read = |store: &Storage, cut| {
+            scan(store, &home, Some("scope"), Some("a"), cut, at(59)).unwrap()
+        };
         let old = at(1) - chrono::Duration::days(100);
         let roll = timed_sample(old, 50, 20);
         if unowned {
@@ -435,7 +680,7 @@ fn only_the_same_session_turn_and_source_can_prove_completion_after_restart() {
     let home = [dir.path().to_path_buf()];
     let db = dir.path().join("usage.db");
     let read = |store: &Storage| {
-        scan(store, &home, Some("scope"), Some("a"), None)
+        scan(store, &home, Some("scope"), Some("a"), None, at(59))
             .unwrap()
             .1
     };
@@ -537,7 +782,7 @@ fn changes_to_unpriced_activity_reopen_the_closed_guard_but_not_an_unrelated_suf
     let through = cut + Duration::minutes(10);
     let read = |store: &Storage| {
         let (events, evidence, actual) =
-            scan(store, &home, Some("scope"), Some("a"), Some(cut)).unwrap();
+            scan(store, &home, Some("scope"), Some("a"), Some(cut), at(59)).unwrap();
         assert!(events.is_empty());
         (evidence, actual)
     };
@@ -612,7 +857,7 @@ fn missing_legacy_rollout_retains_activity_without_minting_completion_credential
     let db = dir.path().join("usage.db");
     let home = [dir.path().to_path_buf()];
     let read = |store: &Storage| {
-        scan(store, &home, Some("scope"), Some("a"), None)
+        scan(store, &home, Some("scope"), Some("a"), None, at(59))
             .unwrap()
             .1
     };
@@ -686,7 +931,8 @@ fn preserved_metadata_replacement_reopens_guard_without_rejournaling_unchanged_l
     let db = dir.path().join("usage.db");
     let cut = at(0);
     let edge = cut + chrono::Duration::minutes(10);
-    let read = |store: &Storage| scan(store, &home, Some("scope"), Some("a"), Some(cut)).unwrap();
+    let read =
+        |store: &Storage| scan(store, &home, Some("scope"), Some("a"), Some(cut), at(59)).unwrap();
     let journal = |begin| {
         lines(&[
             meta("a"),
@@ -774,6 +1020,7 @@ fn a_live_unstamped_receipt_cannot_certify_the_current_rollout() {
             Some("scope"),
             Some("a"),
             None,
+            at(59),
         )
         .unwrap()
         .1
@@ -828,8 +1075,9 @@ fn late_duplicate_proof_reopens_only_its_request_even_when_the_charge_is_unchang
             let home = [dir.path().to_path_buf()];
             let sessions = dir.path().join("sessions");
             fs::create_dir_all(&sessions).unwrap();
-            let read =
-                |store: &Storage| scan(store, &home, Some("scope"), Some("a"), Some(cut)).unwrap();
+            let read = |store: &Storage| {
+                scan(store, &home, Some("scope"), Some("a"), Some(cut), at(59)).unwrap()
+            };
             let clean = copy("original", "standard", 10);
             let opposing = copy(turn, speed, tokens);
             let (before, late) = if reverse {
@@ -895,7 +1143,8 @@ fn a_read_gap_does_not_mask_an_independently_proven_duplicate_conflict() {
         .unwrap();
     }
     std::fs::write(sessions.join("unreadable.jsonl"), [0xff]).unwrap();
-    let (events, evidence, _) = scan(&store, &home, Some("scope"), Some("a"), None).unwrap();
+    let (events, evidence, _) =
+        scan(&store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
     assert_eq!(events.len(), 1);
     assert!(!evidence.complete);
     assert_eq!(
@@ -913,7 +1162,8 @@ fn trusted_receipt_mismatch_vetoes_the_retained_fact_without_rebilling_it() {
     std::fs::create_dir_all(&sessions).unwrap();
     let old = at(0) - chrono::Duration::weeks(10);
     let cut = at(0) - chrono::Duration::weeks(6);
-    let read = |store: &Storage| scan(store, &home, Some("scope"), Some("a"), Some(cut)).unwrap();
+    let read =
+        |store: &Storage| scan(store, &home, Some("scope"), Some("a"), Some(cut), at(59)).unwrap();
     std::fs::write(
         sessions.join("one.jsonl"),
         lines(&[meta("a"), timed_sample(old, 12, 10)]),
@@ -1133,7 +1383,8 @@ fn strong_receipt_upgrade_rejects_partial_prices_and_preserves_real_tokens_and_a
     let normal = native_count(7, "last_token_usage", json!({"output_tokens":10000}));
     std::fs::write(&file, lines(&[meta("a"), invalid, absent, normal])).unwrap();
     let read = |store: &Storage| {
-        let (mut events, evidence, _) = scan(store, &home, Some("scope"), Some("a"), None).unwrap();
+        let (mut events, evidence, _) =
+            scan(store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
         events.sort_by_key(|e| e.timestamp);
         (events, evidence)
     };
@@ -1202,7 +1453,7 @@ fn simultaneous_invalid_and_legitimate_copies_do_not_depend_on_parse_order() {
         std::fs::write(sessions.join("first.jsonl"), first).unwrap();
         std::fs::write(sessions.join("second.jsonl"), second).unwrap();
         let read = |store: &Storage| {
-            scan(store, &home, Some("scope"), Some("a"), None)
+            scan(store, &home, Some("scope"), Some("a"), None, at(59))
                 .unwrap()
                 .0
         };
@@ -1499,7 +1750,8 @@ fn upgraded_receipt_supersedes_inflated_mixed_delta_and_redundant_historical_sna
     ];
     std::fs::write(&path, lines(&rows)).unwrap();
     let read = |store: &Storage| {
-        let (events, evidence, _) = scan(store, &home, Some("scope"), Some("a"), None).unwrap();
+        let (events, evidence, _) =
+            scan(store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
         assert!(evidence.complete && evidence.conflicts.is_empty());
         assert_eq!(events.len(), 4);
         assert!(events.iter().all(|e| e.total == 10 && e.usage_complete));
@@ -1529,7 +1781,11 @@ fn upgraded_receipt_supersedes_inflated_mixed_delta_and_redundant_historical_sna
     assert_eq!(read(&store), correct);
     drop(store);
     std::fs::remove_file(path).unwrap();
-    assert_eq!(read(&Storage::open(&db).unwrap()), correct);
+    let store = Storage::open(&db).unwrap();
+    let (retained, lost, _) = scan(&store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
+    assert!(!lost.complete && lost.conflicts.is_empty());
+    assert_eq!(retained, correct);
+    assert_eq!(read(&store), correct);
 }
 
 #[test]

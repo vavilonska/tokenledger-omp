@@ -145,8 +145,16 @@ pub fn scan_local_usage(
         Some(at) if storage.archive_valid(id, at)? => Some(at),
         _ => None,
     };
-    let load =
-        |cut| scan_codex_with_evidence(storage, &homes, account_identity, expected_account_id, cut);
+    let load = |cut| {
+        scan_codex_with_evidence(
+            storage,
+            &homes,
+            account_identity,
+            expected_account_id,
+            cut,
+            now,
+        )
+    };
     let (mut events, mut native, native_from) = load(pi_from)?;
     if pi_from.is_some() && native_from.is_none() {
         storage.reopen_archive(id)?;
@@ -682,6 +690,7 @@ fn build_history(
                 covered_until: now,
                 cutoff_is_quota_observation: false,
                 boundary_conflict: false,
+                uncertain_until: None,
                 baseline_excludes_omp_image_usage: true,
             });
             let missing_tokens = if had_snapshot {
@@ -885,13 +894,20 @@ fn scan_codex_with_evidence(
     account_identity: Option<&str>,
     expected_account_id: Option<&str>,
     from: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
 ) -> Result<NativeRead, CodexError> {
-    rollout_evidence::scan(storage, homes, account_identity, expected_account_id, from).map_err(
-        |error| match error {
-            LogCacheError::Storage(_) => CodexError::Storage,
-            LogCacheError::Encode(_) => CodexError::LocalUsage,
-        },
+    rollout_evidence::scan(
+        storage,
+        homes,
+        account_identity,
+        expected_account_id,
+        from,
+        now,
     )
+    .map_err(|error| match error {
+        LogCacheError::Storage(_) => CodexError::Storage,
+        LogCacheError::Encode(_) => CodexError::LocalUsage,
+    })
 }
 
 #[cfg(test)]
@@ -901,8 +917,14 @@ fn scan_codex_events(
     since_date: NaiveDate,
     account_identity: Option<&str>,
 ) -> Result<Vec<TokenEvent>, CodexError> {
-    let (mut events, _, _) =
-        scan_codex_with_evidence(storage, homes, account_identity, None, None)?;
+    let (mut events, _, _) = scan_codex_with_evidence(
+        storage,
+        homes,
+        account_identity,
+        None,
+        None,
+        DateTime::UNIX_EPOCH,
+    )?;
     events.retain(|event| event.timestamp.with_timezone(&Local).date_naive() >= since_date);
     Ok(events)
 }
@@ -3512,6 +3534,7 @@ mod speed_and_cycle_regressions {
                             covered_until: now,
                             cutoff_is_quota_observation: false,
                             boundary_conflict: false,
+                            uncertain_until: None,
                             baseline_excludes_omp_image_usage: false,
                         },
                     }],
@@ -3589,6 +3612,7 @@ mod speed_and_cycle_regressions {
                 covered_until: now,
                 cutoff_is_quota_observation: false,
                 boundary_conflict: false,
+                uncertain_until: None,
                 baseline_excludes_omp_image_usage: false,
             },
         };
@@ -3740,6 +3764,7 @@ mod persistent_cycle_recovery_regressions {
                 covered_until: day(2),
                 cutoff_is_quota_observation: false,
                 boundary_conflict: false,
+                uncertain_until: None,
                 baseline_excludes_omp_image_usage: false,
             },
         }

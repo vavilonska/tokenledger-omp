@@ -6,6 +6,7 @@ use super::{
     STALE_OPEN_MS, WEEK,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::{borrow::Cow, collections::HashSet};
 
 pub(super) fn is_stale_open(start: i64, end: i64, now: i64) -> bool {
     end == i64::MAX && start > 0 && now.saturating_sub(start) > STALE_OPEN_MS
@@ -58,10 +59,38 @@ pub(super) fn complete(evidence: &Evidence, now: i64) -> bool {
 struct Gap {
     first: i64,
     last: Option<i64>, // NULL until the source next succeeds
-    pending: Option<(i64, String)>,
+    pending: Pending,
     reset: Option<i64>,
     left: Option<f64>,
     right: Option<f64>,
+}
+
+// Keep the original (pending_ms, digest) representation for one request.
+// Multiple credentials are stored as one sorted JSON array in that same
+// column. Old binaries cannot mistake it for a single request digest.
+type Pending = Vec<(i64, String)>;
+
+fn stored_pending(start: Option<i64>, digest: Option<String>) -> Pending {
+    let Some((start, digest)) = start.zip(digest) else {
+        return Vec::new();
+    };
+    if !digest.starts_with('[') {
+        return vec![(start, digest)];
+    }
+    serde_json::from_str::<Pending>(&digest)
+        .ok()
+        .filter(|set| set.len() > 1 && set[0].0 == start && set.is_sorted())
+        .unwrap_or_default()
+}
+
+fn encode_pending(set: &[(i64, String)]) -> rusqlite::Result<Option<Cow<'_, str>>> {
+    match set {
+        [] => Ok(None),
+        [(_, digest)] => Ok(Some(Cow::Borrowed(digest))),
+        _ => serde_json::to_string(set)
+            .map(|json| Some(Cow::Owned(json)))
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err))),
+    }
 }
 
 // Matching the millisecond alone would allow another session's completion
@@ -112,49 +141,74 @@ fn bridges(points: &[Point], gap: &Gap) -> bool {
         })
 }
 
-// A malformed timestamp or another pending request is a separate unresolved
-// cause. In that case no individual completion can certify the missing scan.
-fn pending_start(log: &Evidence, now: i64) -> Option<(i64, &str)> {
-    // Discovery, reads and attribution have to have succeeded independently.
-    // A completion cannot vouch for a second, unreadable file in the same log.
-    if !log.complete {
+// Match the multiset of actual open activities, not just their minimum.
+// Parallel sessions can have the same millisecond; only distinct request
+// digests can account for each of them.
+fn pending_requests(log: &Evidence, now: i64) -> Option<Pending> {
+    if !log.complete || !log.points.iter().all(|p| p.valid(now)) {
         return None;
     }
-    let mut pending = None;
+    let mut starts = Vec::new();
     for &(a, b) in &log.activity {
-        if is_stale_open(a, b, now) {
-            continue;
-        }
         if a <= 0 || a > now || b < a || (b != i64::MAX && b > now) {
             return None;
         }
-        if b == i64::MAX && pending.replace(a).is_some() {
-            return None;
+        if b == i64::MAX && !is_stale_open(a, b, now) {
+            starts.push(a);
         }
     }
-    let start = pending?;
+    starts.sort_unstable();
+    let &first = starts.first()?;
     if log
-        .activity
+        .conflicts
         .iter()
-        .any(|&(a, b)| a == start && b != i64::MAX)
-        || log.conflicts.iter().any(|&(a, b)| a <= now && b >= start)
-        || !log.points.iter().all(|p| p.valid(now))
+        .any(|&(a, b)| a <= 0 || a > b || b >= first)
     {
         return None;
     }
-    let mut open = log.links.iter().filter(|(_, end, _)| *end == i64::MAX);
-    let (a, _, digest) = open.next()?;
-    if *a != start
-        || digest.trim().is_empty()
-        || open.next().is_some()
-        || log
-            .links
-            .iter()
-            .any(|(_, b, key)| *b != i64::MAX && key == digest)
+    let mut pending = Vec::with_capacity(starts.len());
+    let mut keys = HashSet::with_capacity(starts.len());
+    for (a, b, digest) in &log.links {
+        if *b == i64::MAX && !is_stale_open(*a, *b, now) {
+            if digest.trim().is_empty() || !keys.insert(digest) {
+                return None;
+            }
+            pending.push((*a, digest.clone()));
+        }
+    }
+    // An unlinked finite copy at the same start is ambiguous; another
+    // explicitly linked parallel completion is not.
+    if log.activity.iter().any(|&(a, b)| {
+        b != i64::MAX
+            && starts.binary_search(&a).is_ok()
+            && !log
+                .links
+                .iter()
+                .any(|(start, end, key)| (*start, *end) == (a, b) && !key.trim().is_empty())
+    }) {
+        return None;
+    }
+    pending.sort_unstable();
+    if !pending.iter().map(|p| p.0).eq(starts)
+        || log.links.iter().any(|(a, b, digest)| {
+            (*b != i64::MAX || is_stale_open(*a, *b, now)) && keys.contains(digest)
+        })
     {
         return None;
     }
-    Some((start, digest))
+    Some(pending)
+}
+
+// An older bounded outage at the same millisecond must survive unchanged.
+// Only skip instants already covered by those rows, not the time between.
+fn free_boundary(gaps: &[Gap], mut first: i64) -> i64 {
+    while gaps
+        .iter()
+        .any(|gap| gap.first == first && gap.last.is_some())
+    {
+        first += 1;
+    }
+    first
 }
 
 // Reuse each source's ordered samples for all missing intervals. Late input
@@ -272,7 +326,7 @@ fn track_sources<const N: usize>(
                 Ok(Gap {
                     first: r.get(0)?,
                     last: r.get(1)?,
-                    pending: r.get::<_, Option<i64>>(2)?.zip(r.get(6)?),
+                    pending: stored_pending(r.get(2)?, r.get(6)?),
                     reset: r.get(3)?,
                     left: r.get(4)?,
                     right: r.get(5)?,
@@ -280,9 +334,12 @@ fn track_sources<const N: usize>(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let existing = gaps.len();
-        let pending = log.filter(|_| !ok).and_then(|log| pending_start(log, now));
-        let earliest_open = match pending {
-            Some((start, _)) => Some(start),
+        let mut pending = log
+            .filter(|_| !ok)
+            .and_then(|log| pending_requests(log, now))
+            .unwrap_or_default();
+        let earliest_open = match pending.first() {
+            Some((start, _)) => Some(*start),
             None => log.filter(|_| !ok).and_then(|e| {
                 e.activity
                     .iter()
@@ -296,7 +353,7 @@ fn track_sources<const N: usize>(
             let mut gap = Gap {
                 first: now,
                 last: None,
-                pending: None,
+                pending: Vec::new(),
                 reset: None,
                 left: None,
                 right: None,
@@ -313,11 +370,11 @@ fn track_sources<const N: usize>(
                 if let Some(start) = earliest_open {
                     gap.first = gap.first.min(start);
                 }
-                // A second outage at the same boundary must not turn a
-                // permanent gap into one that a single completion can erase.
-                if !gaps.iter().any(|previous| previous.first == gap.first) {
-                    gap.pending = pending.map(|(a, digest)| (a, digest.to_owned()));
+                let first = free_boundary(&gaps, gap.first);
+                if first == gap.first {
+                    gap.pending = std::mem::take(&mut pending);
                 }
+                gap.first = first;
             } else if let Some(p) = prior {
                 gap.first = (p.at_ms + 1).min(now);
                 gap.reset = Some(p.reset_ms);
@@ -325,31 +382,43 @@ fn track_sources<const N: usize>(
             }
             gaps.push(gap);
         }
+        let earlier = earliest_open.map(|start| free_boundary(&gaps, start));
         for (index, mut gap) in gaps.into_iter().enumerate() {
             let new = index == existing;
             let bounding = ok && gap.last.is_none();
-            // A late request can predate a still-open read failure by weeks.
-            // Preserve that history even if the file disappears. The combined
-            // outage can no longer be explained by any one completion. A row
-            // at the earlier boundary is subsumed by this permanent interval.
-            if let Some(start) = earliest_open.filter(|&a| gap.last.is_none() && a < gap.first) {
+            // Never upgrade an uncredentialed outage, even if every later
+            // scan can account for its own open turns.
+            let mut proof_changed = false;
+            if let Some(start) = earlier.filter(|&a| gap.last.is_none() && a < gap.first) {
                 db.execute(
-                    "UPDATE OR REPLACE quota_gaps SET first_ms=?4,pending_ms=NULL,pending_digest=NULL
+                    "UPDATE quota_gaps SET first_ms=?4
                      WHERE identity_key=?1 AND source=?2 AND first_ms=?3",
                     params![id, name, gap.first, start],
                 )?;
                 gap.first = start;
-                gap.pending = None;
                 changed(start);
             }
-            let lost_proof = !ok
+            if !new
+                && !ok
                 && gap.last.is_none()
-                && gap
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(a, key)| Some((*a, key.as_str())) != pending);
-            if lost_proof {
-                gap.pending = None;
+                && !gap.pending.is_empty()
+                && gap.pending != pending
+            {
+                // A,B -> B,C is still attributable only if this scan
+                // explicitly closes A. A failed read revokes all proof.
+                let continuous = !pending.is_empty()
+                    && log.is_some_and(|e| {
+                        gap.pending.iter().all(|request| {
+                            pending.binary_search(request).is_ok()
+                                || closed(e, request.0, &request.1, now)
+                        })
+                    });
+                gap.pending = if continuous {
+                    std::mem::take(&mut pending)
+                } else {
+                    Vec::new()
+                };
+                proof_changed = true;
             }
             if bounding {
                 // The successful instant itself is not missing. A fresh zero
@@ -364,10 +433,12 @@ fn track_sources<const N: usize>(
             }
             let repaired = ok
                 && match log {
-                    Some(e) => gap
-                        .pending
-                        .as_ref()
-                        .is_some_and(|(a, key)| closed(e, *a, key, now)),
+                    Some(e) => {
+                        let count = gap.pending.len();
+                        gap.pending.retain(|(a, key)| !closed(e, *a, key, now));
+                        proof_changed |= gap.pending.len() != count;
+                        count != 0 && gap.pending.is_empty()
+                    }
                     None => traces
                         .get_or_insert_with(|| {
                             sources
@@ -386,7 +457,7 @@ fn track_sources<const N: usize>(
                 }
                 continue;
             }
-            if new || bounding || lost_proof {
+            if new || bounding || proof_changed {
                 db.execute(
                     "INSERT OR REPLACE INTO quota_gaps
                      (identity_key,source,first_ms,last_ms,pending_ms,reset_ms,first_used,last_used,pending_digest)
@@ -396,11 +467,11 @@ fn track_sources<const N: usize>(
                         name,
                         gap.first,
                         gap.last,
-                        gap.pending.as_ref().map(|(a, _)| *a),
+                        gap.pending.first().map(|(a, _)| *a),
                         gap.reset,
                         gap.left,
                         gap.right,
-                        gap.pending.as_ref().map(|(_, key)| key.as_str())
+                        encode_pending(&gap.pending)?.as_deref()
                     ],
                 )?;
                 if new {
@@ -423,6 +494,149 @@ mod tests {
     use crate::providers::codex::observations::{initialize, observe};
 
     const START: i64 = 1_800_000_000_000;
+    const OPEN: i64 = i64::MAX;
+
+    fn log(turns: &[(i64, i64, &str)]) -> Evidence {
+        let mut e = Evidence {
+            complete: true,
+            ..Evidence::default()
+        };
+        for &(a, b, key) in turns {
+            let start = START + a;
+            let end = if b == OPEN { OPEN } else { START + b };
+            e.activity.push((start, end));
+            e.links.push((start, end, key.into()));
+        }
+        e
+    }
+
+    fn poll(db: &Connection, ms: i64, omp: &Evidence) {
+        let now = START + ms;
+        let idle = log(&[]);
+        observe(
+            db,
+            "account",
+            Scan {
+                now,
+                live: &[Point {
+                    at_ms: now,
+                    reset_ms: START + WEEK,
+                    percent: 0.0,
+                }],
+                codex: &idle,
+                omp,
+                pi: &idle,
+            },
+        )
+        .unwrap();
+    }
+
+    fn gaps(db: &Connection) -> Vec<(i64, Option<i64>)> {
+        db.prepare(
+            "SELECT first_ms,last_ms FROM quota_gaps
+             WHERE identity_key='account' AND source='omp_history' ORDER BY first_ms",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn parallel_turnover_is_proven_across_polls_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            initialize(&db).unwrap();
+            poll(&db, 0, &log(&[]));
+            poll(&db, 10, &log(&[(2, OPEN, "B"), (2, OPEN, "A")]));
+            assert_eq!(gaps(&db), [(START + 1, None)]);
+        }
+        let db = Connection::open(&path).unwrap();
+        initialize(&db).unwrap();
+        poll(
+            &db,
+            20,
+            &log(&[(2, 11, "A"), (12, OPEN, "C"), (2, OPEN, "B")]),
+        );
+        poll(&db, 30, &log(&[(2, 22, "B"), (12, OPEN, "C")]));
+        assert_eq!(gaps(&db), [(START + 1, None)]);
+        let through: i64 = db
+            .query_row(
+                "SELECT through_ms FROM quota_coverage WHERE source='omp_history'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(through, START);
+        poll(&db, 40, &log(&[(12, 35, "C")]));
+        assert!(gaps(&db).is_empty());
+    }
+
+    #[test]
+    fn every_open_member_needs_its_own_uncontradicted_closure() {
+        for case in [
+            "missing",
+            "changed",
+            "duplicate",
+            "anonymous",
+            "failed",
+            "conflict",
+            "lost",
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            initialize(&db).unwrap();
+            poll(&db, 0, &log(&[]));
+            let opens = log(&[(1, OPEN, "A"), (3, OPEN, "B")]);
+            poll(&db, 10, &opens);
+            let mut next = opens;
+            let mut closed = log(&[(1, 22, "A"), (3, 22, "B")]);
+            match case {
+                "missing" => {
+                    closed.links.pop();
+                }
+                "changed" => closed = log(&[(1, 22, "A"), (4, 22, "B")]),
+                "duplicate" => next.links[1].2 = "A".into(),
+                "anonymous" => {
+                    next.links.pop();
+                }
+                "failed" => next.complete = false,
+                "conflict" => next.conflicts.push((START + 3, START + 4)),
+                "lost" => next = log(&[(3, OPEN, "B")]),
+                _ => unreachable!(),
+            }
+            poll(&db, 20, &next);
+            poll(&db, 30, &closed);
+            assert_eq!(gaps(&db), [(START + 1, Some(START + 29))], "{case}");
+            if case == "missing" || case == "changed" {
+                poll(&db, 40, &log(&[(3, 22, "B")]));
+                assert!(gaps(&db).is_empty(), "{case}");
+            } else {
+                poll(&db, 40, &closed);
+                assert_eq!(gaps(&db), [(START + 1, Some(START + 29))], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unproven_gap_is_only_bounded_and_cannot_be_overwritten() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        poll(&db, 0, &log(&[]));
+        poll(&db, 10, &Evidence::default());
+        let opens = log(&[(1, OPEN, "a"), (3, OPEN, "b")]);
+        let closed = log(&[(1, 25, "a"), (3, 25, "b")]);
+        poll(&db, 20, &opens);
+        assert_eq!(gaps(&db), [(START + 1, None)]);
+        poll(&db, 30, &closed);
+        assert_eq!(gaps(&db), [(START + 1, Some(START + 29))]);
+        poll(&db, 40, &opens);
+        poll(&db, 50, &closed);
+        assert_eq!(gaps(&db)[0], (START + 1, Some(START + 29)));
+        assert_eq!(gaps(&db).last().unwrap().1, Some(START + 49));
+    }
 
     fn point(ms: i64) -> Point {
         Point {

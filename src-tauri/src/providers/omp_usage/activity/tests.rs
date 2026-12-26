@@ -211,3 +211,90 @@ fn extension_rows_and_side_usage_keep_the_main_request_on_its_branch() {
     assert_eq!(activity.take_closed_link(Some("session")), Some(key));
     assert_eq!(finish(activity), (true, vec![]));
 }
+
+#[test]
+fn queued_initiators_keep_every_original_start_and_digest() {
+    for role in ["user", "toolResult"] {
+        let mut journal = JournalActivity::default();
+        journal.observe(&prompt("head", None, role, 0));
+        journal.observe(&json!({"type":"label","id":"alias","parentId":"head"}));
+        journal.observe(&prompt("tail", Some("alias"), role, 1));
+        let open: Vec<_> = journal.pending_links(Some("s")).collect();
+        let mut reply = answer("reply", "tail", 9);
+        reply["message"]["timestamp"] = json!(START);
+        assert_eq!(journal.observe(&reply).unwrap().1, Some(START));
+        let (head, rest) = journal.take_closed_links(Some("s"));
+        assert_eq!(open.len(), 2);
+        assert_ne!(open[0].2, open[1].2);
+        assert_eq!(head.as_ref(), Some(&open[0].2));
+        assert_eq!(rest, [(START + 1, open[1].2.clone())]);
+        assert_eq!(finish(journal), (true, vec![]));
+    }
+}
+
+#[test]
+fn a_bad_batch_never_consumes_a_valid_suffix() {
+    for case in ["reversed", "sibling", "stream", "request", "early", "late"] {
+        let mut journal = JournalActivity::default();
+        let mut head = prompt("head", None, "user", if case == "reversed" { 3 } else { 0 });
+        if case == "request" {
+            head["requestId"] = json!("independent");
+        }
+        journal.observe(&head);
+        if case == "stream" {
+            let mut stream = answer("stream", "head", 1);
+            stream["message"]["stopReason"] = json!("streaming");
+            journal.observe(&stream);
+        }
+        if case == "sibling" {
+            journal.observe(&prompt("sibling", Some("head"), "user", 1));
+        }
+        journal.observe(&prompt("middle", Some("head"), "toolResult", 1));
+        journal.observe(&prompt("tail", Some("middle"), "toolResult", 2));
+        let mut reply = answer("answer", "tail", if case == "late" { 1 } else { 5 });
+        reply["message"]["timestamp"] = match case {
+            "early" => json!(START - 1),
+            "reversed" => json!(START + 2),
+            _ => json!(START + 1),
+        };
+        let before: Vec<_> = journal.pending.iter().map(|turn| turn.serial).collect();
+        journal.observe(&reply);
+        assert!(journal.take_closed_links(Some("s")).0.is_none(), "{case}");
+        assert!(
+            journal.pending.iter().map(|turn| turn.serial).eq(before),
+            "{case}"
+        );
+        assert!(!finish(journal).0, "{case}");
+    }
+}
+
+#[test]
+fn only_an_identified_codex_tool_result_can_sign() {
+    let mut tool = prompt("tool", None, "toolResult", 0);
+    let mut user = JournalActivity::default();
+    user.observe(&prompt("tool", None, "user", 0));
+    let mut journal = JournalActivity::default();
+    journal.observe(&tool);
+    let open = journal.pending_link(Some("s")).unwrap();
+    assert_ne!(Some(&open), user.pending_link(Some("s")).as_ref());
+    journal.observe(&answer("a", "tool", 3));
+    assert_eq!(journal.take_closed_link(Some("s")), Some(open.2));
+
+    tool.as_object_mut().unwrap().remove("id");
+    let mut anonymous = JournalActivity::default();
+    anonymous.observe(&tool);
+    assert!(anonymous.pending_link(Some("s")).is_none());
+    tool["requestId"] = json!("request");
+    let mut request = JournalActivity::default();
+    request.observe(&tool);
+    let key = request.pending_link(Some("s")).unwrap().2;
+    let mut reply = answer("a", "tool", 3);
+    reply["parentId"] = Value::Null;
+    reply["request_id"] = json!("request");
+    request.observe(&reply);
+    assert_eq!(request.take_closed_link(Some("s")), Some(key));
+    tool["message"]["provider"] = Value::Null;
+    let mut unknown = JournalActivity::default();
+    unknown.observe(&tool);
+    assert!(unknown.pending_link(Some("s")).is_none());
+}

@@ -158,16 +158,17 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
-    /// A missing source no longer reports an in-flight call. Retain its
-    /// completed evidence and invalidate the fingerprint for reappearance.
-    pub(crate) fn detach_open_rollout(
+
+    /// Settle a confirmed disappearance and retire only the open day. Closed
+    /// evidence keeps its original owner, times and parser generation.
+    pub(crate) fn detach_rollout(
         &self,
         scope: (&str, &str),
         path: &Path,
         original: &str,
         detached: &str,
         open_day: i64,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<(), StorageError> {
         let (identity, owner) = scope;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
@@ -189,7 +190,7 @@ impl Storage {
             )?;
         }
         tx.commit()?;
-        Ok(first.is_some())
+        Ok(())
     }
 
     pub(crate) fn read_rollout_days<T: serde::de::DeserializeOwned>(

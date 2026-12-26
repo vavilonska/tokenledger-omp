@@ -451,10 +451,16 @@ mod tests {
         replay_sealed_weeks(Late::Contradiction);
     }
 
+    #[test]
+    fn dated_damage_revokes_strict_sealed_coverage_even_after_deletion_and_restart() {
+        replay_sealed_weeks(Late::Damage);
+    }
+
     enum Late {
         PiThenImage,
         Pending,
         Contradiction,
+        Damage,
     }
 
     fn omp_message(start: i64, user: &str, input: u64, tier: &str, complete: bool) -> String {
@@ -1297,6 +1303,46 @@ mod tests {
         };
         assert!(limit(&sealed, 0).is_some() && limit(&sealed, 2).is_some());
         assert_eq!(shadow, 6.);
+        if matches!(late, Late::Damage) {
+            let estimate = |rows: &[ResetCycleUsage]| {
+                cycle(rows, 2).usage.subscription_estimate.clone().unwrap()
+            };
+            assert!(estimate(&sealed).coverage_complete);
+            let start = START + 2 * WEEK + 6000;
+            let root = sessions.join("--project--");
+            fs::create_dir_all(&root).unwrap();
+            let file = root.join(format!(
+                "{}_{:08x}-{:04x}-7000-8000-123456789abc.jsonl",
+                at(start).format("%Y-%m-%dT%H-%M-%S-%3fZ"),
+                start >> 16,
+                start & 0xffff,
+            ));
+            fs::write(&file, [0; 1024]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(at(start + 1000).into())
+                .unwrap();
+            // Cold damage blocks the present scan; only the warm, verified
+            // clock can localize it and reopen the sealed prefix.
+            scan(9, 30000, 0.);
+            for t in [45000, 60000, 75000, 90000] {
+                if t == 75000 {
+                    fs::remove_file(&file).unwrap();
+                }
+                let (weeks, shadow, from) = scan(9, t, 0.);
+                assert_eq!(from.is_none(), t == 45000);
+                assert_eq!(cycle(&weeks, 0), cycle(&sealed, 0));
+                assert_eq!(cycle(&weeks, 1), cycle(&sealed, 1));
+                assert_eq!(shadow, 6.);
+                let current = estimate(&weeks);
+                assert!(!current.coverage_complete);
+                assert!(current.reference && current.weekly_credits.is_some());
+                assert_eq!(current.local_credits, estimate(&sealed).local_credits);
+            }
+            return;
+        }
         if matches!(late, Late::Contradiction) {
             assert_eq!(cycle(&sealed, 2).usage.tokens, 100110);
             let other = sessions.join("copy.jsonl");
@@ -1410,7 +1456,7 @@ mod tests {
         move |storage, t, p| {
             let now = DateTime::from_timestamp_millis(start + t * 1000).unwrap();
             let (events, native, _) =
-                scan_codex_with_evidence(storage, homes, Some("one"), Some("account"), None)
+                scan_codex_with_evidence(storage, homes, Some("one"), Some("account"), None, now)
                     .unwrap();
             let idle = Evidence {
                 complete: true,
@@ -1487,12 +1533,15 @@ mod tests {
         };
         let poll = |t, p, points: Vec<Point>| {
             let store = Storage::open(&home.join("ledger.db")).unwrap();
+            let live = sample(t, p);
+            let now = DateTime::from_timestamp_millis(live.at_ms).unwrap();
             let (events, mut native, _) = scan_codex_with_evidence(
                 &store,
                 std::slice::from_ref(&home),
                 Some("one"),
                 Some("account"),
                 None,
+                now,
             )
             .unwrap();
             // Both sources have unclosed legacy records. Those are not
@@ -1504,7 +1553,6 @@ mod tests {
                 activity: vec![(start - 90_000, i64::MAX)],
                 ..Default::default()
             };
-            let live = sample(t, p);
             let mut linked = omp_usage::OmpUsage::default();
             linked.owner = Some("one".into());
             store
@@ -1527,7 +1575,7 @@ mod tests {
                         db,
                         "one",
                         &Inputs {
-                            now: DateTime::from_timestamp_millis(live.at_ms).unwrap(),
+                            now,
                             quotas: &[weekly_quota(live)],
                             events: &events,
                             omp: &linked,

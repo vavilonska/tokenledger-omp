@@ -29,7 +29,7 @@ const POLL_GAP: i64 = 330_000;
 pub(super) const RESET_JITTER_MS: i64 = 15_000;
 /// An unclosed local turn older than this is treated as abandoned (e.g. Ctrl+C
 /// or closed terminal) rather than an active in-flight request blocking coverage.
-const STALE_OPEN_MS: i64 = 2 * 60 * 60 * 1000;
+pub(in crate::providers) const STALE_OPEN_MS: i64 = 2 * 60 * 60 * 1000;
 /// Tolerate minor server-side percentage wobbles (e.g. 21% -> 20%) without
 /// flagging a fatal quota reading conflict.
 const PERCENT_WOBBLE_PP: f64 = 2.0;

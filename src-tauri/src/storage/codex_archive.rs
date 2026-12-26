@@ -15,9 +15,9 @@ pub(crate) struct Replay<'a> {
 pub(crate) fn rate_key(pricing: &ModelPricing) -> String {
     // Hash the effective catalog, not its retrieval date. Regex order matters.
     let mut hash = Sha256::new();
-    // A prefix priced before event-scoped vetoes has no proof that older
-    // conflicting copies were excluded. Replay it once, even on a cache hit.
-    hash.update(b"codex-archive:scoped-vetoes:1");
+    // Older sealed prefixes could retain strict estimates after a dated
+    // journal veto was saved without any corresponding usage event.
+    hash.update(b"codex-archive:scoped-vetoes:2");
     hash.update(env!("CARGO_PKG_VERSION"));
     for catalog in [
         &pricing.primary.entries,
@@ -142,6 +142,7 @@ impl Storage {
         now: DateTime<Utc>,
         request: Option<&Replay<'_>>,
         points: &[Point],
+        conflicts: &[(i64, i64)],
     ) -> Result<(Vec<T>, Option<DateTime<Utc>>), StorageError> {
         let Some(replay) = request else {
             return Ok((self.load_usage_events("omp", owner, 1)?, None));
@@ -162,6 +163,21 @@ impl Storage {
                         params![replay.id, p.reset_ms, source, p.at_ms, p.percent],
                         |r| r.get::<_, bool>(0),
                     )? {
+                        stable = false;
+                        break;
+                    }
+                }
+            }
+            // A damaged OMP receipt may have neither metered rows nor open
+            // turns to invalidate the archive. Let the normal journal commit
+            // the veto and the recomputed weeks together, once per new span.
+            if stable && !conflicts.is_empty() {
+                let mut known = db.prepare(
+                    "SELECT 1 FROM quota_vetoes WHERE identity_key=?1 AND source='omp_history'
+                     AND first_ms=?2 AND last_ms=?3",
+                )?;
+                for &(start, end) in conflicts {
+                    if start <= from + 600_000 && !known.exists(params![replay.id, start, end])? {
                         stable = false;
                         break;
                     }
@@ -279,7 +295,7 @@ mod tests {
         record(&store, "open", now);
         let load = |req: &Replay<'_>, points: &[Point]| {
             store
-                .omp_replay::<Value>("a", now, Some(req), points)
+                .omp_replay::<Value>("a", now, Some(req), points, &[])
                 .unwrap()
         };
         let (open, cut) = load(&request, &[]);
@@ -416,7 +432,7 @@ mod tests {
                 (vec![json!({"timestamp":now})], Some(end))
             );
             let (events, from) = store
-                .omp_replay::<Value>("bound", now, Some(&replay), &[])
+                .omp_replay::<Value>("bound", now, Some(&replay), &[], &[])
                 .unwrap();
             assert_eq!(from, None);
             assert!(events.contains(&json!({"timestamp":end-chrono::Duration::days(2)})));

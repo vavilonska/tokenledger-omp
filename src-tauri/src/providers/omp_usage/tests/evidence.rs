@@ -1275,3 +1275,389 @@ fn uncertain_times_do_not_anchor_a_permanent_conflict_to_a_guessed_instant() {
     assert!(!usage.evidence.complete);
     assert!(usage.evidence.conflicts.is_empty());
 }
+
+#[test]
+fn only_a_stable_dated_damaged_receipt_localizes_the_outage() {
+    use super::super::STALE_OPEN_MS;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let db = home.join("local.db");
+    let at = 1_783_864_800_000_i64;
+    let path = home.join("agent/sessions/damage.jsonl");
+    let write = |content: &[u8], mtime: i64| {
+        fs::write(&path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(mtime as u64))
+            .unwrap();
+    };
+    let scan = |ms| {
+        let storage = Storage::open(&db).unwrap();
+        retain_home(
+            &storage,
+            home,
+            DateTime::from_timestamp_millis(ms).unwrap(),
+            Some("a"),
+            None,
+        )
+        .unwrap()
+        .evidence
+    };
+    let damaged = |end| {
+        format!(
+            "{{\"type\":\"session\",\"id\":\"s\"}}\n{}\n\0\0\n{}\n",
+            json!({"type":"message","id":"q","timestamp":at,"message":{"role":"user"}}),
+            json!({"type":"label","timestamp":end}),
+        )
+    };
+    let old = at + 100;
+    let now = old + STALE_OPEN_MS + 10_000;
+    write(damaged(old).as_bytes(), old);
+    assert!(!scan(now).complete);
+    assert!(!scan(old + STALE_OPEN_MS).complete);
+    let warm = scan(now);
+    assert!(warm.complete);
+    assert_eq!(warm.conflicts, [(at, old)]);
+    assert!(warm.activity.contains(&(at, old)));
+    assert!(!warm.activity.iter().any(|&(_, end)| end == i64::MAX));
+
+    write(damaged(old + 1).as_bytes(), old);
+    assert!(!scan(now).complete);
+    assert_eq!(scan(now).conflicts, [(at, old + 1)]);
+    let recent_mtime = damaged(old);
+    let recent_entry = damaged(now);
+    for (content, modified) in [
+        (recent_mtime.as_bytes(), now),
+        (recent_entry.as_bytes(), old),
+        (b"{\"type\":\"session\",\"id\":\"s\"}\n\0".as_slice(), old),
+        (b"\xff".as_slice(), old),
+    ] {
+        write(content, modified);
+        for _ in 0..2 {
+            assert!(!scan(now).complete);
+        }
+    }
+}
+
+#[test]
+fn guessed_local_times_never_certify_damage_or_hide_real_activity() {
+    use super::super::STALE_OPEN_MS;
+    use crate::providers::log_usage::{guarded_file_stamp, guarded_fingerprint, JournalSummary};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let db = home.join("usage.db");
+    let at = 1_783_864_800_000_i64;
+    let now = DateTime::from_timestamp_millis(at + STALE_OPEN_MS + 10_000).unwrap();
+    let scan = || retain_home(&Storage::open(&db).unwrap(), home, now, Some("a"), None).unwrap();
+    let question = json!({"type":"message","id":"q","timestamp":"2026-07-12T14:00:01",
+        "message":{"role":"user","provider":"openai-codex"}});
+    let mut rows = vec![question];
+    let check = || {
+        let usage = scan();
+        assert!(!usage.evidence.complete);
+        assert!(usage.evidence.conflicts.is_empty());
+        assert!(usage.evidence.activity.contains(&(at, at)));
+        assert!(usage.evidence.activity.contains(&(at + 1000, i64::MAX)));
+        usage
+    };
+    for mixed in [false, true] {
+        if mixed {
+            rows.insert(0, message("real", "2026-07-12T14:00:00.500Z"));
+        }
+        write_session(home, "undated.jsonl", &rows);
+        let path = home
+            .join("agent/sessions/undated.jsonl")
+            .canonicalize()
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis((at + 2000) as u64))
+            .unwrap();
+        if !mixed {
+            // A matching v26 fingerprint can still carry a synthesized UTC
+            // clock. Seed a readable envelope to exercise the parser gate.
+            let file = fs::File::open(&path).unwrap();
+            let fp = guarded_fingerprint(&file).unwrap();
+            let owner = crate::hashing::sha256_hex(crate::hashing::sha256_hex(b"a").as_bytes());
+            let old = JournalSummary {
+                incomplete: true,
+                earliest_ms: at + 1000,
+                latest_ms: at + 1000,
+                activity: vec![(at + 1000, i64::MAX)],
+                ..JournalSummary::default()
+            };
+            Storage::open(&db)
+                .unwrap()
+                .publish_omp_log(
+                    &path,
+                    &owner,
+                    26,
+                    (fp.size, fp.modified_nanos),
+                    &guarded_file_stamp(&file, fp).unwrap(),
+                    &json!({"schema_version":26,"identity_hash":owner,"events":[]}).to_string(),
+                    &serde_json::to_string(&old).unwrap(),
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let usage = check();
+            if mixed {
+                assert!(usage.evidence.activity.contains(&(at + 500, at + 500)));
+                assert_eq!(usage.events.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_before_a_conflicting_declaration_never_certifies_a_session_clock() {
+    use super::super::STALE_OPEN_MS;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let db = home.join("usage.db");
+    let id = "01a277f6-b72b-7000-8000-123456789abc";
+    let stem = format!("2026-12-15T04-29-47-179Z_{id}");
+    let created = 1_797_308_987_179_i64;
+    let project = home.join("agent/sessions/--project--");
+    let main = project.join(format!("{stem}.jsonl"));
+    let child = project.join(stem).join("worker.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    let write = |path: &std::path::Path, content: &str| {
+        fs::write(path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis((created + 100) as u64))
+            .unwrap();
+    };
+    let now = DateTime::from_timestamp_millis(created + 1000 + STALE_OPEN_MS).unwrap();
+    let scan = || {
+        retain_home(&Storage::open(&db).unwrap(), home, now, Some("a"), None)
+            .unwrap()
+            .evidence
+    };
+    let valid = json!({"type":"session","id":id}).to_string();
+    let wrong_main = json!({"type":"session","id":"wrong"}).to_string();
+    let wrong_child = json!({"type":"session","id":"x","parentSession":"other"}).to_string();
+    let linked = json!({"type":"session","id":"x","parentSession":id}).to_string();
+    for (main_content, child_content) in [
+        (valid.clone(), format!("\0\n{wrong_child}")),
+        (format!("\0\n{wrong_main}"), "\0".into()),
+        (valid.clone(), format!("{linked}\n\0\n{wrong_child}")),
+        (format!("{valid}\n\0\n{wrong_main}"), "\0".into()),
+    ] {
+        write(&main, &main_content);
+        write(&child, &child_content);
+        for _ in 0..3 {
+            let result = scan();
+            assert!(!result.complete);
+            assert!(result.conflicts.is_empty());
+        }
+    }
+    write(&main, &valid);
+    write(&child, &format!("\0\n{linked}"));
+    assert!(!scan().complete);
+    let verified = scan();
+    assert!(verified.complete);
+    assert_eq!(verified.conflicts, [(created, created + 100)]);
+}
+
+#[test]
+fn stable_headerless_journals_use_only_the_verified_main_and_direct_companion_clock() {
+    use super::super::STALE_OPEN_MS;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let storage = Storage::open(&home.join("usage.db")).unwrap();
+    let project = home.join("agent/sessions/--project--");
+    let stem = "2026-12-15T04-29-47-179Z_01a277f6-b72b-7000-8000-123456789abc";
+    let created = 1_797_308_987_179_i64;
+    let main = project.join(format!("{stem}.jsonl"));
+    let child = project.join(stem).join("worker.jsonl");
+    let write = |path: &std::path::Path, data: &[u8], mtime: i64| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(mtime as u64))
+            .unwrap();
+    };
+    let scan = |ms| {
+        retain_home(
+            &storage,
+            home,
+            DateTime::from_timestamp_millis(ms).unwrap(),
+            Some("a"),
+            None,
+        )
+        .unwrap()
+        .evidence
+    };
+    let now = created + STALE_OPEN_MS + 500;
+    write(&main, &[0; 512], created + 100);
+    write(&child, b"{\"type\":\"title\"}\n\0\0", created + 200);
+    assert!(!scan(now).complete);
+    assert!(!scan(created + 200 + STALE_OPEN_MS).complete);
+    let warm = scan(now);
+    assert!(warm.complete);
+    assert_eq!(warm.conflicts.len(), 2);
+    for end in [created + 100, created + 200] {
+        assert!(warm.conflicts.contains(&(created, end)));
+    }
+    assert!(!warm.activity.iter().any(|&(a, _)| a == created));
+    assert!(warm.links.is_empty());
+    // A new fingerprint must first fail even with the same path and mtime.
+    write(&child, b"\0", created + 200);
+    assert!(!scan(now).complete);
+    assert!(scan(now).complete);
+    // The companion receipt stays warm throughout. A readable but
+    // contradictory main cannot certify it, nor can an unreadable main.
+    let id = stem.split_once('_').unwrap().1;
+    let header = |id: &str| json!({"type":"session","id":id}).to_string();
+    let wrong = header("01a277f6-b72b-7000-8000-123456789abd");
+    for bytes in [wrong.as_bytes(), b"\xff".as_slice()] {
+        write(&main, bytes, created + 100);
+        for _ in 0..2 {
+            let invalid = scan(now);
+            assert!(!invalid.complete);
+            assert!(invalid.conflicts.is_empty());
+        }
+    }
+    write(&main, header(id).as_bytes(), created + 100);
+    assert!(!scan(now).complete);
+    let verified = scan(now);
+    assert!(verified.complete);
+    assert_eq!(verified.conflicts, [(created, created + 200)]);
+    // Even a valid, same-sized replacement at the original mtime must
+    // establish a fresh main receipt before a child can use its clock.
+    let replacement = home.join("replacement");
+    write(&replacement, header(id).as_bytes(), created + 100);
+    fs::rename(&replacement, &main).unwrap();
+    assert!(!scan(now).complete);
+    assert!(scan(now).complete);
+    fs::remove_file(&main).unwrap();
+    assert!(!scan(now).complete);
+    assert!(!scan(now).complete);
+    write(&main, b"\0", created + 100);
+    write(
+        &child,
+        b"{\"type\":\"session\",\"id\":\"x\",\"parentSession\":\"other\"}\n\0",
+        created + 200,
+    );
+    assert!(!scan(now).complete);
+    assert!(!scan(now).complete);
+    fs::remove_file(&child).unwrap();
+    assert!(scan(now).complete);
+    for (name, mtime) in [
+        (stem.replace("179Z", "180Z"), created + 100),
+        (stem.replace("-7000-", "-4000-"), created + 100),
+        (stem.replace("-8000-", "-0000-"), created + 100),
+        (stem.replace("04-29", "04-99"), created + 100),
+        (format!("{stem}/nested/deeper"), created + 100),
+        ("missing-clock".into(), created + 100),
+        (stem.to_owned(), created - 1),
+        (stem.to_owned(), now),
+    ] {
+        let path = project.join(format!("{name}.jsonl"));
+        write(&path, b"\0\0", mtime);
+        for _ in 0..2 {
+            assert!(!scan(now).complete, "{name}: {mtime}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn v25_receipt_is_reparsed_and_parallel_batch_links_survive_reopen_and_deletion() {
+    use crate::providers::log_usage::{guarded_file_stamp, guarded_fingerprint, JournalSummary};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let db = home.join("ledger.db");
+    let at = 1_783_864_800_000_i64;
+    let now = DateTime::from_timestamp_millis(at + 10_000).unwrap();
+    let path = home
+        .join("agent/sessions/parent.jsonl")
+        .canonicalize()
+        .unwrap();
+    let scan = || retain_home(&Storage::open(&db).unwrap(), home, now, Some("a"), None).unwrap();
+    let mut rows = vec![
+        json!({"type":"message","id":"head","timestamp":at,"message":{"role":"user","provider":"openai-codex"}}),
+        json!({"type":"message","id":"tail","parentId":"head","timestamp":at+1,"message":{"role":"toolResult"}}),
+        json!({"type":"message","id":"parallel","parentId":null,"timestamp":at,
+               "message":{"role":"toolResult","provider":"openai-codex"}}),
+    ];
+    write_session(home, "parent.jsonl", &rows);
+    let open = scan().evidence;
+    assert!(open.complete);
+    assert_eq!(open.links.len(), 3);
+    assert_eq!(scan().evidence.links, open.links);
+    let mut separate = message("other", "2026-07-12T14:00:01Z");
+    separate["parentId"] = json!("parallel");
+    rows.push(separate);
+    let mut reply = message("answer", "2026-07-12T14:00:02Z");
+    reply["message"]["timestamp"] = json!(at);
+    reply["parentId"] = json!("tail");
+    rows.push(reply);
+    write_session(home, "parent.jsonl", &rows);
+    {
+        let file = fs::File::open(&path).unwrap();
+        let fp = guarded_fingerprint(&file).unwrap();
+        let owner = crate::hashing::sha256_hex(crate::hashing::sha256_hex(b"a").as_bytes());
+        let old = JournalSummary {
+            incomplete: true,
+            activity: open.activity,
+            ..JournalSummary::default()
+        };
+        Storage::open(&db)
+            .unwrap()
+            .publish_omp_log(
+                &path,
+                &owner,
+                25,
+                (fp.size, fp.modified_nanos),
+                &guarded_file_stamp(&file, fp).unwrap(),
+                &json!({"schema_version":25,"identity_hash":owner,"events":[]}).to_string(),
+                &serde_json::to_string(&old).unwrap(),
+            )
+            .unwrap();
+    }
+    let check = || {
+        let usage = scan();
+        assert!(usage.evidence.complete);
+        assert!(usage.evidence.conflicts.is_empty());
+        assert_eq!(usage.events.len(), 2);
+        assert_eq!(usage.evidence.links.len(), 3);
+        for (index, (start, _, digest)) in open.links.iter().enumerate() {
+            let end = at + if index == 2 { 1000 } else { 2000 };
+            assert!(usage
+                .evidence
+                .links
+                .contains(&(*start, end, digest.clone())));
+            assert!(usage.evidence.activity.contains(&(*start, end)));
+        }
+    };
+    check();
+    check();
+    fs::remove_file(path).unwrap();
+    check();
+}

@@ -550,7 +550,10 @@ fn interval_start(
         if w.used - percent < 5.0 {
             break;
         }
-        if !gate.activity.crosses(at_ms) && !gate.gaps.overlaps(at_ms, w.last) {
+        if !gate.activity.crosses(at_ms)
+            && !gate.gaps.overlaps(at_ms, w.last)
+            && !gate.conflicts.overlaps(at_ms, cutoff)
+        {
             return Ok(Some(Point {
                 at_ms,
                 reset_ms: w.reset,
@@ -661,7 +664,12 @@ fn assess(
             "incompleteCoverage" => "incompleteCoverage",
             _ => "conflict",
         })
-    } else if !covered || last_pi.is_some() || gate.gaps.overlaps(w.reset - WEEK, w.last) {
+    } else if !covered
+        || last_pi.is_some()
+        || gate.gaps.overlaps(w.reset - WEEK, w.last)
+        // A damaged span on a plateau is still not proof of local silence.
+        || gate.conflicts.overlaps(w.reset - WEEK, cutoff)
+    {
         Some("incompleteCoverage")
     } else if SHADOW && total > 0.0 {
         Some("shadow")

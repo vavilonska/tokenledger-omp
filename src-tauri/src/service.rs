@@ -18,10 +18,8 @@ use crate::{
         FAILURE_RETRY_BACKOFF, LOW_CODEX_WEEKLY_REFRESH_INTERVAL, REFRESH_INTERVAL, STALE_AFTER,
     },
     providers::{
-        antigravity::{observe_weekly_quotas, retain_weekly_history},
-        claude,
-        codex::ResetCreditSubject,
-        ProviderError, ProviderRefresh, ProviderRegistry,
+        antigravity::retain_weekly_history, claude, codex::ResetCreditSubject, ProviderError,
+        ProviderRefresh, ProviderRegistry,
     },
     settings::SettingsService,
     storage::Storage,
@@ -687,15 +685,20 @@ impl ProviderService {
                 provider.accept_refresh(refresh);
             }
         }
-        if let ("antigravity", Ok(refresh)) = (provider_id, &result) {
-            if let Ok(mut cycles) = self.antigravity_quota_cycles.lock() {
-                if observe_weekly_quotas(&mut cycles, &refresh.snapshot) {
-                    if let Err(error) = self.storage.save_antigravity_quota_history(&cycles) {
-                        crate::app_warn!(
-                            "cache",
-                            "Antigravity quota history could not be saved: {error}"
-                        );
+        if provider_id == "antigravity" && result.is_ok() {
+            // The provider already committed quota and usage boundaries together.
+            // Never advance one ledger by replaying the snapshot here.
+            match self.storage.load_antigravity_quota_history() {
+                Ok(history) => {
+                    if let Ok(mut cycles) = self.antigravity_quota_cycles.lock() {
+                        *cycles = history;
                     }
+                }
+                Err(error) => {
+                    crate::app_warn!(
+                        "cache",
+                        "Antigravity quota history could not be loaded: {error}"
+                    );
                 }
             }
         }
@@ -1103,7 +1106,7 @@ mod tests {
             MetricDefinition, MetricSection, MetricSource, MetricValue, MetricValueKind,
             ProviderDefinition, ProviderErrorKind, ProviderSnapshot, ProviderViewState,
             QuotaFormat, QuotaWindow, SnapshotSource, StatusMetric, StatusTone, UsageHistory,
-            ValueMetric,
+            ValueMetric, WeeklyQuotaCycle,
         },
         policy::{FAILURE_RETRY_BACKOFF, REFRESH_INTERVAL, STALE_AFTER},
         providers::{
@@ -1597,6 +1600,37 @@ mod tests {
         observe(beginning + days(3), jittered_reset, 75.0, claude_reset);
         let split = beginning + days(4);
         let next_reset = split + week;
+        // A provider refresh commits the two ledgers before handing the
+        // service its snapshot. The service must use that committed history.
+        service
+            .storage
+            .save_antigravity_quota_history(&[
+                WeeklyQuotaCycle {
+                    quota_id: "geminiWeekly".into(),
+                    started_at: split,
+                    scheduled_reset_at: next_reset,
+                    ended_at: None,
+                    last_observed_at: split,
+                    last_observed_used_percent: 10.0,
+                },
+                WeeklyQuotaCycle {
+                    quota_id: "claudeWeekly".into(),
+                    started_at: beginning,
+                    scheduled_reset_at: claude_reset,
+                    ended_at: None,
+                    last_observed_at: split,
+                    last_observed_used_percent: 20.0,
+                },
+                WeeklyQuotaCycle {
+                    quota_id: "geminiWeekly".into(),
+                    started_at: beginning,
+                    scheduled_reset_at: jittered_reset,
+                    ended_at: Some(split),
+                    last_observed_at: beginning + days(3),
+                    last_observed_used_percent: 75.0,
+                },
+            ])
+            .unwrap();
         observe(split, next_reset, 10.0, claude_reset);
         // A still-future replay cannot overwrite historical observations. It is
         // still a fresh quota report, since the source and account are not attested.

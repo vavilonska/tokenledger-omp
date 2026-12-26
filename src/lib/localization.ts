@@ -41,6 +41,8 @@ const zhHans: Record<string, string> = {
   Cutoff: '统计截止',
   'Missing credit prices prevent a weekly estimate.': '缺少部分 credit 价格，暂无法估算整周额度。',
   'Gaps in local activity prevent a weekly estimate.': '本机用量记录有缺口，暂无法估算整周额度。',
+  'Shared usage is below the 5% threshold for a weekly estimate. Local activity records also have gaps.':
+    '共享进度未达到整周估算所需的 5%，本机用量记录也有缺口。',
   'No 0% start and not enough reliable data yet for an interval estimate.':
     '本周缺少 0% 起点，区间数据暂不足。',
   'Local and other activity overlap, so the weekly quota cannot be estimated.':

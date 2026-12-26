@@ -13,7 +13,7 @@ use crate::{
     providers::{
         codex::{
             local_usage::{estimate_token_cost, model_has_rates},
-            observations::Evidence,
+            observations::{Evidence, STALE_OPEN_MS},
         },
         daily_usage::DailyUsageAccumulator,
     },
@@ -48,8 +48,8 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
-// v25 binds branch-aware activity evidence to the same file as the usage receipt.
-const SESSION_CACHE_SCHEMA_VERSION: u8 = 25;
+// v28 checks every readable declaration, including those after a damaged prefix.
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 28;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
 #[cfg(test)]
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -201,6 +201,7 @@ pub(super) fn retain_home(
         discovered.paths(),
         |path| discovered.open(path),
         |path| discovered.accepts_legacy_path(path),
+        |path| discovered.damage_start(path),
         discovery_complete,
         now,
         &mut evidence,
@@ -223,6 +224,7 @@ pub(super) fn retain_home(
             now,
             request.map(|(_, r)| r),
             &evidence.points,
+            &evidence.conflicts,
         )
         .map_err(LogCacheError::from)?;
     // Ingestion can itself invalidate an archive. Use the actual text replay
@@ -324,6 +326,7 @@ pub(super) fn scan_sessions_into(
             }
         },
         |path| path.starts_with(&directory) || path.starts_with(source.directory),
+        |_| None,
         true,
         now,
         &mut evidence,
@@ -406,20 +409,75 @@ fn event_key(event: &SessionUsageEvent) -> Result<String, serde_json::Error> {
 }
 
 impl JournalSummary {
-    fn replay(self, now: DateTime<Utc>, evidence: &mut Evidence) {
-        // Neither an old start in a still-written journal nor a recent turn
-        // in a restored file can expire. Inactive historical journals clamp
-        // abandoned open turns rather than emitting multi-week conflict vetoes.
+    fn replay(
+        self,
+        path: &Path,
+        now: DateTime<Utc>,
+        evidence: &mut Evidence,
+        companions: &mut HashMap<PathBuf, Vec<(i64, i64)>>,
+        damage_start: impl FnOnce() -> Option<i64>,
+    ) {
+        // Only the second stable observation can localize damage to an
+        // inactive file. Neither a restored mtime nor a new append suffices.
+        let now = now.timestamp_millis();
+        let last = self.latest_ms.max(self.modified_ms);
+        // Sorted path components put stem/child.jsonl before stem.jsonl.
+        // Only a stable hit for that exact main in this scan can attest
+        // its header. A miss, read failure or replacement cannot do so.
+        if let Some(intervals) = companions.remove(path) {
+            if self.cache_hit
+                && self.clock_matches
+                && !self.unverified_clock
+                && now.saturating_sub(last) > STALE_OPEN_MS
+                && intervals
+                    .iter()
+                    .all(|&(start, _)| start <= self.modified_ms)
+            {
+                evidence.conflicts.extend(intervals);
+            } else {
+                evidence.complete = false;
+            }
+        }
+        let historical_damage = self.incomplete
+            && self.cache_hit
+            && !self.unverified_clock
+            && self.modified_ms > 0
+            && now.saturating_sub(last) > STALE_OPEN_MS;
+        let session_start = if historical_damage
+            && self.clock_matches
+            && self.earliest_ms == 0
+            && self.latest_ms == 0
+        {
+            damage_start().filter(|&at| at <= self.modified_ms)
+        } else {
+            None
+        };
+        let damage = session_start.or_else(|| {
+            (historical_damage && self.earliest_ms > 0 && self.earliest_ms <= self.latest_ms)
+                .then_some(self.earliest_ms)
+        });
+        if let Some(start) = damage {
+            let main = session_start.and_then(|_| {
+                let directory = path.parent()?;
+                discovery::session_clock(directory.file_name()?.to_str()?)?;
+                Some(directory.with_extension("jsonl"))
+            });
+            if let Some(main) = main {
+                companions.entry(main).or_default().push((start, last));
+            } else {
+                evidence.conflicts.push((start, last));
+            }
+        }
+        // Keep the existing longer archive horizon for healthy journals.
         const WINDOW: i64 = 604_800_000 + 600_000;
-        let through = self.latest_ms.saturating_add(WINDOW);
-        let archived = self.latest_ms > 0 && through < now.timestamp_millis() - WINDOW;
-        if !archived {
+        let archived = !self.incomplete && last > 0 && now.saturating_sub(last) > 2 * WINDOW;
+        if !archived && damage.is_none() {
             evidence.complete &= !self.incomplete;
             evidence.links.extend(self.links);
         }
         for (start, end) in self.activity {
-            if archived && end == i64::MAX && start <= self.latest_ms {
-                evidence.activity.push((start, self.latest_ms.max(start)));
+            if (archived || damage.is_some()) && end == i64::MAX && start <= last {
+                evidence.activity.push((start, last));
             } else {
                 evidence.activity.push((start, end));
             }
@@ -435,13 +493,15 @@ fn retain_session_events(
     paths: &[PathBuf],
     opener: impl Fn(&Path) -> io::Result<Option<fs::File>> + Sync,
     accepts_legacy_path: impl Fn(&Path) -> bool + Sync,
+    damage_start: impl Fn(&Path) -> Option<i64>,
     discovery_complete: bool,
     now: DateTime<Utc>,
     evidence: &mut Evidence,
     include: impl Fn(&SessionUsageEvent) -> bool,
 ) -> Result<bool, LogCacheError> {
     let exclude_image_usage = cache_key == OMP_CACHE_KEY;
-    super::log_usage::retain_log_usage_with_normalization(
+    let mut companions = HashMap::new();
+    let complete = super::log_usage::retain_log_usage_with_normalization(
         storage,
         cache_key,
         identity_key,
@@ -454,14 +514,17 @@ fn retain_session_events(
         accepts_legacy_path,
         exclude_image_usage,
         discovery_complete,
-        |content| {
+        |path, content| {
             let mut images = Vec::new();
-            let (events, mut summary) =
-                parse_session_usage(content, exclude_image_usage.then_some(&mut images))?;
+            let (events, mut summary) = parse_session_usage(
+                content,
+                exclude_image_usage.then_some(&mut images),
+                Some(path),
+            )?;
             summary.images = images;
             Ok((events, summary))
         },
-        |summary| summary.replay(now, evidence),
+        |path, summary| summary.replay(path, now, evidence, &mut companions, || damage_start(path)),
         |path, events| {
             // Recovered legacy caches may still contain image calls.
             if exclude_image_usage && events.iter().any(SessionUsageEvent::is_image_usage) {
@@ -480,7 +543,8 @@ fn retain_session_events(
         event_key,
         include,
         Some(merge_session_event),
-    )
+    )?;
+    Ok(complete && companions.is_empty())
 }
 
 fn record_conflict(event: &SessionUsageEvent, now: DateTime<Utc>, evidence: &mut Evidence) {
@@ -596,6 +660,10 @@ fn select_session_events(
         } else if event.inherited_from_fork == Some(false) && start < end {
             if let Some(link) = event.request_link.take() {
                 evidence.links.push((start, end, link));
+                for (queued, digest) in event.queued_links.drain(..) {
+                    evidence.activity.push((queued, end));
+                    evidence.links.push((queued, end, digest));
+                }
             }
         }
     }

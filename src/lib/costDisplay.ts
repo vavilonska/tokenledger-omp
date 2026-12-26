@@ -303,6 +303,18 @@ const reasons: Record<string, string> = {
 };
 
 function unavailableReason(estimate: SubscriptionEstimate) {
+  const { localCredits, sharedUsedPercent } = estimate;
+  if (
+    estimate.hiddenReason === 'incompleteCoverage' &&
+    estimate.pricingComplete === true &&
+    isKnownCost(localCredits) &&
+    localCredits > 0 &&
+    validPercent(sharedUsedPercent) &&
+    sharedUsedPercent > 0 &&
+    sharedUsedPercent < 5
+  ) {
+    return 'Shared usage is below the 5% threshold for a weekly estimate. Local activity records also have gaps.';
+  }
   const reason =
     estimate.hiddenReason ??
     (!estimate.pricingComplete

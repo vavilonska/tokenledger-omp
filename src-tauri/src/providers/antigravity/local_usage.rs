@@ -7,21 +7,25 @@ use serde::{Deserialize, Serialize};
 use crate::{
     models::{
         CycleModelUsage, ObservedResetWindows, QuotaWindow, ResetCycleUsage, UsageHistory,
-        UsagePeriod,
+        UsagePeriod, WeeklyQuotaCycle,
     },
     pricing::{ModelPricing, TokenBreakdown},
     providers::{daily_usage::DailyUsageAccumulator, log_usage, pi_usage},
     storage::{CycleRecovery, Storage, StoredResetCycle},
 };
 
-use super::{mapper::ArgonPools, native_usage};
+use super::{
+    mapper::{
+        observe_weekly_quotas, ArgonPools, WeekAnchor, GEMINI_WEEKLY as WEEKLY_STORAGE_KEY,
+        RESET_JITTER,
+    },
+    native_usage,
+};
 
 pub(super) const SOURCE_NOTE: &str = "Observed Antigravity usage · API list price estimate";
 const GEMINI_NOTE: &str = "Locally observed Gemini usage · not account or billing totals";
 const LEGACY_WINDOW_LEDGER: &str = "antigravity-gemini-weekly-windows";
 const WEEKLY_ARGON_LEDGER: &str = "antigravity-gemini-weekly-argon";
-const WEEKLY_STORAGE_KEY: &str = "geminiWeekly";
-const RESET_JITTER: Duration = Duration::minutes(5);
 const ARGON_MODEL: &str = "gemini-4-argon";
 // The paid-Pro migration was announced on Nov 23, 2026. Do not infer membership
 // on the transition day or use this date as evidence of the current plan.
@@ -142,6 +146,7 @@ struct Week {
     ended_at: Option<DateTime<Utc>>,
     argon: Option<WeeklyArgonEvidence>,
     latest_usage_at: Option<DateTime<Utc>>,
+    uncertain_until: Option<DateTime<Utc>>,
 }
 
 impl Week {
@@ -151,6 +156,7 @@ impl Week {
             ended_at: None,
             argon: None,
             latest_usage_at: None,
+            uncertain_until: None,
         }
     }
 
@@ -176,48 +182,63 @@ impl Week {
     }
 }
 
-fn observe_week(weeks: &mut Vec<Week>, observed: Window) -> bool {
-    if let Some(prior) = weeks.last_mut() {
-        let shift = observed.start - prior.window.start;
-        if shift.abs() <= RESET_JITTER {
-            // Keep the first inferred start so clock jitter cannot transfer requests
-            // across a historical boundary. The latest report still sets the deadline.
-            prior.window.reset = observed.reset;
-            prior.ended_at = None;
-            return true;
-        }
-        if shift < Duration::zero() {
-            // An older report cannot reopen a superseded week.
-            return false;
-        }
-        // When fixed-length observations overlap, partition local usage at the inferred
-        // start of the newer week. This is not a claim about the time of a server reset.
-        prior.ended_at = Some(prior.end().min(observed.start));
-    }
-    weeks.push(Week::new(observed));
-    true
-}
-
-fn reconcile_weeks(
-    mut weeks: Vec<Week>,
-    legacy: Vec<Window>,
-    observed: Option<(Window, f64)>,
-    now: DateTime<Utc>,
-) -> (Vec<Week>, Option<f64>) {
+fn restore_weeks(
+    storage: &Storage,
+    stored: &[StoredResetCycle],
+    history: &[WeeklyQuotaCycle],
+) -> Result<Vec<Week>, log_usage::LogCacheError> {
+    let mut weeks: Vec<_> = stored
+        .iter()
+        .rev()
+        .map(|record| {
+            let mut week = Week::new(Window {
+                start: record.cycle.started_at,
+                reset: record.cycle.scheduled_reset_at,
+            });
+            week.ended_at = record.cycle.ended_at;
+            week.uncertain_until = record.recovery.uncertain_until;
+            week
+        })
+        .collect();
     if weeks.is_empty() {
-        let mut legacy = legacy;
+        // These pre-receipt windows contain no percentages. Collapse duplicate
+        // timers only on import, never on the actual starts of stored segments.
+        let mut legacy = storage.load_usage_events::<Window>(LEGACY_WINDOW_LEDGER, "", 1)?;
         legacy.sort_unstable_by_key(|window| window.start);
         for window in legacy {
-            observe_week(&mut weeks, window);
+            if let Some(prior) = weeks.last_mut() {
+                if (window.reset - prior.window.reset).abs() <= RESET_JITTER {
+                    prior.window.reset = window.reset;
+                    continue;
+                }
+                prior.ended_at = Some(prior.window.reset.min(window.start));
+            }
+            weeks.push(Week::new(window));
         }
     }
-    let percent = observed
-        .filter(|(window, _)| observe_week(&mut weeks, *window))
-        .map(|(_, percent)| percent);
-    if let Some(last) = weeks.last_mut().filter(|last| last.end() <= now) {
-        last.ended_at = Some(last.end());
+    // The old provider could save a report without any local scan. Restore
+    // that open anchor, not hypothetical quota readings for local-only rows.
+    if let Some(row) = history
+        .iter()
+        .find(|row| row.quota_id == WEEKLY_STORAGE_KEY)
+        .filter(|row| {
+            row.ended_at.is_none()
+                && row.started_at <= row.last_observed_at
+                && row.last_observed_at < row.scheduled_reset_at
+                && weeks
+                    .last()
+                    .is_none_or(|week| week.window.start < row.started_at)
+        })
+    {
+        if let Some(prior) = weeks.last_mut().filter(|prior| prior.ended_at.is_none()) {
+            prior.ended_at = Some(prior.window.reset.min(row.started_at));
+        }
+        weeks.push(Week::new(Window {
+            start: row.started_at,
+            reset: row.scheduled_reset_at,
+        }));
     }
-    (weeks, percent)
+    Ok(weeks)
 }
 
 fn restore_weekly_argon(
@@ -446,29 +467,46 @@ pub(super) fn update_usage(
     shared_argon: ArgonPools,
 ) -> Result<UsageHistory, log_usage::LogCacheError> {
     let stored = storage.load_reset_cycles("antigravity", "", WEEKLY_STORAGE_KEY)?;
-    let legacy = if stored.is_empty() {
-        storage.load_usage_events(LEGACY_WINDOW_LEDGER, "", 1)?
-    } else {
-        Vec::new()
-    };
-    let (mut weeks, current_percent) = reconcile_weeks(
-        stored
+    let mut history = storage.load_antigravity_quota_history()?;
+    let stale = history
+        .iter()
+        .find(|row| row.quota_id == WEEKLY_STORAGE_KEY)
+        .is_some_and(|row| now < row.last_observed_at || row.ended_at.is_some_and(|end| now < end));
+    let mut weeks = restore_weeks(storage, &stored, &history)?;
+    let anchor = weeks.last().map(|week| WeekAnchor {
+        start: week.window.start,
+        reset: week.window.reset,
+        end: week.ended_at,
+    });
+    let update = observe_weekly_quotas(&mut history, quotas, now, anchor);
+    if let Some(last) = weeks.last_mut() {
+        if let Some(end) = update.gemini_end {
+            last.ended_at = Some(end);
+        } else if last.window.reset <= now && last.ended_at.is_none() {
+            last.ended_at = Some(last.window.reset);
+        }
+    }
+    let current_percent = update.gemini_percent;
+    if current_percent.is_some() {
+        let row = history
             .iter()
-            .rev()
-            .map(|record| Week {
-                window: Window {
-                    start: record.cycle.started_at,
-                    reset: record.cycle.scheduled_reset_at,
-                },
-                ended_at: record.cycle.ended_at,
-                argon: None,
-                latest_usage_at: None,
-            })
-            .collect(),
-        legacy,
-        Window::observed(quotas, "geminiWeekly", now),
-        now,
-    );
+            .find(|row| row.quota_id == WEEKLY_STORAGE_KEY)
+            .unwrap();
+        if let Some(last) = weeks
+            .last_mut()
+            .filter(|week| week.window.start == row.started_at)
+        {
+            last.window.reset = row.scheduled_reset_at;
+            last.ended_at = None;
+        } else {
+            let mut week = Week::new(Window {
+                start: row.started_at,
+                reset: row.scheduled_reset_at,
+            });
+            week.uncertain_until = update.uncertain_until;
+            weeks.push(week);
+        }
+    }
     let current_argon = if current_percent.is_some() {
         shared_argon.weekly
     } else {
@@ -493,7 +531,41 @@ pub(super) fn update_usage(
         .zip(&weeks)
         .filter_map(|(cycle, week)| {
             let saved = previous.next_if(|record| record.cycle.started_at == cycle.started_at);
+            // Earlier scans do not include later dated requests. They cannot
+            // replace the archived subtotal or its receipt, even on disconnect.
+            if stale {
+                return None;
+            }
             let live = current_percent.filter(|_| cycle.ended_at.is_none());
+            if let Some(record) = saved.filter(|record| {
+                cycle.usage.tokens == 0
+                    && incomplete
+                    && (week.end()
+                        == record
+                            .cycle
+                            .ended_at
+                            .unwrap_or(record.cycle.scheduled_reset_at)
+                        || (record.recovery.cutoff_is_quota_observation
+                            && record.recovery.covered_until < week.end()))
+            }) {
+                // A failed/revoked scan cannot disprove the archived subtotal.
+                // Advance the timer, but do not publish stale costs as a live reading.
+                return (live.is_some()
+                    || cycle.ended_at != record.cycle.ended_at
+                    || cycle.scheduled_reset_at != record.cycle.scheduled_reset_at)
+                    .then(|| {
+                        let mut archived = record.clone();
+                        archived.cycle.ended_at = cycle.ended_at;
+                        archived.cycle.scheduled_reset_at = cycle.scheduled_reset_at;
+                        if live.is_some() {
+                            archived.cycle.usage.estimate_complete = false;
+                            apply_quota(&mut archived.cycle.usage, live);
+                            archived.recovery.covered_until = now;
+                            archived.recovery.cutoff_is_quota_observation = true;
+                        }
+                        archived
+                    });
+            }
             if let Some(record) = saved.filter(|_| cycle.usage.tokens == 0 && live.is_none()) {
                 // With neither a report nor local usage, leave the hidden open week intact.
                 let end = cycle.ended_at?;
@@ -506,7 +578,7 @@ pub(super) fn update_usage(
                     // A revoked native step can leave no dated events at all.
                     // Keep the archive, but never publish its old subtotal from
                     // an incomplete scan or use it to recover a quota estimate.
-                    if incomplete || !cycle.usage.estimate_complete {
+                    if !cycle.usage.estimate_complete {
                         return None;
                     }
                     cycle.usage.clone_from(&record.cycle.usage);
@@ -531,6 +603,7 @@ pub(super) fn update_usage(
                         || record.recovery.covered_until != covered_until
                         || record.recovery.cutoff_is_quota_observation
                             != cutoff_is_quota_observation
+                        || record.recovery.uncertain_until != week.uncertain_until
                 })
                 .then(|| StoredResetCycle {
                     cycle: cycle.clone(),
@@ -539,29 +612,29 @@ pub(super) fn update_usage(
                         covered_until,
                         cutoff_is_quota_observation,
                         boundary_conflict: false,
+                        uncertain_until: week.uncertain_until,
                         baseline_excludes_omp_image_usage: false,
                     },
                     exhausted_at: None,
                 })
         })
         .collect();
-    if !changed.is_empty() {
-        storage.save_reset_cycles("antigravity", "", WEEKLY_STORAGE_KEY, &changed)?;
+    if update.changed || !changed.is_empty() {
+        storage.save_antigravity_weeks(&history, &changed)?;
     }
-    supplement_closed_quotas(storage, &mut usage.weekly_cycles, &weeks, now);
+    supplement_closed_quotas(&history, &mut usage.weekly_cycles, &weeks, now);
     publish_weeks(&mut usage, current_percent);
     Ok(usage)
 }
 
-// The quota ledger is independent of local usage. Join it only at projection
-// time so a later import past the observation cannot inherit a stale percent.
+// Supplement only at projection time so a later import past the observation
+// cannot inherit a stale percent.
 fn supplement_closed_quotas(
-    storage: &Storage,
+    history: &[WeeklyQuotaCycle],
     cycles: &mut [ResetCycleUsage],
     weeks: &[Week],
     now: DateTime<Utc>,
 ) {
-    let mut history = None;
     for (cycle, week) in cycles.iter_mut().zip(weeks.iter().rev()) {
         let Some(end) = cycle.ended_at.filter(|end| *end <= now) else {
             continue;
@@ -572,24 +645,17 @@ fn supplement_closed_quotas(
         if cycle.usage.tokens == 0 || cycle.usage.quota_used_percent.is_some() {
             continue;
         }
-        let history = history.get_or_insert_with(|| {
-            storage
-                .load_antigravity_quota_history()
-                .unwrap_or_else(|error| {
-                    crate::app_warn!(
-                        "cache",
-                        "Antigravity quota history could not be loaded: {error}"
-                    );
-                    Vec::new()
-                })
-        });
         if let Some(observation) = history.iter().find(|row| {
             row.quota_id == WEEKLY_STORAGE_KEY
                 && row.started_at == cycle.started_at
                 && row.scheduled_reset_at == cycle.scheduled_reset_at
                 && row.ended_at.unwrap_or(row.scheduled_reset_at) == end
                 && row.last_observed_at >= latest
-                && week.contains(row.last_observed_at)
+                // A nonzero drop cuts at the previous receipt. Requests at
+                // this instant belong to the next segment, the receipt does not.
+                && row.started_at <= row.last_observed_at
+                && row.last_observed_at <= end
+                && row.last_observed_at < row.scheduled_reset_at
                 && (0.0..=100.0).contains(&row.last_observed_used_percent)
         }) {
             apply_quota(
@@ -888,6 +954,17 @@ fn aggregate(
             event.add_to(&mut session_usage, date);
         }
         if let Some(index) = week {
+            // A second reset can put the previous gap's inclusive endpoint
+            // exactly at this segment's start. Keep that one request partial.
+            if weeks[index].uncertain_until.is_some_and(|until| {
+                usage.timestamp > weeks[index].window.start && usage.timestamp <= until
+            }) || (index > 0
+                && weeks[index - 1]
+                    .uncertain_until
+                    .is_some_and(|until| usage.timestamp <= until))
+            {
+                week_usage[index].totals.mark_incomplete(date);
+            }
             let latest = &mut weeks[index].latest_usage_at;
             *latest = (*latest).max(Some(usage.timestamp));
             week_usage[index].add(&event, date, uncertain || events.incomplete);
@@ -1653,9 +1730,231 @@ mod tests {
         assert_eq!(replay.weekly_cycles, offline.weekly_cycles);
     }
 
+    fn weekly_pair(reset: Option<DateTime<Utc>>, gemini: f64, claude: f64) -> [QuotaWindow; 2] {
+        let quota = |id: &str, used_percent| QuotaWindow {
+            id: id.into(),
+            label: id.into(),
+            used_percent,
+            resets_at: reset,
+            period_seconds: 604_800,
+            format: QuotaFormat::Percent,
+            used_value: None,
+            limit_value: None,
+            unit: None,
+            estimated: false,
+            source_note: None,
+        };
+        [
+            quota(WEEKLY_STORAGE_KEY, gemini),
+            quota("claudeWeekly", claude),
+        ]
+    }
+
+    fn aligned_history(storage: &Storage) -> Vec<WeeklyQuotaCycle> {
+        let history = storage.load_antigravity_quota_history().unwrap();
+        let local = storage
+            .load_reset_cycles("antigravity", "", WEEKLY_STORAGE_KEY)
+            .unwrap();
+        let mut gemini = history
+            .iter()
+            .filter(|row| row.quota_id == WEEKLY_STORAGE_KEY);
+        for row in local {
+            let quota = gemini.next().unwrap();
+            assert_eq!(row.cycle.started_at, quota.started_at);
+            assert_eq!(row.cycle.scheduled_reset_at, quota.scheduled_reset_at);
+            assert_eq!(row.cycle.ended_at, quota.ended_at);
+            assert!(quota.started_at < quota.ended_at.unwrap_or(quota.scheduled_reset_at));
+        }
+        assert!(gemini.next().is_none());
+        history
+    }
+
+    #[test]
+    fn same_timer_cuts_are_half_open_per_pool_even_in_one_five_minute_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let at = |s| time("2026-12-03T12:00:00Z") + Duration::seconds(s);
+        let reset = at(0) + Duration::days(3);
+        let observe = |s, shift, gemini, claude| {
+            let storage = Storage::open(&path).unwrap();
+            let usage = update_usage(
+                &storage,
+                native(vec![
+                    event(at(5), "gemini-4-neon", 10),
+                    event(at(5), ARGON_MODEL, 1),
+                    event(at(20), "gemini-4-neon", 20),
+                    event(at(29), ARGON_MODEL, 2),
+                    event(at(30), "gemini-4-neon", 30),
+                    event(at(40), ARGON_MODEL, 3),
+                ]),
+                at(s),
+                &PRICING,
+                &weekly_pair(Some(reset + Duration::minutes(shift)), gemini, claude),
+                ArgonPools {
+                    weekly: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (usage, aligned_history(&storage))
+        };
+        observe(0, 0, 7.0, 54.0);
+        let (_, before) = observe(10, 5, 5.0, 52.0);
+        assert_eq!(before.len(), 2);
+        let (zero, first) = observe(20, 0, 0.0, 42.0);
+        assert_eq!(zero.weekly_cycle.unwrap().tokens, 20);
+        assert_eq!(first.len(), 4);
+        let claude = first
+            .iter()
+            .find(|r| r.quota_id == "claudeWeekly" && r.ended_at.is_some())
+            .unwrap();
+        assert_eq!(claude.ended_at, Some(at(10)));
+        assert_eq!(claude.last_observed_at, at(10));
+        assert_eq!(claude.last_observed_used_percent, 52.0);
+        observe(30, -1, 30.0, 50.0);
+        let (second, history) = observe(40, 1, 20.0, 48.0);
+        let rows = &second.weekly_cycles;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].ended_at, Some(at(20)));
+        assert_eq!(rows[2].scheduled_reset_at, reset + Duration::minutes(5));
+        assert_neon_argon_week(&rows[2], (10, 1), (1, 1));
+        assert_eq!(rows[1].started_at, at(20));
+        assert_eq!(rows[1].ended_at, Some(at(30)));
+        assert_neon_argon_week(&rows[1], (20, 1), (2, 1));
+        assert_eq!(rows[0].started_at, at(30));
+        assert_neon_argon_week(&rows[0], (30, 1), (3, 1));
+        let old = history
+            .iter()
+            .find(|r| r.quota_id == WEEKLY_STORAGE_KEY && r.ended_at == Some(at(20)))
+            .unwrap();
+        assert_eq!(
+            (old.last_observed_at, old.last_observed_used_percent),
+            (at(10), 5.0)
+        );
+        assert_limit(&rows[1].usage, 30.0);
+        assert_limit(&rows[0].usage, 20.0);
+        let (continued, next) = observe(50, 0, 27.0, 47.0);
+        assert_eq!(next.len(), 5);
+        assert_eq!(continued.weekly_cycles[0].started_at, at(30));
+        assert_limit(continued.weekly_cycle.as_ref().unwrap(), 27.0);
+        assert_eq!(observe(35, 0, 0.0, 0.0).1, next);
+        assert_eq!(observe(55, -6, 0.0, 0.0).1, next);
+        // Even a forward shift can have a nominal start earlier than both
+        // manual cuts. Do not send the newest usage back to the first segment.
+        let (shifted, _) = observe(60, 10, 28.0, 48.0);
+        assert_eq!(shifted.weekly_cycles[0].started_at, at(30));
+        assert_eq!(
+            shifted.weekly_cycles[0].scheduled_reset_at,
+            reset + Duration::minutes(10)
+        );
+        assert_eq!(shifted.weekly_cycles[1..], rows[1..]);
+    }
+
+    #[test]
+    fn idle_closes_only_an_unexpired_material_reading_and_never_reopens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let at = |s| time("2026-12-03T12:00:00Z") + Duration::seconds(s);
+        let reset = Some(at(0) + Duration::days(1));
+        let read = |s, deadline, g, c| {
+            let storage = Storage::open(&path).unwrap();
+            let usage = update_usage(
+                &storage,
+                native(vec![
+                    event(at(0), "gemini-4-neon", 100),
+                    event(at(5), "gemini-4-neon", 200),
+                ]),
+                at(s),
+                &PRICING,
+                &weekly_pair(deadline, g, c),
+                ArgonPools::default(),
+            )
+            .unwrap();
+            (usage, aligned_history(&storage))
+        };
+        let (_, prior) = read(0, reset, 5.0, 4.0);
+        assert_eq!(read(1, None, 1.0, 0.0).1, prior);
+        read(2, reset, 5.0, 80.0);
+        let (idle, closed) = read(5, None, 0.0, 0.0);
+        assert!(idle.weekly_cycle.is_none());
+        assert_eq!(idle.weekly_cycles[0].usage.tokens, 100);
+        assert_eq!(closed.len(), 2);
+        assert!(closed
+            .iter()
+            .all(|row| row.ended_at == Some(at(5)) && row.last_observed_at == at(2)));
+        assert_eq!(closed[0].last_observed_used_percent, 80.0);
+        assert_eq!(closed[1].last_observed_used_percent, 5.0);
+        assert_eq!(read(4, reset, 80.0, 80.0).1, closed);
+        assert_eq!(read(6, None, 0.0, 0.0).1, closed);
+        let (resumed, history) = read(7, reset, 2.0, 1.0);
+        assert_eq!(history.len(), 4);
+        assert_eq!(resumed.weekly_cycles[0].started_at, at(5));
+        assert_eq!(resumed.weekly_cycle.unwrap().tokens, 200);
+        assert_eq!(resumed.weekly_cycles[1].usage.tokens, 100);
+        assert_eq!(read(8, reset, 0.0, 0.0).1.len(), 4);
+    }
+
+    #[test]
+    fn only_gemini_events_inside_a_long_nonzero_gap_make_the_estimate_partial() {
+        for seconds in [600, 601] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("usage.db");
+            let at = |s| time("2026-12-03T12:00:00Z") + Duration::seconds(s);
+            let reset = Some(at(0) + Duration::days(1));
+            let read = |s, percent, backfill| {
+                let storage = Storage::open(&path).unwrap();
+                let mut events = vec![
+                    event(at(-1), "gemini-4-neon", 100),
+                    event(at(0), "gemini-4-neon", 200),
+                    event(at(1), "claude-sonnet-4-6", 300),
+                    event(at(seconds + 1), "gemini-4-neon", 400),
+                ];
+                if backfill {
+                    events.push(event(at(seconds), "gemini-4-neon", 500));
+                }
+                let usage = update_usage(
+                    &storage,
+                    native(events),
+                    at(s),
+                    &PRICING,
+                    &weekly_pair(reset, percent, 40.0),
+                    ArgonPools::default(),
+                )
+                .unwrap();
+                aligned_history(&storage);
+                usage
+            };
+            read(0, 70.0, false);
+            let plain = read(seconds, 55.0, false);
+            assert_limit(&plain.weekly_cycles[1].usage, 70.0);
+            assert_limit(&plain.weekly_cycles[0].usage, 55.0);
+            assert_eq!(plain.weekly_cycles[0].usage.tokens, 200);
+            let later = read(seconds + 1, 56.0, false);
+            assert_limit(later.weekly_cycle.as_ref().unwrap(), 56.0);
+            let filled = read(seconds + 2, 57.0, true);
+            assert_eq!(filled.weekly_cycles[1].usage.tokens, 100);
+            assert_limit(&filled.weekly_cycles[1].usage, 70.0);
+            assert_eq!(filled.weekly_cycles[0].usage.tokens, 1100);
+            if seconds > 600 {
+                assert_reference(&filled.weekly_cycles[0].usage, 57.0);
+                let replay = read(seconds + 3, 20.0, true);
+                // The new open segment has no requests yet, so it is not published.
+                let closed = replay
+                    .weekly_cycles
+                    .iter()
+                    .find(|row| row.started_at == at(0))
+                    .unwrap();
+                assert_eq!(closed.ended_at, Some(at(seconds + 2)));
+                assert_eq!(closed.usage.tokens, 1100);
+                assert_reference(&closed.usage, 57.0);
+            } else {
+                assert_limit(&filled.weekly_cycles[0].usage, 57.0);
+            }
+        }
+    }
+
     #[test]
     fn disconnected_replay_requires_progress_through_the_last_request() {
-        use crate::models::WeeklyQuotaCycle;
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
         let reset = time("2026-12-07T12:00:00Z");
@@ -1735,6 +2034,8 @@ mod tests {
             .unwrap()
             .used_percent = 93.0;
         observe(at, &report, 100);
+        // This fixture predates the independent quota receipt ledger.
+        storage.save_antigravity_quota_history(&[]).unwrap();
         let mut old = storage
             .load_reset_cycles("antigravity", "", WEEKLY_STORAGE_KEY)
             .unwrap();
@@ -1796,7 +2097,6 @@ mod tests {
 
     #[test]
     fn missing_progress_requires_matching_closed_gemini_history_covering_all_usage() {
-        use crate::models::WeeklyQuotaCycle;
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
         let reset = time("2026-12-07T12:00:00Z");
@@ -1881,7 +2181,8 @@ mod tests {
             start: start - Duration::days(7),
             reset: start,
         };
-        let (mut weeks, percent) = reconcile_weeks(vec![], vec![prior], Some((window, 1.0)), now);
+        let mut weeks = vec![Week::new(prior), Week::new(window)];
+        weeks[0].ended_at = Some(prior.reset);
         weeks.last_mut().unwrap().observe_argon(Some(true), now);
         let mut usage = aggregate(
             native(vec![
@@ -1897,13 +2198,14 @@ mod tests {
             &mut weeks,
             true,
         );
-        publish_weeks(&mut usage, percent);
+        publish_weeks(&mut usage, Some(1.0));
         assert_eq!(usage.last_30_days.unwrap().tokens, 170);
         assert_eq!(usage.session_cycle.unwrap().tokens, 70);
         assert_eq!(usage.weekly_cycle.unwrap().tokens, 70);
         assert_eq!(usage.weekly_cycles[1].usage.tokens, 20);
 
-        let (mut weeks, percent) = reconcile_weeks(vec![], vec![window], None, window.reset);
+        let mut weeks = [Week::new(window)];
+        weeks[0].ended_at = Some(window.reset);
         let mut closed = aggregate(
             native(vec![
                 event(migration, "gemini-4-argon", 70),
@@ -1916,7 +2218,7 @@ mod tests {
             &mut weeks,
             false,
         );
-        publish_weeks(&mut closed, percent);
+        publish_weeks(&mut closed, None);
         assert_eq!(closed.last_30_days.unwrap().tokens, 90);
         assert_eq!(closed.weekly_cycles[0].usage.tokens, 20);
     }
@@ -2030,7 +2332,14 @@ mod tests {
         let at = |hours| time("2026-12-03T12:00:00Z") + Duration::hours(hours);
         let shared = cli_weekly_quota(reset, false);
         let separate = cli_weekly_quota(reset, true);
-        let missing = statusline_report("1970-01-01T00:00:00Z", reset);
+        let mut missing = statusline_report("1970-01-01T00:00:00Z", reset);
+        // Vary only membership evidence here, not the quota generation.
+        missing
+            .windows
+            .iter_mut()
+            .find(|quota| quota.id == WEEKLY_STORAGE_KEY)
+            .unwrap()
+            .used_percent = 25.0;
         let observe = |hours, report: &QuotaReport| {
             update_usage(
                 &storage,
@@ -2069,7 +2378,14 @@ mod tests {
         let split = time("2026-12-05T06:00:00Z");
         let original = cli_weekly_quota("2026-12-08T06:00:00Z", false);
         let successor = statusline_report("1970-01-01T00:00:00Z", "2026-12-12T06:00:00Z");
-        let jittered = cli_weekly_quota("2026-12-12T06:02:30Z", false);
+        let mut jittered = cli_weekly_quota("2026-12-12T06:02:30Z", false);
+        // Confirm membership with timer jitter, not a second reset (41% -> 25%).
+        jittered
+            .windows
+            .iter_mut()
+            .find(|q| q.id == WEEKLY_STORAGE_KEY)
+            .unwrap()
+            .used_percent = 42.0;
         let observe = |now, report: &QuotaReport| {
             update_usage(
                 &storage,
@@ -2141,6 +2457,7 @@ mod tests {
                         baseline_tokens: 90,
                         covered_until: observed_at,
                         cutoff_is_quota_observation: false,
+                        uncertain_until: None,
                         boundary_conflict: false,
                         baseline_excludes_omp_image_usage: false,
                     },

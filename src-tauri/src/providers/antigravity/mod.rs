@@ -23,7 +23,6 @@ use crate::{
     storage::Storage,
 };
 
-pub(crate) use mapper::observe_weekly_quotas;
 use mapper::QuotaReport;
 
 pub(crate) fn definition() -> ProviderDefinition {
@@ -153,24 +152,41 @@ impl AntigravityProvider {
         };
         let mut warnings = Vec::new();
         let mut scan_failed = false;
+        let mut observed_windows = None;
         let mut usage = scan_or_cached_usage(
             &self.storage,
             "antigravity",
             CacheIdentity::Unscoped,
             "Antigravity",
             || {
-                collect(&self.storage)
-                    .and_then(|events| {
-                        local_usage::update_usage(
-                            &self.storage,
-                            events,
-                            observed_at,
-                            &self.pricing.current(),
-                            &report.windows,
-                            report.shared_argon,
-                        )
-                    })
-                    .inspect_err(|_| scan_failed = true)
+                // A valid quota reading is still evidence if the local files could
+                // not be read. Commit both ledgers before falling back to cache.
+                let (events, scan_error) = match collect(&self.storage) {
+                    Ok(events) => (events, None),
+                    Err(error) => (
+                        local_usage::Observations {
+                            incomplete: true,
+                            ..Default::default()
+                        },
+                        Some(error),
+                    ),
+                };
+                local_usage::update_usage(
+                    &self.storage,
+                    events,
+                    observed_at,
+                    &self.pricing.current(),
+                    &report.windows,
+                    report.shared_argon,
+                )
+                .and_then(|usage| match scan_error {
+                    Some(error) => {
+                        observed_windows = usage.observed_reset_windows;
+                        Err(error)
+                    }
+                    None => Ok(usage),
+                })
+                .inspect_err(|_| scan_failed = true)
             },
             &mut warnings,
         );
@@ -178,9 +194,12 @@ impl AntigravityProvider {
             // A cached open cycle could refer to a different identity or reset.
             usage.session_cycle = None;
             usage.weekly_cycle = None;
+            usage.weekly_cycles.retain(|cycle| cycle.ended_at.is_some());
             retain_weekly_history(&mut usage, observed_at);
-            usage.observed_reset_windows =
-                Some(local_usage::current_windows(&report.windows, observed_at));
+            usage.observed_reset_windows = Some(
+                observed_windows
+                    .unwrap_or_else(|| local_usage::current_windows(&report.windows, observed_at)),
+            );
         }
         if let Some(error) = quota_error {
             if usage.daily.is_empty() && usage.weekly_cycles.is_empty() {
@@ -427,6 +446,99 @@ mod tests {
             statusline::SnapshotError::ExpiredWindows
         ));
         assert!(matches!(error.cli, cli::CliError::ExpiredWindows));
+    }
+
+    #[test]
+    fn scan_failure_still_commits_both_weekly_boundaries_and_gap_for_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = || {
+            AntigravityProvider::new(
+                home.join("statusline.json"),
+                home.join("tools"),
+                Arc::new(Storage::open(&home.join("usage.db")).unwrap()),
+                Arc::new(PricingStore::new_without_refresh_for_test(home.join("pricing")).unwrap()),
+            )
+        };
+        let report = |at, remaining| {
+            let (plan, quotas) = statusline_report(&serde_json::json!({
+                "gemini-weekly":{"remaining_fraction":remaining,"reset_time":"2026-12-02T12:00:00Z"},
+                "3p-weekly":{"remaining_fraction":remaining,"reset_time":"2026-12-02T12:00:00Z"}
+            }).to_string());
+            Ok((plan, quotas, at))
+        };
+        let fail = |_: &Storage| Err(serde_json::from_str::<u8>("bad").unwrap_err().into());
+        let split = now();
+        let after = split + chrono::Duration::minutes(20);
+        let provider = open();
+        provider
+            .finish_refresh(report(split, 0.3), now, fail)
+            .unwrap();
+        let failed = provider
+            .finish_refresh(report(after, 0.8), now, fail)
+            .unwrap();
+        assert!(failed.usage.weekly_cycle.is_none());
+        assert!(failed.usage.observed_reset_windows.unwrap().weekly);
+        assert!(!failed.warnings.is_empty());
+        drop(provider);
+
+        let provider = open();
+        let history = provider.storage.load_antigravity_quota_history().unwrap();
+        assert_eq!(history.len(), 4);
+        for id in ["geminiWeekly", "claudeWeekly"] {
+            let mut rows = history.iter().filter(|row| row.quota_id == id);
+            assert_eq!(rows.next().unwrap().started_at, split);
+            let old = rows.next().unwrap();
+            assert_eq!(old.ended_at, Some(split));
+            assert_eq!(old.last_observed_at, split);
+            assert_eq!(old.last_observed_used_percent, 70.0);
+        }
+        let stored = provider
+            .storage
+            .load_reset_cycles("antigravity", "", "geminiWeekly")
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].cycle.started_at, split);
+        assert_eq!(stored[0].recovery.uncertain_until, Some(after));
+        assert_eq!(stored[1].cycle.ended_at, Some(split));
+        let path = home.join(".gemini/antigravity/brain/deadbeef-abcd-1234-abcd-000000000001/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = |step, minutes, tokens| {
+            serde_json::json!({
+                "type":"PLANNER_RESPONSE","status":"DONE","step_index":step,
+                "created_at":split + chrono::Duration::minutes(minutes),"model":"gemini-4-neon",
+                "input_tokens":tokens,"cache_read_tokens":0,"output_tokens":0
+            })
+            .to_string()
+        };
+        std::fs::write(path, [line(1, -1, 100), line(2, 5, 200)].join("\n")).unwrap();
+        // A legacy usage row can lose its percent. The matching quota receipt
+        // at exactly the excluded right endpoint still covers the old usage.
+        let mut archived = stored.into_iter().next_back().unwrap();
+        archived.cycle.usage.quota_used_percent = None;
+        provider
+            .storage
+            .save_reset_cycles("antigravity", "", "geminiWeekly", &[archived])
+            .unwrap();
+        let replay = provider
+            .finish_refresh(
+                report(after + chrono::Duration::minutes(1), 0.75),
+                now,
+                |storage| {
+                    Ok(local_usage::Observations {
+                        native: native_usage::scan_home(storage, Some(&home))?,
+                        ..Default::default()
+                    })
+                },
+            )
+            .unwrap();
+        let rows = replay.usage.weekly_cycles;
+        assert_eq!(rows[0].usage.tokens, 200);
+        assert!(!rows[0].usage.estimate_complete);
+        assert_eq!(rows[0].usage.quota_used_percent, Some(25.0));
+        assert!(rows[0].usage.reference_limit_usd.is_some());
+        assert_eq!(rows[1].usage.tokens, 100);
+        assert_eq!(rows[1].usage.quota_used_percent, Some(70.0));
     }
 
     #[test]

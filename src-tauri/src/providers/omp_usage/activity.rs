@@ -166,15 +166,16 @@ impl OpenTurn {
     }
 
     fn digest(&self, session: Option<&str>) -> Option<String> {
-        if !matches!(self.source, Source::User)
-            || !self.codex
-            || (self.origin.parent.is_none() && self.origin.request.is_none())
-        {
+        if !self.codex || (self.origin.parent.is_none() && self.origin.request.is_none()) {
             return None;
         }
         let session = session.filter(|id| valid_id(id))?;
         usage_event_key(&(
-            "journal-request",
+            match self.source {
+                Source::User => "journal-request",
+                Source::Tool => "journal-tool-result",
+                Source::Stream => return None,
+            },
             session,
             &self.origin.parent,
             &self.origin.request,
@@ -195,6 +196,11 @@ impl OpenTurn {
             stream.response.get_or_insert_with(|| response.to_owned());
         }
     }
+}
+
+pub(super) fn explicit_timezone(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.ends_with(" UTC") || has_timezone(raw)
 }
 
 struct Times {
@@ -227,10 +233,7 @@ impl Times {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .all(|raw| {
-                    let raw = raw.trim();
-                    raw.ends_with(" UTC") || has_timezone(raw)
-                });
+                .all(explicit_timezone);
         Some(Self {
             at,
             start,
@@ -247,6 +250,13 @@ struct Branch {
     turn: Option<usize>,
 }
 
+struct Match {
+    index: usize,
+    linked: bool,
+    start: i64,
+    ancestors: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct JournalActivity {
     // A duplicate id is not a unique parent, even if both rows have the
@@ -256,7 +266,7 @@ pub(crate) struct JournalActivity {
     codex: Option<bool>,
     pending: Vec<OpenTurn>,
     unmetered: Vec<(i64, i64)>,
-    closed: Option<OpenTurn>,
+    closed: Vec<OpenTurn>,
     incomplete: bool,
     time_verified: bool,
 }
@@ -272,18 +282,66 @@ impl JournalActivity {
         self.time_verified
     }
 
+    fn unique_origin(&self, turn: &OpenTurn) -> bool {
+        turn.origin.parent.as_ref().is_none_or(|id| {
+            self.branches
+                .get(id)
+                .copied()
+                .flatten()
+                .and_then(|branch| branch.turn)
+                == Some(turn.serial)
+        })
+    }
+
+    pub(super) fn pending_links<'a>(
+        &'a self,
+        session_id: Option<&'a str>,
+    ) -> impl Iterator<Item = (i64, i64, String)> + 'a {
+        self.pending.iter().filter_map(move |turn| {
+            if self.incomplete || !turn.verified || !self.unique_origin(turn) {
+                return None;
+            }
+            Some((turn.start, i64::MAX, turn.digest(session_id)?))
+        })
+    }
+
+    // The pi ledger stores one request per reply; never project a subset
+    // of an OMP batch onto that single-request format.
     pub(crate) fn pending_link(&self, session_id: Option<&str>) -> Option<(i64, i64, String)> {
-        let [turn] = self.pending.as_slice() else {
-            return None;
-        };
-        if self.incomplete {
+        if self.pending.len() != 1 {
             return None;
         }
-        Some((turn.start, i64::MAX, turn.digest(session_id)?))
+        self.pending_links(session_id).next()
     }
 
     pub(crate) fn take_closed_link(&mut self, session_id: Option<&str>) -> Option<String> {
-        self.closed.take()?.digest(session_id)
+        let [turn] = self.closed.as_slice() else {
+            return None;
+        };
+        let digest = turn.digest(session_id);
+        self.closed.clear();
+        digest
+    }
+
+    pub(super) fn take_closed_links(
+        &mut self,
+        session_id: Option<&str>,
+    ) -> (Option<String>, Vec<(i64, String)>) {
+        if self.closed.len() <= 1 {
+            return (self.take_closed_link(session_id), Vec::new());
+        }
+        let mut closed = self.closed.drain(..);
+        let Some(head) = closed.next().and_then(|turn| turn.digest(session_id)) else {
+            return (None, Vec::new());
+        };
+        let mut rest = Vec::with_capacity(closed.len());
+        for turn in closed {
+            let Some(key) = turn.digest(session_id) else {
+                return (None, Vec::new());
+            };
+            rest.push((turn.start, key));
+        }
+        (Some(head), rest)
     }
 
     fn begin(&mut self, entry: &Value, message: &Value, user: bool, branch: &mut Branch) {
@@ -326,7 +384,7 @@ impl JournalActivity {
         times: &Times,
         streaming: bool,
         parent: Option<Branch>,
-    ) -> Option<(usize, bool)> {
+    ) -> Option<Match> {
         let mut found = None;
         let mut count = 0;
         let mut only = None;
@@ -361,54 +419,90 @@ impl JournalActivity {
             return None;
         };
         let turn = &self.pending[index];
-        if !turn.verified
-            || times.at.timestamp_millis() < turn.last
-            || times.start.is_some_and(|ms| ms < turn.start)
-        {
+        let mut plan = Match {
+            index,
+            linked: linked && self.unique_origin(turn),
+            start: turn.start,
+            ancestors: Vec::new(),
+        };
+        if !turn.verified || times.at.timestamp_millis() < turn.last {
             self.invalid();
             return None;
         }
-        Some((index, linked))
+        if !streaming && !matches!(turn.source, Source::Stream) {
+            // Validate the entire path before consuming even its tail. A
+            // sibling may share the prefix for metering, not for attestation
+            // or for relaxing the reply's inner clock.
+            let request = keys
+                .request
+                .or(turn.origin.request.as_deref())
+                .or_else(|| turn.stream.as_ref()?.request.as_deref());
+            let mut unique = turn.on_branch(ancestor) && turn.stream.is_none();
+            let mut child = turn;
+            while let Some(serial) = child.previous {
+                let Some(i) = self.pending.iter().rposition(|t| t.serial == serial) else {
+                    break;
+                };
+                let prior = &self.pending[i];
+                if prior.stream.is_some()
+                    || prior.auxiliary != auxiliary
+                    || (prior.origin.request.is_some()
+                        && prior.origin.request.as_deref() != request)
+                {
+                    unique = false;
+                    break;
+                }
+                if !prior.verified || prior.last > child.start {
+                    self.invalid();
+                    return None;
+                }
+                unique &= self.unique_origin(prior)
+                    && !self.pending.iter().any(|other| {
+                        other.previous == Some(serial) && other.serial != child.serial
+                    });
+                plan.ancestors.push(i);
+                plan.start = prior.start;
+                child = prior;
+            }
+            if !plan.ancestors.is_empty() {
+                plan.linked &= unique
+                    && !self
+                        .pending
+                        .iter()
+                        .any(|other| other.previous == Some(turn.serial));
+            }
+        }
+        let earliest = if plan.linked { plan.start } else { turn.start };
+        if times.start.is_some_and(|ms| ms < earliest) {
+            self.invalid();
+            return None;
+        }
+        Some(plan)
     }
 
-    /// A batch of tool results or queued prompts is one request only along
-    /// the answered path. Wait for the reply before folding: an earlier
-    /// prompt may still acquire its own stream or a sibling branch.
-    fn close(&mut self, index: usize, keys: &Keys<&str>, codex: bool) -> (OpenTurn, bool) {
-        let mut turn = self.pending.swap_remove(index);
-        if matches!(turn.source, Source::Stream) {
-            return (turn, false);
-        }
-        let mut grouped = false;
-        let request = keys
-            .request
-            .or(turn.origin.request.as_deref())
-            .or_else(|| turn.stream.as_ref()?.request.as_deref());
-        while let Some(serial) = turn.previous {
-            let Some(i) = self.pending.iter().rposition(|t| t.serial == serial) else {
-                break;
-            };
-            let prior = &self.pending[i];
-            if prior.stream.is_some()
-                || (!codex && prior.codex)
-                || (prior.origin.request.is_some() && prior.origin.request.as_deref() != request)
-            {
-                break;
+    fn close(&mut self, mut plan: Match, attest: bool) {
+        if plan.ancestors.is_empty() {
+            let turn = self.pending.swap_remove(plan.index);
+            if attest && plan.linked {
+                self.closed.push(turn);
             }
-            if !prior.verified || prior.last > turn.start {
-                self.invalid();
-                break;
-            }
-            turn.start = prior.start;
-            turn.previous = prior.previous;
-            self.pending.swap_remove(i);
-            grouped = true;
+            return;
         }
-        (turn, grouped)
+        // Descending removals preserve every remaining index, including
+        // after an unrelated branch previously swapped a pending slot.
+        plan.ancestors.push(plan.index);
+        plan.ancestors.sort_unstable();
+        for index in plan.ancestors.into_iter().rev() {
+            let turn = self.pending.swap_remove(index);
+            if attest && plan.linked {
+                self.closed.push(turn);
+            }
+        }
+        self.closed.sort_unstable_by_key(|turn| turn.serial);
     }
 
     pub(crate) fn observe(&mut self, entry: &Value) -> Option<(DateTime<Utc>, Option<i64>)> {
-        self.closed = None;
+        self.closed.clear();
         self.time_verified = false;
         let kind = entry.get("type")?.as_str()?;
         let message = if kind == "message" {
@@ -497,13 +591,15 @@ impl JournalActivity {
                     };
                     if ambiguous {
                         self.invalid();
-                    } else if let Some((i, _)) =
+                    } else if let Some(plan) =
                         self.matching(&keys, auxiliary, &times, false, parent)
                     {
-                        if self.pending[i].codex {
+                        if self.pending[plan.index].codex
+                            || plan.ancestors.iter().any(|&i| self.pending[i].codex)
+                        {
                             self.invalid();
                         } else {
-                            self.close(i, &keys, false);
+                            self.close(plan, false);
                         }
                     }
                 }
@@ -541,8 +637,8 @@ impl JournalActivity {
         };
         if streaming {
             self.incomplete |= !pending;
-            if let Some((i, _)) = matched {
-                let turn = &mut self.pending[i];
+            if let Some(plan) = matched {
+                let turn = &mut self.pending[plan.index];
                 turn.codex = true;
                 turn.stream(&keys, end);
                 branch.turn = Some(turn.serial);
@@ -564,12 +660,10 @@ impl JournalActivity {
             }
             return None;
         }
-        if let Some((index, linked)) = matched {
-            let (turn, grouped) = self.close(index, &keys, true);
-            start = Some(turn.start);
-            if linked && !grouped && !missing && !self.incomplete && turn.start < end {
-                self.closed = Some(turn);
-            }
+        if let Some(plan) = matched {
+            start = Some(plan.start);
+            let attest = !missing && !self.incomplete && plan.start < end;
+            self.close(plan, attest);
         }
         if missing {
             // A terminal cancellation/error can have no usage object. It is

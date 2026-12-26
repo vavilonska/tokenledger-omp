@@ -420,7 +420,13 @@ where
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct JournalSummary {
     pub incomplete: bool,
+    pub unverified_clock: bool,
+    pub clock_matches: bool,
+    pub earliest_ms: i64,
     pub latest_ms: i64,
+    pub modified_ms: i64,
+    #[serde(skip)]
+    pub cache_hit: bool,
     pub activity: Vec<(i64, i64)>,
     pub links: Vec<(i64, i64, String)>,
     // Committed with the checked snapshot, not part of the receipt payload.
@@ -449,8 +455,8 @@ pub(super) fn retain_log_usage_with_normalization<T>(
     accept_legacy_path: impl Fn(&Path) -> bool + Sync,
     prune_unlisted_stamped: bool,
     discovery_complete: bool,
-    parse: impl Fn(&str) -> Result<(Vec<T>, JournalSummary), StorageError> + Sync,
-    mut replay: impl FnMut(JournalSummary),
+    parse: impl Fn(&Path, &str) -> Result<(Vec<T>, JournalSummary), StorageError> + Sync,
+    mut replay: impl FnMut(&Path, JournalSummary),
     normalize: impl Fn(&Path, &mut Vec<T>) -> Result<(), StorageError>,
     event_key: impl Fn(&T) -> Result<String, serde_json::Error>,
     include: impl Fn(&T) -> bool,
@@ -550,7 +556,7 @@ where
             &compatible_cache,
             &identity_hash,
             || legacy(path),
-            &parse,
+            |content| parse(path, content),
         ),
         _ => Ok(None),
     };
@@ -567,7 +573,7 @@ where
                     record(path, events)
                 },
             )?;
-            replay(summary);
+            replay(path, summary);
             crate::logging::local_usage_file_recovered(provider_id, path);
         } else {
             // Only missing, unreadable or unstable snapshots block pruning.
@@ -744,11 +750,13 @@ where
         Some(stamp) => storage.omp_receipt(path, identity_hash, schema_version, stamp)?,
         None => None,
     };
-    if let Some(summary) = receipt
+    if let Some(mut summary) = receipt
         .as_ref()
         .and_then(Option::as_deref)
-        .and_then(|json| serde_json::from_str(json).ok())
+        .and_then(|json| serde_json::from_str::<JournalSummary>(json).ok())
     {
+        // Use the mtime from the same handle as the verified fingerprint.
+        summary.modified_ms = fingerprint.modified_nanos / 1_000_000;
         return Ok(stable().then_some(GuardedLog::Hit(summary)));
     }
     // A mismatched receipt proves a changed source, even for equal size/mtime.
@@ -810,9 +818,8 @@ where
     if !stable() {
         return Ok(None);
     }
-    summary.latest_ms = summary
-        .latest_ms
-        .max(fingerprint.modified_nanos / 1_000_000);
+    // A filesystem clock alone cannot date a damaged journal.
+    summary.modified_ms = fingerprint.modified_nanos / 1_000_000;
     Ok(Some(GuardedLog::Parsed(
         events,
         summary,
@@ -832,7 +839,10 @@ impl<T: Serialize> GuardedLog<T> {
         record: impl FnOnce(&mut Vec<T>, &[(String, i64, i64)]) -> Result<(), StorageError>,
     ) -> Result<JournalSummary, LogCacheError> {
         let (mut events, summary, fingerprint, stamp) = match self {
-            Self::Hit(summary) => return Ok(summary),
+            Self::Hit(mut summary) => {
+                summary.cache_hit = true;
+                return Ok(summary);
+            }
             Self::Owned(mut events) => {
                 record(&mut events, &[])?;
                 return Ok(JournalSummary::default());

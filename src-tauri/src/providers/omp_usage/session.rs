@@ -35,6 +35,9 @@ pub(super) struct SessionUsageEvent {
     pub(super) started_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) request_link: Option<String>,
+    /// Other explicitly linked prompts answered by this same metered call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) queued_links: Vec<(i64, String)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) dedup_conflict: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -332,7 +335,7 @@ pub(super) fn merge_session_event(
             .request_link
             .as_deref()
             .zip(incoming.request_link.as_deref())
-            .is_some_and(|(a, b)| a != b);
+            .is_some_and(|(a, b)| a != b || existing.queued_links != incoming.queued_links);
     // A pre-tree scan may have recorded only the assistant's inner clock.
     // Widening that unlinked span from the very same source is new evidence,
     // not a contradictory copy. Never retract an earlier witnessed start.
@@ -371,16 +374,17 @@ pub(super) fn merge_session_event(
     }
     if selected.has_dedup_conflict() || selected.inherited_from_fork != Some(false) {
         selected.request_link = None;
+        selected.queued_links.clear();
     } else if selected.request_link.is_none() {
-        selected.request_link = [existing, incoming]
-            .into_iter()
-            .find(|event| {
-                event.request_link.is_some()
-                    && event.session_id == selected.session_id
-                    && event.inherited_from_fork == Some(false)
-                    && event.started_ms == selected.started_ms
-            })
-            .and_then(|event| event.request_link.clone());
+        if let Some(proven) = [existing, incoming].into_iter().find(|event| {
+            event.request_link.is_some()
+                && event.session_id == selected.session_id
+                && event.inherited_from_fork == Some(false)
+                && event.started_ms == selected.started_ms
+        }) {
+            selected.request_link.clone_from(&proven.request_link);
+            selected.queued_links.clone_from(&proven.queued_links);
+        }
     }
     selected
 }
@@ -442,12 +446,13 @@ impl OrchestrationUsage {
 
 #[cfg(test)]
 pub(super) fn parse_jsonl(content: &str) -> Vec<SessionUsageEvent> {
-    parse_session_usage(content, None).unwrap().0
+    parse_session_usage(content, None, None).unwrap().0
 }
 
 pub(super) fn parse_session_usage(
     content: &str,
     mut images: Option<&mut Vec<(String, i64, i64)>>,
+    path: Option<&std::path::Path>,
 ) -> Result<(Vec<SessionUsageEvent>, JournalSummary), serde_json::Error> {
     let mut evidence = JournalSummary::default();
     let mut activity = JournalActivity::default();
@@ -455,6 +460,7 @@ pub(super) fn parse_session_usage(
     let mut events = Vec::new();
     let mut has_header = false;
     let mut session_id = None;
+    let mut nul_damage = false;
     let mut parent_session = false;
     let mut session_started_at = None;
     // Absent branch evidence permits inference; a present but invalid setting does not.
@@ -465,19 +471,38 @@ pub(super) fn parse_session_usage(
             // A damaged entry or an in-progress append must not hide later complete entries.
             if !line.trim().is_empty() {
                 activity.invalid();
+                nul_damage |= line.as_bytes().contains(&0);
             }
             continue;
         };
+        // Legacy metering can fill in UTC, but not even a second valid
+        // timestamp can establish the missing offset of a damaged record.
+        let guessed = [entry.get("timestamp"), entry["message"].get("timestamp")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|raw| !super::activity::explicit_timezone(raw));
+        evidence.unverified_clock |= guessed;
         let entry_type = entry.get("type").and_then(Value::as_str);
         if entry_type == Some("session") {
             if has_header {
                 evidence
                     .links
-                    .extend(activity.pending_link(session_id.as_deref()));
+                    .extend(activity.pending_links(session_id.as_deref()));
                 complete &= std::mem::take(&mut activity).finish(&mut evidence.activity);
             }
-            has_header = true;
             session_id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
+            // Bind the actual header to the receipt computed from this
+            // guarded snapshot. Multiple sessions cannot prove one main.
+            evidence.clock_matches = !has_header
+                && path.is_some_and(|path| {
+                    super::discovery::clock_matches_header(
+                        path,
+                        session_id.as_deref(),
+                        entry.get("parentSession").and_then(Value::as_str),
+                    )
+                });
+            has_header = true;
             parent_session = entry.get("parentSession").and_then(Value::as_str).is_some();
             session_started_at = entry.get("timestamp").and_then(parse_timestamp);
             branch_tiers.clear();
@@ -524,12 +549,21 @@ pub(super) fn parse_session_usage(
         let span = activity.observe(&entry);
         // A recent entry or stream update keeps the entire file live, even
         // after restoration from a backup carrying an older filesystem time.
-        if let Some(at) = span
-            .map(|(at, _)| at)
-            .or_else(|| entry.get("timestamp").and_then(parse_timestamp))
-            .or_else(|| entry["message"].get("timestamp").and_then(parse_timestamp))
-        {
-            evidence.latest_ms = evidence.latest_ms.max(at.timestamp_millis());
+        if !guessed {
+            if let Some(at) = span
+                .map(|(at, _)| at)
+                .or_else(|| entry.get("timestamp").and_then(parse_timestamp))
+                .or_else(|| entry["message"].get("timestamp").and_then(parse_timestamp))
+            {
+                let end = at.timestamp_millis();
+                let start = span.and_then(|(_, start)| start).unwrap_or(end);
+                if start >= 1_000_000_000_000
+                    && (evidence.earliest_ms == 0 || start < evidence.earliest_ms)
+                {
+                    evidence.earliest_ms = start;
+                }
+                evidence.latest_ms = evidence.latest_ms.max(end);
+            }
         }
         let message = match entry_type {
             Some("message") => match entry.get("message") {
@@ -630,6 +664,7 @@ pub(super) fn parse_session_usage(
             let prompt = input.checked_add(cache_read)?.checked_add(cache_write)?;
             Some((cache_read, prompt))
         })();
+        let (request_link, queued_links) = activity.take_closed_links(session_id.as_deref());
         let mut event = SessionUsageEvent {
             cache_usage,
             session_id: session_id.clone(),
@@ -651,7 +686,8 @@ pub(super) fn parse_session_usage(
                 .map(str::to_owned),
             timestamp,
             started_ms,
-            request_link: activity.take_closed_link(session_id.as_deref()),
+            request_link,
+            queued_links,
             dedup_conflict: false,
             pricing_conflict: false,
             speed_dispute: false,
@@ -720,9 +756,10 @@ pub(super) fn parse_session_usage(
     }
     evidence
         .links
-        .extend(activity.pending_link(session_id.as_deref()));
+        .extend(activity.pending_links(session_id.as_deref()));
     complete &= activity.finish(&mut evidence.activity);
     evidence.incomplete = !complete;
+    evidence.clock_matches |= !has_header && nul_damage;
     Ok((events, evidence))
 }
 
