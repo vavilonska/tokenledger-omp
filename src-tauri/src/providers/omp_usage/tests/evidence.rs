@@ -1128,7 +1128,7 @@ fn independent_same_session_metering_conflicts_stay_partial_in_either_order() {
                         &mut daily,
                         &mut DailyUsageAccumulator::default(),
                         &mut DailyUsageAccumulator::default(),
-                        |_, _, tokens, cost, _| amounts.push((tokens, cost)),
+                        |_, _, tokens, cost, _, _| amounts.push((tokens, cost)),
                     );
                     assert_eq!(amounts, [(expected, None)]);
                     let period = daily.build(now, "test").last_30_days.unwrap();
@@ -1170,7 +1170,7 @@ fn a_single_journal_can_correct_its_own_amount_instead_of_creating_a_second_copy
             &mut daily,
             &mut DailyUsageAccumulator::default(),
             &mut DailyUsageAccumulator::default(),
-            |_, _, tokens, cost, _| amounts.push((tokens, cost)),
+            |_, _, tokens, cost, _, _| amounts.push((tokens, cost)),
         );
         assert_eq!(amounts.len(), 1);
         assert_eq!(amounts[0].0, expected);

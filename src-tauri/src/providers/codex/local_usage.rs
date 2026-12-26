@@ -312,7 +312,7 @@ fn scan_usage_basis(
         &mut accumulator,
         &mut session_accumulator,
         &mut weekly_accumulator,
-        |timestamp, model, tokens, cost, unknown_model| {
+        |timestamp, model, tokens, cost, unknown_model, cache_usage| {
             add_cycle_event(
                 &mut cycle_buckets,
                 timestamp,
@@ -321,6 +321,7 @@ fn scan_usage_basis(
                 cost,
                 OMP_USAGE_SOURCE,
                 unknown_model,
+                cache_usage,
             );
         },
     );
@@ -571,10 +572,12 @@ fn add_omp_cycle_events(
             event.cost,
             OMP_USAGE_SOURCE,
             event.cost.is_none() && !model_has_rates(&event.timestamp, &event.model, pricing),
+            event.cache_usage,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_cycle_event(
     buckets: &mut [CycleBucket],
     timestamp: DateTime<Utc>,
@@ -583,6 +586,7 @@ fn add_cycle_event(
     cost: Option<f64>,
     source: &str,
     unknown_model: bool,
+    cache_usage: Option<(u64, u64)>,
 ) {
     let Some(bucket) = buckets.iter_mut().rev().find(|bucket| {
         timestamp >= bucket.started_at
@@ -650,7 +654,7 @@ fn add_cycle_event(
             tokens,
             cost,
             source,
-            None,
+            cache_usage,
         );
     } else {
         if tokens == 0 {
@@ -658,7 +662,7 @@ fn add_cycle_event(
         } else {
             bucket
                 .accumulator
-                .add_unpriced_variant(date, tokens, model, source, None);
+                .add_unpriced_variant(date, tokens, model, source, cache_usage);
         }
         if unknown_model {
             bucket.accumulator.add_unknown_model(date, model);
@@ -1011,7 +1015,13 @@ fn discover_rollouts(homes: &[PathBuf]) -> (Vec<PathBuf>, bool) {
                     }
                 })
                 .map(|entry| entry.into_path())
-                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
+                .filter(|path| {
+                    path.extension() == Some(OsStr::new("jsonl"))
+                        || path
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|name| name.ends_with(".jsonl.zst"))
+                })
                 .collect::<Vec<_>>();
             source_files.sort();
             for path in source_files {
@@ -1058,16 +1068,42 @@ fn parse_rollout_with_proof(
     let mut saw_session_meta = false;
     let mut session_id: Option<String> = None;
     let mut replay_gate: Option<ChildReplayGate> = None;
+    let mut fork = false;
+    let mut previous_count = None;
+    let mut compacted = false;
+    let mut context_snapshot: Option<&str> = None;
+    let mut snapshot_turn: Option<String> = None;
     let mut events = Vec::new();
 
     for line in content.lines() {
         if line.trim().is_empty() {
             continue;
         }
+        // The replacement history can be much larger than the rest of the
+        // rollout. Inspect only its envelope, never nested transcript markers.
+        if compacted || line.contains("\"compacted\"") {
+            #[derive(Deserialize)]
+            struct Envelope {
+                #[serde(rename = "type")]
+                kind: String,
+            }
+            match serde_json::from_str::<Envelope>(line).map(|row| row.kind) {
+                Ok(kind) if kind == "compacted" => {
+                    context_snapshot = None;
+                    snapshot_turn = None;
+                    compacted = replay_gate.is_none() && previous_count.is_some();
+                    continue;
+                }
+                Ok(kind) if kind == "world_state" => continue,
+                Ok(kind) if matches!(kind.as_str(), "turn_context" | "event_msg") => {}
+                _ => compacted = false,
+            }
+        }
         // Validate unrelated records too, without materializing transcripts.
         if !line.contains("\"event_msg\"")
             && !line.contains("\"turn_context\"")
             && !line.contains("\"session_meta\"")
+            && !(context_snapshot.is_some() && line.contains("\"turn_id\""))
             && !line.contains("\\u")
         {
             if !line.trim_start().starts_with('{')
@@ -1075,17 +1111,53 @@ fn parse_rollout_with_proof(
             {
                 capture.incomplete();
                 cursor.gap();
+                previous_count = None;
+                context_snapshot = None;
             }
             continue;
         }
         let Ok(object) = rollout_fields::parse(line) else {
             capture.incomplete();
             cursor.gap();
+            previous_count = None;
+            context_snapshot = None;
+            compacted = false;
             continue;
         };
         let object_type = object.get("type").and_then(Value::as_str);
         let payload = object.get("payload");
+        if object_type == Some("compacted") {
+            context_snapshot = None;
+            snapshot_turn = None;
+            compacted = replay_gate.is_none() && previous_count.is_some();
+            continue;
+        }
 
+        // The context and the first placeholder can each supply the turn.
+        // Bind once, before accepting the snapshot. A later declaration
+        // can confirm that binding, never replace it or bridge a new turn.
+        if compacted || context_snapshot.is_some() {
+            let turns = [
+                object.get("turn_id"),
+                payload.and_then(|v| v.get("turn_id")),
+            ];
+            if object_type == Some("turn_context") && turns.iter().all(Option::is_none) {
+                context_snapshot = None;
+            }
+            for field in turns.into_iter().flatten() {
+                if let Some(id) = field.as_str().filter(|id| !id.trim().is_empty()) {
+                    if compacted && snapshot_turn.is_none() {
+                        snapshot_turn = Some(id.to_owned());
+                    }
+                    if snapshot_turn.as_deref() == Some(id) {
+                        continue;
+                    }
+                }
+                context_snapshot = None;
+                compacted = false;
+                break;
+            }
+        }
         if object_type == Some("turn_context") {
             if replay_gate.is_none() {
                 capture.context(&object);
@@ -1100,6 +1172,9 @@ fn parse_rollout_with_proof(
         }
 
         if object_type == Some("session_meta") {
+            previous_count = None;
+            context_snapshot = None;
+            compacted = false;
             if saw_session_meta && replay_gate.is_some() {
                 continue;
             }
@@ -1121,6 +1196,10 @@ fn parse_rollout_with_proof(
             }
             saw_session_meta = true;
             session_id = id.map(str::to_owned);
+            fork = payload
+                .and_then(|value| value.get("forked_from_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|parent| !parent.trim().is_empty() && Some(parent) != id);
             if payload.is_some_and(is_child_session_meta) {
                 replay_gate = Some(
                     // The payload marks session creation; the outer timestamp marks a
@@ -1146,6 +1225,8 @@ fn parse_rollout_with_proof(
         }
 
         let Some(payload) = payload else {
+            compacted = false;
+            context_snapshot = None;
             capture.incomplete();
             continue;
         };
@@ -1155,6 +1236,7 @@ fn parse_rollout_with_proof(
 
         let payload_type = payload.get("type").and_then(Value::as_str);
         if payload_type == Some("thread_settings_applied") {
+            context_snapshot = None;
             if replay_gate.is_none() {
                 capture.context(&object);
             }
@@ -1173,6 +1255,10 @@ fn parse_rollout_with_proof(
                 current_speed = tier;
             }
             continue;
+        }
+        let after_compaction = std::mem::take(&mut compacted);
+        if !matches!(payload_type, Some("token_count" | "item_completed")) {
+            context_snapshot = None;
         }
 
         if matches!(payload_type, Some("task_started" | "turn_started")) {
@@ -1196,6 +1282,8 @@ fn parse_rollout_with_proof(
         if payload_type != Some("token_count") {
             continue;
         }
+        let preceding = previous_count.take();
+        let previous_snapshot = context_snapshot.take();
         let info = payload.get("info");
         let last = info
             .and_then(|value| value.get("last_token_usage"))
@@ -1207,6 +1295,31 @@ fn parse_rollout_with_proof(
         if info.is_none_or(Value::is_null) {
             continue;
         }
+        // observe() above still records the quota sample, including when the
+        // snapshot is not a new request. Do not move the baseline or the claim.
+        // Older recorders can send the same context size again with updated
+        // quota after item completion. Only the identical verified info is a
+        // replay, never a changed counter, another turn or a new response.
+        let retransmission = previous_snapshot.is_some_and(|line| {
+            object.get("id").is_none()
+                && payload.get("response_id").is_none()
+                && payload.get("responseId").is_none()
+                && rollout_fields::parse(line).is_ok_and(|prior| {
+                    prior["payload"]["info"] == payload["info"]
+                        && prior["payload"]["model"] == payload["model"]
+                })
+        });
+        if live
+            && (retransmission
+                || (after_compaction && cursor.is_context_snapshot(preceding, &payload["info"])))
+        {
+            context_snapshot = Some(line);
+            if let (Some(index), Some(at)) = (cursor.previous_request, timestamp) {
+                capture.corrected(index, Some(at));
+            }
+            continue;
+        }
+        previous_count = (live && totals.is_some_and(|t| t.complete)).then_some(line);
         let timestamp_raw = timestamp_raw.unwrap_or_default();
         let response_id = payload
             .get("response_id")
@@ -1235,11 +1348,13 @@ fn parse_rollout_with_proof(
         let seen = source_id
             .as_ref()
             .is_some_and(|key| cursor.seen.contains(key));
+        let inherited = fork && live && cursor.awaiting_absolute();
         let step = cursor.advance(
             last,
             totals,
             seen,
             response_id.is_some() || entry_id.is_some(),
+            inherited,
         );
         if !live {
             if let Some(key) = source_id {
@@ -1284,6 +1399,9 @@ fn parse_rollout_with_proof(
             }
             rollout_fields::Step::Charge(usage) => usage,
         };
+        if inherited && usage.complete && totals.is_some_and(|total| total.total > usage.total) {
+            capture.corrected(events.len(), None);
+        }
         capture.activity(timestamp);
         // Empty replies are not requests. Malformed counts remain unpriced
         // even when no positive bucket could be recovered.
@@ -1572,6 +1690,7 @@ fn aggregate_into(
             cost,
             "Codex",
             unknown_model,
+            event.cache_usage,
         );
         let date = event.timestamp.with_timezone(&Local).date_naive();
         let add = |accumulator: &mut DailyUsageAccumulator| {
@@ -3565,6 +3684,7 @@ mod speed_and_cycle_regressions {
                     event.cost,
                     "Oh My Pi",
                     false,
+                    event.cache_usage,
                 );
             }
             assert!(daily.build(now, "test").daily.is_empty());
@@ -3627,6 +3747,7 @@ mod speed_and_cycle_regressions {
                     Some(0.5),
                     "Codex",
                     false,
+                    None,
                 );
             }
             let cycles: Vec<_> = build_cycle_history(buckets, now, "test")
@@ -3825,6 +3946,7 @@ mod persistent_cycle_recovery_regressions {
                 cost,
                 "Codex",
                 false,
+                None,
             );
         }
         let mut rebuilt = build_cycle_history(buckets, now, "test");
@@ -4168,6 +4290,7 @@ mod persistent_cycle_recovery_regressions {
             Some(0.5),
             "Codex",
             false,
+            None,
         );
         let mut cycles = build_cycle_history(buckets, day(3), "test");
         // The live server percentage replaces the old percentage in both views.
@@ -4202,6 +4325,7 @@ mod persistent_cycle_recovery_regressions {
                 Some(1.0),
                 "Codex",
                 false,
+                None,
             );
         }
         let cycles = build_cycle_history(buckets, day(9), "test");
@@ -4240,6 +4364,7 @@ mod persistent_cycle_recovery_regressions {
             Some(1.0),
             "Codex",
             false,
+            None,
         );
         let mut cycles = build_cycle_history(buckets, day(4), "test");
         let weekly = current_weekly_period(&mut cycles, Some(day(3)), day(4), Some(50.0)).unwrap();
@@ -4266,6 +4391,7 @@ mod persistent_cycle_recovery_regressions {
                     cost,
                     "Oh My Pi",
                     false,
+                    None,
                 );
                 let cycles = build_cycle_history(buckets, day(3), "test");
                 assert_eq!(
@@ -4328,6 +4454,7 @@ mod persistent_cycle_recovery_regressions {
                     Some(0.5),
                     "Codex",
                     false,
+                    None,
                 );
             }
             let cycles = build_cycle_history(buckets, day(3), "test");
@@ -4395,6 +4522,7 @@ mod cycle_model_usage_regressions {
             Some(0.5),
             "Codex",
             false,
+            None,
         );
         add_cycle_event(
             &mut buckets,
@@ -4404,6 +4532,7 @@ mod cycle_model_usage_regressions {
             None,
             OMP_USAGE_SOURCE,
             false,
+            None,
         );
         let cycles = build_cycle_history(buckets, day(9), "test");
         let cycle = &cycles[0].cycle;
@@ -4557,7 +4686,16 @@ mod cycle_model_usage_regressions {
                 ("unknown", 10, None),
                 ("free", 10, Some(0.0)),
             ] {
-                add_cycle_event(&mut buckets, day(2), model, tokens, cost, "Codex", false);
+                add_cycle_event(
+                    &mut buckets,
+                    day(2),
+                    model,
+                    tokens,
+                    cost,
+                    "Codex",
+                    false,
+                    None,
+                );
             }
             let saved = persist_cycles(
                 &storage,
@@ -4693,6 +4831,7 @@ mod cycle_model_usage_regressions {
                     event.cost,
                     "Oh My Pi",
                     false,
+                    event.cache_usage,
                 );
             }
             let cycles = build_cycle_history(buckets, day(9), "test");
@@ -4877,6 +5016,7 @@ mod weekly_exhaustion_regressions {
                     Some(1.0),
                     "Oh My Pi",
                     false,
+                    None,
                 );
             }
             let records = build_cycle_history(buckets, day(9), "test");
@@ -4908,6 +5048,7 @@ mod weekly_exhaustion_regressions {
                     Some(1.0),
                     "Oh My Pi",
                     false,
+                    None,
                 );
             }
             let mut rebuilt = build_cycle_history(buckets, day(10), "test");
@@ -4965,14 +5106,32 @@ mod weekly_exhaustion_regressions {
             .load_reset_cycles("codex", "account", cycle_storage_key(false))
             .unwrap();
         let mut buckets = restore_cycle_buckets(Vec::new(), &loaded, day(5));
-        add_cycle_event(&mut buckets, day(4), "unknown", 100, None, "Codex", true);
+        add_cycle_event(
+            &mut buckets,
+            day(4),
+            "unknown",
+            100,
+            None,
+            "Codex",
+            true,
+            None,
+        );
         let rebuilt = build_cycle_history(buckets, day(5), "test");
         assert_eq!(rebuilt[0].cycle.usage.estimated_cost_usd, Some(0.0));
         assert!(rebuilt[0].cycle.usage.estimate_complete);
         // A stored 100% ratio and coverage time do not constitute observation evidence.
         cycles[0].exhausted_at = None;
         let mut buckets = restore_cycle_buckets(Vec::new(), &cycles, day(5));
-        add_cycle_event(&mut buckets, day(4), "unknown", 100, None, "Codex", true);
+        add_cycle_event(
+            &mut buckets,
+            day(4),
+            "unknown",
+            100,
+            None,
+            "Codex",
+            true,
+            None,
+        );
         let legacy = build_cycle_history(buckets, day(5), "test");
         assert_eq!(legacy[0].exhausted_at, None);
         assert!(!legacy[0].cycle.usage.estimate_complete);
@@ -5028,6 +5187,7 @@ mod weekly_exhaustion_regressions {
             None,
             "Codex",
             true,
+            None,
         );
         add_cycle_event(
             &mut buckets,
@@ -5037,6 +5197,7 @@ mod weekly_exhaustion_regressions {
             None,
             "Codex",
             true,
+            None,
         );
         let records = build_cycle_history(buckets, day(5), "test");
         assert!(!records[0].cycle.usage.estimate_complete);
@@ -5055,6 +5216,7 @@ mod weekly_exhaustion_regressions {
             None,
             "Codex",
             true,
+            None,
         );
         let rebuilt = build_cycle_history(buckets, day(6), "test");
         assert_eq!(rebuilt[0].cycle.usage.tokens, 200);

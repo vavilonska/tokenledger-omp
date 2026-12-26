@@ -44,6 +44,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["simd", "s
 tokio = { version = "1", features = ["sync", "time"] }
 walkdir = "2"
 zeroize = "1.8"
+zstd = { version = "0.13.3", default-features = false }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"

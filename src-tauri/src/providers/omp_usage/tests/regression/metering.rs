@@ -45,7 +45,7 @@ fn assert_replayed_request(
                 &mut day,
                 &mut session,
                 &mut weekly,
-                |_, _, total, amount, unknown| requests.push((total, amount, unknown)),
+                |_, _, total, amount, unknown, _| requests.push((total, amount, unknown)),
             );
             assert_eq!(
                 requests,

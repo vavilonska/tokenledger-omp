@@ -1824,3 +1824,444 @@ fn paired_stale_absolute_cannot_rebill_the_previous_or_following_request() {
         [(100, true), (50, false), (30, false), (20, true)]
     );
 }
+
+fn paired(second: u32, total: Value, last: Value) -> Value {
+    let mut row = sample(second, second);
+    row["payload"]["model"] = json!("gpt-6-astra");
+    row["payload"]["info"] = json!({"total_token_usage":total,"last_token_usage":last});
+    row
+}
+
+fn counters(input: u64, cached: u64, output: u64, reasoning: u64) -> Value {
+    json!({"input_tokens":input,"cached_input_tokens":cached,"cache_write_input_tokens":0,
+        "output_tokens":output,"reasoning_output_tokens":reasoning,"total_tokens":input+output})
+}
+
+fn compaction() -> Vec<Value> {
+    let base = counters(100, 80, 10, 4);
+    let mut placeholder = counters(0, 0, 0, 0);
+    placeholder["total_tokens"] = json!(40906);
+    let mut next = sample(4, 4);
+    next["payload"]["info"]["total_token_usage"] = counters(140, 85, 13, 5);
+    vec![
+        meta("a"),
+        paired(1, base.clone(), base.clone()),
+        json!({"type":"compacted","payload":{"replacement_history":[]}}),
+        json!({"type":"world_state","payload":{}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-6-astra"}}),
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"live"}}),
+        paired(3, base, placeholder),
+        next,
+    ]
+}
+
+#[test]
+fn context_size_preserves_the_paid_claim_quota_and_following_delta() {
+    let (events, proof, claims) = parse_rollout_with_proof(&lines(&compaction()), Some("a"));
+    assert!(proof.complete && proof.conflicts.is_empty());
+    assert_eq!(
+        proof.points.iter().map(|p| p.percent).collect::<Vec<_>>(),
+        [1., 3., 4.]
+    );
+    assert_eq!(proof.activity.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.total, e.cache_usage))
+            .collect::<Vec<_>>(),
+        [(110, Some((80, 100))), (43, Some((5, 40)))]
+    );
+    assert_eq!(claims.records.len(), 2);
+    for (claim, event) in claims.records.iter().zip(&events) {
+        assert!(event.usage_complete);
+        assert_eq!(claim.proof.digest, usage_event_key(event).unwrap());
+        assert_eq!(claim.proof.complete_total, Some(event.total));
+    }
+}
+
+#[test]
+fn only_exact_context_snapshots_can_follow_a_real_marker() {
+    for case in 0..10 {
+        let mut rows = compaction();
+        let last = &mut rows[6]["payload"]["info"]["last_token_usage"];
+        match case {
+            0 => last["cached_input_tokens"] = json!(1),
+            1 => last["reasoning_output_tokens"] = json!("0"),
+            2 => last["cache_write_input_tokens"] = json!(1),
+            3 => last["prompt_tokens"] = json!(1),
+            4 => {
+                last.as_object_mut().unwrap().remove("output_tokens");
+            }
+            5 => rows[6]["payload"]["info"]["total_token_usage"]["cached_input_tokens"] = json!(79),
+            6 => rows[2] = json!({"type":"other","payload":{"type":"compacted"}}),
+            7 => rows[5] = task(at(2), "task_started", "new"),
+            8 => {
+                let mut changed = rows[6].clone();
+                changed["payload"]["info"]["last_token_usage"]["total_tokens"] = json!(40907);
+                rows.insert(7, changed);
+            }
+            _ => {
+                rows[6]["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] =
+                    json!(1)
+            }
+        }
+        let (events, proof, claims) = parse_rollout_with_proof(&lines(&rows), Some("a"));
+        assert_eq!(events.len(), 2, "case {case}");
+        assert!(
+            !events[0].usage_complete && events[0].cache_usage.is_none(),
+            "case {case}"
+        );
+        assert_eq!(claims.records[0].proof.complete_total, None);
+        assert!(!proof.conflicts.is_empty());
+        assert_eq!(events[1].total, 43);
+    }
+}
+
+#[test]
+fn verified_context_can_repeat_with_new_quota_but_not_across_turns_or_responses() {
+    for case in 0..3 {
+        let mut rows = compaction();
+        let mut repeat = rows[6].clone();
+        repeat["timestamp"] = json!(at(4));
+        repeat["payload"]["rate_limits"]["secondary"]["used_percent"] = json!(23);
+        if case == 2 {
+            repeat["payload"]["response_id"] = json!("another");
+        }
+        rows[7]["timestamp"] = json!(at(5));
+        rows.insert(
+            7,
+            if case == 1 {
+                task(at(3), "task_started", "new")
+            } else {
+                json!({"type":"event_msg","payload":{"type":"item_completed"}})
+            },
+        );
+        rows.insert(8, repeat);
+        let (events, proof) = parse_rollout(&lines(&rows), Some("a"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].usage_complete, case == 0);
+        assert_eq!(events[0].cache_usage.is_some(), case == 0);
+        assert_eq!(proof.conflicts.is_empty(), case == 0);
+        assert_eq!(proof.points[2].percent, 23.);
+        assert_eq!(events[1].cache_usage, Some((5, 40)));
+    }
+}
+
+#[test]
+fn anonymous_placeholder_replay_respects_intervening_turn_evidence() {
+    for (kind, turn, accepted) in [
+        ("turn_context", "a", true),
+        ("turn_context", "b", false),
+        ("item_completed", "a", true),
+        ("item_completed", "b", false),
+        ("response_item", "b", false),
+    ] {
+        let mut rows = compaction();
+        rows[4]["payload"]["turn_id"] = json!("a");
+        let mut repeat = rows[6].clone();
+        repeat["timestamp"] = json!(at(4));
+        repeat["payload"]["rate_limits"]["secondary"]["used_percent"] = json!(23);
+        rows[7]["timestamp"] = json!(at(5));
+        let boundary = if kind == "item_completed" {
+            task(at(3), kind, turn)
+        } else {
+            json!({"type":kind,"payload":{"turn_id":turn}})
+        };
+        rows.insert(7, boundary);
+        rows.insert(
+            8,
+            json!({"type":"event_msg","payload":{"type":"item_completed"}}),
+        );
+        rows.insert(9, repeat);
+        let (events, proof, claims) = parse_rollout_with_proof(&lines(&rows), Some("a"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].usage_complete, accepted);
+        assert_eq!(events[0].cache_usage.is_some(), accepted);
+        assert_eq!(
+            claims.records[0].proof.complete_total,
+            accepted.then_some(110)
+        );
+        assert_eq!(proof.conflicts.is_empty(), accepted);
+        assert_eq!(proof.points[2].percent, 23.);
+        assert_eq!(events[1].cache_usage, Some((5, 40)));
+    }
+}
+
+#[test]
+fn first_placeholder_can_bind_the_turn_when_the_context_does_not() {
+    for first_path in ["/turn_id", "/payload/turn_id"] {
+        for repeat_path in ["/turn_id", "/payload/turn_id"] {
+            for (repeat_turn, accepted) in [("a", true), ("b", false)] {
+                let mut rows = compaction();
+                let mut repeat = rows[6].clone();
+                let bind = |row: &mut Value, path: &str, turn: &str| {
+                    if path == "/turn_id" {
+                        row["turn_id"] = json!(turn);
+                    } else {
+                        row["payload"]["turn_id"] = json!(turn);
+                    }
+                };
+                bind(&mut rows[6], first_path, "a");
+                bind(&mut repeat, repeat_path, repeat_turn);
+                repeat["timestamp"] = json!(at(4));
+                repeat["payload"]["rate_limits"]["secondary"]["used_percent"] = json!(23);
+                rows[7]["timestamp"] = json!(at(5));
+                rows.insert(
+                    7,
+                    json!({"type":"event_msg","payload":{"type":"item_completed"}}),
+                );
+                rows.insert(8, repeat);
+                let (events, proof, claims) = parse_rollout_with_proof(&lines(&rows), Some("a"));
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].usage_complete, accepted);
+                assert_eq!(events[0].cache_usage, accepted.then_some((80, 100)));
+                assert_eq!(
+                    claims.records[0].proof.complete_total,
+                    accepted.then_some(110)
+                );
+                assert_eq!(proof.conflicts.is_empty(), accepted);
+                assert_eq!(proof.points[2].percent, 23.);
+                assert_eq!(events[1].cache_usage, Some((5, 40)));
+            }
+        }
+    }
+    for prior in [4, 6] {
+        let mut rows = compaction();
+        rows[prior]["turn_id"] = json!("b");
+        rows[6]["payload"]["turn_id"] = json!("a");
+        let (events, proof) = parse_rollout(&lines(&rows), Some("a"));
+        assert!(!events[0].usage_complete && events[0].cache_usage.is_none());
+        assert!(!proof.conflicts.is_empty());
+    }
+}
+
+fn fork_rows() -> Vec<Value> {
+    vec![
+        json!({"type":"session_meta","ordinal":9319,"payload":{"id":"live","account_id":"a",
+            "forked_from_id":"parent","forked_from_ordinal_exclusive":9319}}),
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"live"}}),
+        task(at(1), "task_started", "child"),
+        paired(2, counters(1000, 800, 100, 50), counters(120, 70, 10, 4)),
+        paired(3, counters(1040, 805, 103, 51), counters(40, 5, 3, 1)),
+    ]
+}
+
+#[test]
+fn only_a_live_unseeded_fork_may_inherit_a_consistent_parent_balance() {
+    for copied in [false, true] {
+        let mut rows = fork_rows();
+        if copied {
+            let parent = counters(880, 730, 90, 46);
+            rows.insert(1, paired(0, parent.clone(), parent));
+        }
+        let (events, proof) = parse_rollout(&lines(&rows), Some("a"));
+        assert!(proof.complete && proof.conflicts.is_empty());
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.total, e.cache_usage))
+                .collect::<Vec<_>>(),
+            [(130, Some((70, 120))), (43, Some((5, 40)))]
+        );
+        assert_eq!(proof.points.len(), 2);
+        assert!(parse_rollout(&lines(&rows), Some("foreign")).0.is_empty());
+    }
+    let mut rows = fork_rows();
+    rows.remove(2);
+    assert!(parse_rollout(&lines(&rows), Some("a")).0.is_empty());
+    let mut rows = fork_rows();
+    rows[3]["payload"]["info"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_token_usage");
+    let (events, proof) = parse_rollout(&lines(&rows), Some("a"));
+    assert!(!proof.complete);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].cache_usage, Some((5, 40)));
+}
+
+#[test]
+fn fork_last_only_prefix_never_turns_the_parent_balance_into_a_child_delta() {
+    for paired_absolute in [false, true] {
+        let mut rows = fork_rows();
+        rows[3]["payload"]["info"]
+            .as_object_mut()
+            .unwrap()
+            .remove("total_token_usage");
+        if !paired_absolute {
+            rows[4]["payload"]["info"]
+                .as_object_mut()
+                .unwrap()
+                .remove("last_token_usage");
+        }
+        let mut next = sample(4, 4);
+        next["payload"]["info"]["total_token_usage"] = counters(1060, 810, 104, 51);
+        rows.push(next);
+        let (events, proof, claims) = parse_rollout_with_proof(&lines(&rows), Some("a"));
+        assert_eq!(proof.complete, paired_absolute);
+        assert_eq!(claims.replays.len(), usize::from(!paired_absolute));
+        assert_eq!(
+            events.iter().map(|e| e.total).collect::<Vec<_>>(),
+            if paired_absolute {
+                vec![130, 43, 21]
+            } else {
+                vec![130, 21]
+            }
+        );
+        assert_eq!(events.last().unwrap().cache_usage, Some((5, 20)));
+        assert!(events.iter().all(|e| e.usage_complete));
+    }
+    // A balance that covers the final request in isolation, but cannot
+    // also contain the child prefix, cannot be treated as a valid parent.
+    let mut rows = fork_rows();
+    rows[3]["payload"]["info"]
+        .as_object_mut()
+        .unwrap()
+        .remove("total_token_usage");
+    rows[4]["payload"]["info"]["total_token_usage"] = counters(170, 100, 20, 6);
+    let (events, _) = parse_rollout(&lines(&rows), Some("a"));
+    assert!(!events[1].usage_complete && events[1].cache_usage.is_none());
+}
+
+#[test]
+fn fork_exception_cannot_mask_contradictory_totals_or_a_second_mismatch() {
+    for case in 0..11 {
+        let mut rows = fork_rows();
+        match case {
+            0 => rows[3]["payload"]["info"]["last_token_usage"] = counters(1001, 800, 10, 4),
+            1 => rows[3]["payload"]["info"]["last_token_usage"] = counters(900, 50, 10, 4),
+            2 => rows[3]["payload"]["info"]["last_token_usage"] = counters(120, 70, 90, 4),
+            3 => rows[3]["payload"]["info"]["total_token_usage"]["total_tokens"] = json!(1099),
+            4 => rows[0] = meta("a"),
+            5 => rows[0]["payload"]["forked_from_id"] = json!(false),
+            6 => {
+                let parent = counters(850, 700, 90, 46);
+                rows.insert(1, paired(0, parent.clone(), parent));
+            }
+            7 => rows[4]["payload"]["info"]["last_token_usage"] = counters(30, 5, 3, 1),
+            8 => {
+                rows[3]["payload"]["info"]["last_token_usage"]["cache_write_input_tokens"] =
+                    json!(1000)
+            }
+            9 => {
+                rows[3]["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] =
+                    json!(1)
+            }
+            _ => rows[3]["payload"]["info"]["last_token_usage"]["cacheWriteInputTokens"] = json!(1),
+        }
+        let (events, _) = parse_rollout(&lines(&rows), Some("a"));
+        let disputed = &events[usize::from(case == 7)];
+        assert!(
+            !disputed.usage_complete && disputed.cache_usage.is_none(),
+            "case {case}"
+        );
+    }
+}
+
+fn packed(text: &str) -> Vec<u8> {
+    zstd::stream::encode_all(text.as_bytes(), 1).unwrap()
+}
+
+#[test]
+fn upgrade_repairs_unchanged_live_and_both_disappeared_archive_names_once() {
+    use std::fs;
+    for archived in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = [dir.path().to_owned()];
+        let db = dir.path().join("usage.db");
+        let store = Storage::open(&db).unwrap();
+        let name = "rollout-2026-07-10T08-00-00-live.jsonl";
+        let active = dir.path().join("sessions/2026/07/10").join(name);
+        let flat = dir.path().join("archived_sessions").join(name);
+        fs::create_dir_all(active.parent().unwrap()).unwrap();
+        fs::create_dir_all(flat.parent().unwrap()).unwrap();
+        let raw = lines(&compaction());
+        let read =
+            |store: &Storage| scan(store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
+        // The old parser treated the marker like any other unrelated row.
+        let old = raw.replace("compacted", "unrelated");
+        fs::write(&active, &old).unwrap();
+        if archived {
+            fs::write(&flat, &old).unwrap();
+        }
+        let prior = read(&store).0;
+        assert!(prior.iter().any(|e| !e.usage_complete));
+        if archived {
+            fs::remove_file(&active).unwrap();
+            fs::remove_file(&flat).unwrap();
+            fs::write(flat.with_extension("jsonl.zst"), packed(&raw)).unwrap();
+        } else {
+            fs::write(&active, &raw).unwrap();
+            let file = File::open(&active).unwrap();
+            let revision = Revision::read(&file).unwrap();
+            let stamp = crate::hashing::sha256_hex(&revision.stamp.unwrap());
+            store.codex_refresh(|db| {
+                db.execute("UPDATE log_file_cache SET modified_nanos=?1,events_json=json_set(events_json,'$.file_proof',?2)",
+                    rusqlite::params![revision.metadata.modified_nanos,stamp])?;
+                Ok(())
+            }).unwrap();
+        }
+        store.codex_refresh(|db| {
+            db.execute_batch("UPDATE log_file_cache SET events_json=json_set(events_json,'$.blocks_version',6);
+                UPDATE log_file_cache SET events_json=json_set(events_json,'$.blocks_version',5,'$.complete',json('false')) WHERE path LIKE '%2026%07%10%rollout%';
+                UPDATE codex_rollout_days SET payload=json_remove(json_set(payload,'$.points',json('[]')),'$.claims','$.conflicts') WHERE path LIKE '%2026%07%10%rollout%';")?;
+            Ok(())
+        }).unwrap();
+        drop(store);
+        let correct = parse_rollout(&raw, Some("a")).0;
+        for _ in 0..2 {
+            let store = Storage::open(&db).unwrap();
+            let (mut restored, proof, _) = read(&store);
+            restored.sort_by_key(|e| e.timestamp);
+            assert_eq!(restored, correct);
+            assert!(proof.conflicts.is_empty());
+            assert_eq!(read(&store).0.len(), 2);
+            assert!(scan(&store, &home, Some("other"), Some("b"), None, at(59))
+                .unwrap()
+                .0
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn compressed_sources_require_a_complete_stream_and_preserve_independent_vetoes() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_owned()];
+    let db = dir.path().join("usage.db");
+    let store = Storage::open(&db).unwrap();
+    let active = dir.path().join("sessions/child.jsonl.zst");
+    let flat = dir.path().join("archived_sessions/other.jsonl.zst");
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    fs::create_dir_all(flat.parent().unwrap()).unwrap();
+    let child = lines(&fork_rows());
+    let mut broken = packed(&child);
+    broken.pop();
+    fs::write(&active, broken).unwrap();
+    fs::write(active.with_extension("zst.tmp"), packed(&child)).unwrap();
+    let read = || scan(&store, &home, Some("scope"), Some("a"), None, at(59)).unwrap();
+    let (events, proof, _) = read();
+    assert!(events.is_empty() && !proof.complete);
+    fs::write(&active, packed(&child)).unwrap();
+    fs::write(&flat, packed(&child)).unwrap();
+    fs::write(active.with_extension(""), &child).unwrap();
+    let (events, proof, _) = read();
+    assert!(proof.complete && proof.conflicts.is_empty());
+    assert_eq!(events.iter().map(|e| e.total).sum::<u64>(), 173);
+    assert!(events.iter().all(|e| e.cache_usage.is_some()));
+    fs::write(
+        &flat,
+        packed(&child.replace("forked_from_id", "parent_thread_id")),
+    )
+    .unwrap();
+    let (events, proof, _) = read();
+    assert_eq!(events.len(), 2);
+    assert!(!proof.conflicts.is_empty());
+    assert!(events
+        .iter()
+        .any(|e| e.timestamp == at(2) && !e.usage_complete && e.cache_usage.is_none()));
+    fs::write(&flat, b"bad archive").unwrap();
+    let (events, proof, _) = read();
+    assert!(!proof.complete && events.iter().any(|e| !e.usage_complete));
+}

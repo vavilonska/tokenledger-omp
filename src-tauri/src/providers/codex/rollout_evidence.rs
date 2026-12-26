@@ -17,6 +17,11 @@ use crate::providers::{
     log_usage::{guarded_file_stamp, guarded_fingerprint, read_guarded_log, LogFileFingerprint},
 };
 
+#[path = "compressed_rollout.rs"]
+mod compressed_rollout;
+#[path = "rollout_upgrade.rs"]
+mod upgrade;
+
 const PROVIDER: &str = "codex";
 const WEEK_MINUTES: i64 = 10_080;
 
@@ -172,6 +177,14 @@ impl<'a> Capture<'a> {
                 ambiguous_total: false,
             },
         });
+    }
+
+    // Only attributable, source-backed corrections may supersede a veto
+    // retained under a disappeared pre-compression path.
+    pub(super) fn corrected(&mut self, index: usize, placeholder: Option<DateTime<Utc>>) {
+        if self.attributable {
+            self.claims.corrections.push((index, placeholder));
+        }
     }
 
     pub(super) fn withdraw_price(&mut self, event: &mut TokenEvent) {
@@ -379,7 +392,9 @@ fn weekly_point(window: &Value, at_ms: i64) -> Option<Point> {
     })
 }
 
-const BLOCK_VERSION: u8 = 6;
+// Replay v12 receipts with context retransmissions and unseeded fork
+// prefixes distinguished from paid requests. Missing files keep closed proofs.
+const BLOCK_VERSION: u8 = 10;
 const DAY_MS: i64 = 86_400_000;
 const GUARD_MS: i64 = 600_000;
 const OPEN_DAY: i64 = i64::MAX / DAY_MS;
@@ -439,6 +454,7 @@ struct UnsplitCheckpoint {
 pub(super) struct Claims {
     records: Vec<Claim>,
     replays: Vec<(i64, String)>,
+    corrections: Vec<(usize, Option<DateTime<Utc>>)>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -576,6 +592,7 @@ impl Scan<'_> {
         evidence: Evidence,
         claims: Claims,
         events: &[TokenEvent],
+        packed_size: Option<u64>,
     ) -> Result<(), LogCacheError> {
         let mut days = BTreeMap::<i64, Day>::new();
         for point in evidence.points {
@@ -650,17 +667,26 @@ impl Scan<'_> {
             settled: false,
         };
         let blocks = days
-            .into_iter()
-            .map(|(day, block)| Ok((day, (block.earliest(), serde_json::to_string(&block)?))))
+            .iter()
+            .map(|(&day, block)| Ok((day, (block.earliest(), serde_json::to_string(block)?))))
             .collect::<Result<_, serde_json::Error>>()?;
-        self.storage.publish_rollout(
-            (self.identity, &self.stamp),
-            path,
-            fingerprint,
-            &serde_json::to_string(&receipt)?,
-            blocks,
-            Day::protected_changed,
-        )?;
+        let scope = (self.identity, self.stamp.as_str());
+        let receipt_json = serde_json::to_string(&receipt)?;
+        self.storage.codex_refresh(|db| {
+            Storage::publish_rollout(
+                db,
+                scope,
+                path,
+                fingerprint,
+                &receipt_json,
+                blocks,
+                Day::protected_changed,
+            )?;
+            if let Some(size) = packed_size.filter(|_| !claims.corrections.is_empty()) {
+                upgrade::reconcile(db, scope, path, size, &days, events, &claims.corrections)?;
+            }
+            Ok(())
+        })?;
         self.evidence.complete &= receipt.complete;
         Ok(())
     }
@@ -698,9 +724,16 @@ impl Scan<'_> {
             self.evidence.complete &= hit.complete;
             return Ok(true);
         }
-        let Some(content) = read_guarded_log(&file, fp) else {
+        let packed = path.extension().is_some_and(|ext| ext == "zst");
+        let content = if packed {
+            compressed_rollout::read(&file, fp)
+        } else {
+            read_guarded_log(&file, fp)
+        };
+        let Some(content) = content else {
             return Ok(false);
         };
+        let packed_size = packed.then_some(content.len() as u64);
         let (events, mut evidence, mut claims) = parse_rollout_with_proof(&content, self.expected);
         drop(content);
         if !revision.current(&file, path) {
@@ -719,7 +752,14 @@ impl Scan<'_> {
         // reverse. Retrying uses the same durable keys and original log times.
         self.storage
             .record_usage_events(PROVIDER, self.identity, 1, &events, event_key)?;
-        self.publish(path, Ok((fp, proof)), evidence, claims, &events)?;
+        self.publish(
+            path,
+            Ok((fp, proof)),
+            evidence,
+            claims,
+            &events,
+            packed_size,
+        )?;
         Ok(revision.current(&file, path))
     }
 
@@ -773,6 +813,7 @@ impl Scan<'_> {
                         },
                         Claims::default(),
                         &[],
+                        None,
                     )?;
                 }
                 continue;

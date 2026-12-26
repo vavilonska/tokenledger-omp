@@ -71,6 +71,7 @@ pub struct PricedOmpEvent {
     pub model: String,
     pub total: u64,
     pub cost: Option<f64>,
+    pub cache_usage: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +113,7 @@ impl OmpUsage {
         accumulator: &mut DailyUsageAccumulator,
         session_accumulator: &mut DailyUsageAccumulator,
         weekly_accumulator: &mut DailyUsageAccumulator,
-        add_cycle_event: impl FnMut(DateTime<Utc>, &str, u64, Option<f64>, bool),
+        add_cycle_event: impl FnMut(DateTime<Utc>, &str, u64, Option<f64>, bool, Option<(u64, u64)>),
     ) -> bool {
         aggregate_session_events(
             &self.events,
@@ -705,12 +706,13 @@ fn collect_priced_events(
         accumulator,
         session_accumulator,
         weekly_accumulator,
-        |timestamp, model, total, cost, _| {
+        |timestamp, model, total, cost, _, cache_usage| {
             priced.push(PricedOmpEvent {
                 timestamp,
                 model: model.to_owned(),
                 total,
                 cost,
+                cache_usage,
             });
         },
     );
@@ -732,7 +734,7 @@ fn aggregate_session_events(
     accumulator: &mut DailyUsageAccumulator,
     session_accumulator: &mut DailyUsageAccumulator,
     weekly_accumulator: &mut DailyUsageAccumulator,
-    mut add_cycle_event: impl FnMut(DateTime<Utc>, &str, u64, Option<f64>, bool),
+    mut add_cycle_event: impl FnMut(DateTime<Utc>, &str, u64, Option<f64>, bool, Option<(u64, u64)>),
 ) -> bool {
     let since_date = now
         .with_timezone(&Local)
@@ -777,6 +779,7 @@ fn aggregate_session_events(
             event.total,
             cost,
             unknown_model,
+            event.cache_usage,
         );
         let date = event.timestamp.with_timezone(&Local).date_naive();
         let Some(cost) = cost else {

@@ -67,7 +67,7 @@ impl Storage {
     /// Invalidate its cycle receipt in this same transaction, before a restart
     /// or an interrupted dual-source refresh can hide that change.
     pub(crate) fn publish_rollout(
-        &self,
+        tx: &Connection,
         scope: (&str, &str),
         path: &Path,
         fingerprint: Result<(u64, i64), &str>,
@@ -76,8 +76,6 @@ impl Storage {
         protected_changed: impl Fn(&str, &str, i64) -> Result<bool, serde_json::Error>,
     ) -> Result<(), StorageError> {
         let (identity, owner) = scope;
-        let mut db = self.connection()?;
-        let tx = db.transaction()?;
         let path = path.to_string_lossy();
         match fingerprint {
             Ok((size, modified)) => {
@@ -155,7 +153,6 @@ impl Storage {
                 [identity],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 

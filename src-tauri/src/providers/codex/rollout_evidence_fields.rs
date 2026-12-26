@@ -154,6 +154,12 @@ impl RawUsage {
             malformed |= !details.is_object();
             reasoning.read(details, &reasoning_names);
         }
+        // Native Codex reports a top-level write bucket. A positive amount
+        // also needs the TTL split; never price it as ordinary input.
+        writes.read(
+            value,
+            &["cache_write_input_tokens", "cacheWriteInputTokens"],
+        );
         let buckets = [
             &input, &output, &reasoning, &cached, &total, &writes, &short, &long,
         ];
@@ -329,6 +335,7 @@ impl RawUsage {
 #[derive(Default)]
 pub(super) struct UsageCursor {
     baseline: Option<RawUsage>,
+    has_absolute: bool,
     uncertain: bool,
     advanced_by_last: bool,
     pub previous_request: Option<usize>,
@@ -342,6 +349,37 @@ pub(super) enum Step {
 }
 
 impl UsageCursor {
+    pub fn awaiting_absolute(&self) -> bool {
+        !self.has_absolute
+    }
+
+    pub fn is_context_snapshot(&self, previous: Option<&str>, info: &Value) -> bool {
+        if self.uncertain || self.advanced_by_last || !self.baseline.is_some_and(|b| b.complete) {
+            return false;
+        }
+        let last = &info["last_token_usage"];
+        let zero = [
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "reasoning_output_tokens",
+        ];
+        // Require the explicit wire shape: an omitted bucket, a conflicting
+        // alias, or a write count is not a context-size placeholder.
+        let writes = last.get("cache_write_input_tokens");
+        zero.iter().all(|key| last[*key].as_u64() == Some(0))
+            && writes.is_none_or(|value| value.as_u64() == Some(0))
+            && last["total_tokens"].as_u64().is_some_and(|n| n > 0)
+            && last.as_object().is_some_and(|fields| {
+                fields.len() == zero.len() + 1 + usize::from(writes.is_some())
+            })
+            && previous
+                .and_then(|line| parse(line).ok())
+                .is_some_and(|row| {
+                    row["payload"]["info"]["total_token_usage"] == info["total_token_usage"]
+                })
+    }
+
     pub fn gap(&mut self) {
         self.uncertain = true;
         self.previous_request = None;
@@ -353,6 +391,7 @@ impl UsageCursor {
         totals: Option<RawUsage>,
         seen: bool,
         explicit_id: bool,
+        inherited: bool,
     ) -> Step {
         let previous = self.baseline;
         let Some(totals) = totals else {
@@ -372,6 +411,7 @@ impl UsageCursor {
                 let invalid = !totals.complete
                     || last.is_some_and(|usage| !usage.complete)
                     || (base.complete && !totals.same_buckets(base));
+                self.has_absolute = true;
                 self.baseline = Some(totals);
                 return Step::Repeat {
                     invalid,
@@ -397,12 +437,30 @@ impl UsageCursor {
             }
         }
         self.baseline = Some(totals);
+        self.has_absolute = true;
         let gap = std::mem::take(&mut self.uncertain);
+        if inherited && last.is_none() {
+            // With no copied parent history, an absolute alone only seeds
+            // the child. It cannot prove which tokens belong to this fork.
+            return Step::Gap;
+        }
         let delta = totals.subtracting(previous);
         let mut usage = if let Some(mut last) = last {
             // last and total describe the same update. Never count both.
             // A good last can stand on its own after a bad absolute seed.
-            if !totals.complete || (delta.complete && !last.same_buckets(delta)) {
+            // An unseeded fork can include its parent's balance once.
+            // Subtract both any child-only prefix and this request before
+            // checking the parent, including uncached and non-reasoning counts.
+            let valid_parent = inherited
+                && !seen
+                && !gap
+                && last.complete
+                && (last.input != Some(0) || last.output != Some(0))
+                && delta.subtracting(Some(last)).complete;
+            if !totals.complete
+                || (delta.complete && !last.same_buckets(delta) && !valid_parent)
+                || (inherited && !delta.complete)
+            {
                 let exceeds = |n: Option<u64>, available: Option<u64>| {
                     n.zip(available).is_some_and(|(n, available)| n > available)
                 };

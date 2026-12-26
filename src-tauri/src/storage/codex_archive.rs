@@ -15,9 +15,9 @@ pub(crate) struct Replay<'a> {
 pub(crate) fn rate_key(pricing: &ModelPricing) -> String {
     // Hash the effective catalog, not its retrieval date. Regex order matters.
     let mut hash = Sha256::new();
-    // Older sealed prefixes could retain strict estimates after a dated
-    // journal veto was saved without any corresponding usage event.
-    hash.update(b"codex-archive:scoped-vetoes:2");
+    // Reproject sealed weeks once: older snapshots dropped the cache
+    // counters even when the retained requests had complete evidence.
+    hash.update(b"codex-archive:weekly-cache:3");
     hash.update(env!("CARGO_PKG_VERSION"));
     for catalog in [
         &pricing.primary.entries,

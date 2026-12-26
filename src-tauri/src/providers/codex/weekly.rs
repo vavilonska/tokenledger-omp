@@ -1005,6 +1005,90 @@ mod tests {
         .remove(0)
     }
 
+    fn cached_bill(at: i64, model: &str) -> TokenEvent {
+        parse_jsonl(
+            &json!({
+                "type":"event_msg","timestamp":history_at(at),
+                "payload":{"type":"token_count","model":model,"service_tier":"standard",
+                    "info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":25,
+                        "output_tokens":10,"total_tokens":110}}}
+            })
+            .to_string(),
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn weekly_cache_matches_daily_for_priced_and_unpriced_native_and_omp_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("omp");
+        let sessions = omp_home(&home);
+        let header = json!({"type":"session","id":"original"});
+        let mut rows = format!("{header}\n");
+        let mut events = Vec::new();
+        for (at, model) in [(1_000, "gpt-6-astra"), (2_000, "unlisted-model")] {
+            events.push(cached_bill(at, model));
+            let row = json!({"type":"message","id":model,"timestamp":HISTORY_START+at,
+                "message":{"role":"assistant","provider":"openai-codex","model":model,
+                    "serviceTier":"standard","usage":{"input":30,"output":5,
+                        "cacheRead":50,"cacheWrite":20,"totalTokens":105}}});
+            rows.push_str(&row.to_string());
+            rows.push('\n');
+        }
+        fs::write(sessions.join("usage.jsonl"), rows).unwrap();
+        let store = Storage::open(&dir.path().join("usage.db")).unwrap();
+        let now = history_at(5_000);
+        let omp = omp_usage::retain_home(&store, &home, now, Some("owner"), None).unwrap();
+        let live = history_sample(0, 5_000, 5.);
+        let quotas = [weekly_quota(live)];
+        let timeline = observations::Timeline {
+            anchors: vec![current_weekly_anchor(&quotas, now).unwrap()],
+            current_reset: Some(live.reset_ms),
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            now,
+            quotas: &quotas,
+            events: &events,
+            omp: &omp,
+            pi: &Default::default(),
+            timeline: &timeline,
+        };
+        let mut pricing = crate::pricing::test_bundled_pricing();
+        for credits in [false, true] {
+            pricing.codex_credit_mode = credits;
+            let (history, cycles) = scan_usage_basis(&inputs, &pricing, &[]);
+            let week = history.weekly_cycle.unwrap();
+            assert_eq!(week, cycles[0].cycle.usage);
+            assert_eq!(
+                week.model_breakdown,
+                history.last_30_days.unwrap().model_breakdown
+            );
+            assert!(!week.estimate_complete);
+            let models = week.model_breakdown.unwrap().models;
+            for (name, prefix, priced) in [
+                ("gpt-6-astra", "", true),
+                ("Other", "unlisted-model · ", false),
+            ] {
+                let model = models.iter().find(|m| m.model == name).unwrap();
+                assert_eq!(
+                    (model.cache_read_tokens, model.prompt_tokens),
+                    (Some(75), Some(200))
+                );
+                let variants = model.variants.as_ref().unwrap();
+                for (source, read) in [("Codex", 25), ("Oh My Pi", 50)] {
+                    let label = format!("{prefix}{source}");
+                    let variant = variants.iter().find(|v| v.model == label).unwrap();
+                    assert_eq!(variant.cost_usd.is_some(), priced);
+                    assert_eq!(
+                        (variant.cache_read_tokens, variant.prompt_tokens),
+                        (Some(read), Some(100))
+                    );
+                }
+            }
+        }
+    }
+
     fn history_poll(
         store: &Storage,
         points: &[Point],
@@ -1050,6 +1134,48 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[test]
+    fn missing_cache_detail_and_missing_retained_balance_stay_unknown_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let points = [
+            history_sample(0, 0, 0.),
+            history_sample(0, 20_000, 5.),
+            history_sample(100_000, 100_000, 0.),
+        ];
+        let events = [
+            cached_bill(5_000, "gpt-6-astra"),
+            history_bill(10_000, "gpt-6-astra"),
+        ];
+        // The second, otherwise priced request has no cache counters. When
+        // only its balance survives, it must not inherit the first one's rate.
+        for count in [2, 1, 2] {
+            let store = Storage::open(&path).unwrap();
+            let usage = history_poll(&store, &points, &events[..count], None);
+            for basis in [&usage, usage.credit_usage.as_deref().unwrap()] {
+                let week = &basis.weekly_cycles.last().unwrap().usage;
+                assert_eq!(week.tokens, 310_110);
+                assert_eq!(week.estimate_complete, count == 2);
+                let models = &week.model_breakdown.as_ref().unwrap().models;
+                let known = models.iter().find(|m| m.model == "gpt-6-astra").unwrap();
+                if count == 2 {
+                    assert_eq!((known.cache_read_tokens, known.prompt_tokens), (None, None));
+                } else {
+                    assert_eq!(
+                        (known.cache_read_tokens, known.prompt_tokens),
+                        (Some(25), Some(100))
+                    );
+                    let missing = models.iter().find(|m| m.model == "Other").unwrap();
+                    assert_eq!(missing.total_tokens, 310_000);
+                    assert_eq!(
+                        (missing.cache_read_tokens, missing.prompt_tokens),
+                        (None, None)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1208,11 +1334,7 @@ mod tests {
         const START: i64 = 1_800_000_000_000;
         const WEEK: i64 = 604_800_000;
         let at = |ms| DateTime::from_timestamp_millis(ms).unwrap();
-        let events=[START,START+2*WEEK].into_iter().flat_map(|t|{
-            parse_jsonl(&json!({"type":"event_msg","timestamp":at(t+10000),
-              "payload":{"type":"token_count","model":"gpt-6-astra",
-              "info":{"last_token_usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}}).to_string())
-        }).collect::<Vec<_>>();
+        let events = [10_000, 2 * WEEK + 10_000].map(|at| cached_bill(at, "gpt-6-astra"));
         let scan = |week: i64, dt: i64, percent: f64| {
             let storage = Storage::open(&path).unwrap();
             let ms = START + week * WEEK + dt;
@@ -1254,6 +1376,15 @@ mod tests {
                 for cycle in &usage.weekly_cycles {
                     let priced=credit.weekly_cycles.iter().find(|c|c.started_at==cycle.started_at).unwrap();
                     assert_eq!(cycle.usage.subscription_estimate,priced.usage.subscription_estimate);
+                    if cycle.started_at == at(START) && ms >= START + 10_000 {
+                        for period in [&cycle.usage, &priced.usage] {
+                            let model = &period.model_breakdown.as_ref().unwrap().models[0];
+                            assert_eq!(
+                                (model.cache_read_tokens, model.prompt_tokens),
+                                (Some(25), Some(100))
+                            );
+                        }
+                    }
                 }
                 checkpoint(db,&request,omp.owner.as_deref(),now,&usage.weekly_cycles)?;
                 let shadow:f64=db.query_row("SELECT coalesce(sum(shadow_pp),0) FROM quota_steps WHERE identity_key='one'",[],|r|r.get(0))?;
