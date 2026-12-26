@@ -303,6 +303,19 @@ const zhHans: Record<string, string> = {
     '本机观测的 Antigravity 用量 · API 正价估算',
   'Cannot read quotas: isolated agy workspace unavailable.': '无法读取额度：agy 隔离目录不可用。',
   'Cannot read quotas: agy CLI not found.': '无法读取额度：未找到 agy 命令行工具。',
+  'Automatic agy checks require Windows. Use a statusline snapshot.':
+    '仅 Windows 支持自动查询 agy 额度，请使用状态栏快照。',
+  'Cannot read quotas: invalid agy CLI path override.': '无法读取额度：自定义 agy 路径无效。',
+  'Skipped agy quota check: a managed policy or gateway may apply.':
+    '可能存在托管策略或网关，已跳过 agy 额度查询。',
+  'Cannot read quotas: agy version check timed out.': '无法读取额度：检查 agy 版本超时。',
+  'Cannot verify the agy version. Install the latest stable release.':
+    '无法验证 agy 版本，请安装最新稳定版。',
+  'Cannot read quotas: agy help check timed out.': '无法读取额度：读取 agy 帮助信息超时。',
+  'Cannot verify agy settings support. Check the CLI installation.':
+    '无法确认 agy 是否支持设置参数，请检查命令行工具的安装。',
+  'Cannot read quotas: agy returned an unusable report.': '无法读取额度：agy 返回的额度报告无效。',
+  'The quota windows reported by agy have expired.': 'agy 返回的额度周期已过期。',
   'Cannot read quotas: agy timed out.': '无法读取额度：agy 响应超时。',
   'Cannot read quotas. Check your agy sign-in and access.':
     '无法读取额度，请检查 agy 登录状态和权限。',

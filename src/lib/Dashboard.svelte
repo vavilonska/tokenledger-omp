@@ -118,12 +118,32 @@
     return message.startsWith('Antigravity quotas unavailable. Statusline snapshot:');
   }
   function agyQuotaMessage(diagnostic: string) {
-    if (diagnostic.includes('isolated agy profile and workspace'))
+    const marker = '. Official agy CLI: ';
+    const start = diagnostic.indexOf(marker);
+    const cli = start < 0 ? '' : diagnostic.slice(start + marker.length);
+    if (cli.startsWith('could not prepare or verify the isolated agy profile and workspace'))
       return 'Cannot read quotas: isolated agy workspace unavailable.';
-    if (diagnostic.includes('agy.exe was not found'))
-      return 'Cannot read quotas: agy CLI not found.';
-    if (diagnostic.includes('agy /usage timed out')) return 'Cannot read quotas: agy timed out.';
-    if (diagnostic.includes('agy /usage failed'))
+    if (cli.startsWith('agy.exe was not found')) return 'Cannot read quotas: agy CLI not found.';
+    if (cli.startsWith('automatic agy /usage is only supported on Windows'))
+      return 'Automatic agy checks require Windows. Use a statusline snapshot.';
+    if (cli.startsWith('ANTIGRAVITY_CLI_PATH must point to'))
+      return 'Cannot read quotas: invalid agy CLI path override.';
+    if (cli.startsWith('managed Antigravity policy or gateway'))
+      return 'Skipped agy quota check: a managed policy or gateway may apply.';
+    if (cli.startsWith('agy --version timed out'))
+      return 'Cannot read quotas: agy version check timed out.';
+    if (cli.startsWith('agy version could not be verified'))
+      return 'Cannot verify the agy version. Install the latest stable release.';
+    if (cli.startsWith('agy --help timed out'))
+      return 'Cannot read quotas: agy help check timed out.';
+    if (cli.startsWith('agy --help could not verify settings flag support'))
+      return 'Cannot verify agy settings support. Check the CLI installation.';
+    if (cli.startsWith('agy /usage did not return a usable'))
+      return 'Cannot read quotas: agy returned an unusable report.';
+    if (cli.startsWith('all timed agy /usage quota windows have passed their reset time'))
+      return 'The quota windows reported by agy have expired.';
+    if (cli.startsWith('agy /usage timed out')) return 'Cannot read quotas: agy timed out.';
+    if (cli.startsWith('agy /usage failed'))
       return 'Cannot read quotas. Check your agy sign-in and access.';
     return 'Neither the statusline nor agy provided usable quotas.';
   }
@@ -556,11 +576,7 @@
             <span class="provider-error-row__icon" aria-hidden="true">
               <Icon name="warning" size={12} strokeWidth={2} />
             </span>
-            <span
-              class="provider-error-row__message"
-              role={state.error ? 'alert' : 'status'}
-              data-tooltip={quotaFailure}
-            >
+            <span class="provider-error-row__message" role={state.error ? 'alert' : 'status'}>
               {#if state.error && state.error !== quotaFailure}{state.error}{/if}
               {#if quotaFailure}{agyQuotaMessage(quotaFailure)}{/if}
             </span>

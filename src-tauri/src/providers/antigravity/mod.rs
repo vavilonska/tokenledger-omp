@@ -208,6 +208,14 @@ impl AntigravityProvider {
                     error,
                 ));
             }
+            // Local usage makes this a successful refresh. Log only the two
+            // fieldless error kinds, never arbitrary snapshot warnings.
+            crate::app_warn!(
+                "plugin:antigravity",
+                "quotas unavailable (statusline={:?}, cli={:?})",
+                error.statusline,
+                error.cli
+            );
             warnings.push(error.to_string());
         }
         Ok(ProviderSnapshot {

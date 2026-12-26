@@ -194,4 +194,7 @@ On macOS or Linux, or for a custom file, pass the absolute output path to the sc
 
 - **快照缺失、过期或路径不合规 / Missing, stale, or unsafe snapshot:** 确认自定义 statusline 在 `agy` 中运行，把快照写到正确位置，再刷新应用。 / Confirm the statusline is running in `agy` and writes to the selected path, then refresh the app.
 - **`agy` 不可用或无法探测 / Missing CLI or failed probe:** 检查路径、版本和 `agy --help`；如已设置 `ANTIGRAVITY_CLI_PATH`，修正或取消该变量。受企业管理的安装不使用自动后备。 / Check the path, version, and `agy --help`. Fix or unset an incorrect `ANTIGRAVITY_CLI_PATH`. Managed installations do not use the automatic fallback.
-- **`agy` 超时或未返回可用配额 / `agy` timed out or returned no usable quota:** 在你自己的终端打开 `agy`，检查登录和 `/usage`，再刷新应用。如果隔离环境中的 `agy` 仍无法取得配额，请改用 statusline 快照。 / Open `agy` in your terminal, check sign-in and `/usage`, then refresh. If the isolated CLI still cannot obtain quota, use a statusline snapshot instead.
+- **探测超时 / Probe timeout:** `agy --version` 和 `agy --help` 各最多等待 8 秒。任一步超时都不会执行 `/usage`。等系统负载降低后再刷新。 / Each of `agy --version` and `agy --help` has an 8-second timeout. If either times out, `/usage` is not run. Refresh again when the system is less busy.
+- **`/usage` 超时或未返回可用配额 / `/usage` timed out or returned no usable quota:** 应用最多等待 20 秒。请检查连接，在自己的终端打开 `agy`，检查登录和 `/usage`，再刷新应用。如果隔离环境中的 `agy` 仍无法取得配额，请改用 statusline 快照。 / The app waits up to 20 seconds. Check your connection, open `agy` in your terminal, check sign-in and `/usage`, then refresh. If the isolated CLI still cannot obtain quota, use a statusline snapshot instead.
+
+本机用量刷新成功但配额不可用时，应用日志的 `plugin:antigravity` 警告仅记录快照与 CLI 的错误类别，不记录原始命令输出。 / If local usage is available but quotas are not, the `plugin:antigravity` warning records only the snapshot and CLI error categories, not raw command output.

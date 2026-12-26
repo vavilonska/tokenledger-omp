@@ -408,6 +408,14 @@ describe('TokenLedger OMP dashboard', () => {
   describe('Antigravity quota outages', () => {
     const prefix =
       'Antigravity quotas unavailable. Statusline snapshot: statusline snapshot is missing. Official agy CLI: ';
+    const today = {
+      tokens: 450,
+      estimatedCostUsd: 1.3,
+      costEstimated: true,
+      estimateComplete: true,
+    };
+    const daily = [{ ...today, date: new Date().toLocaleDateString('sv-SE') }];
+
     function showAntigravity(state: ProviderViewState, language: AppSettings['language']) {
       const definition = providerCatalog.providers.find((item) => item.id === 'antigravity')!;
       const settings: AppSettings = {
@@ -445,12 +453,6 @@ describe('TokenLedger OMP dashboard', () => {
         scheduledResetAt: '2026-07-08T00:00:00Z',
         endedAt: '2026-07-08T00:00:00Z',
       };
-      const today = {
-        tokens: 450,
-        estimatedCostUsd: 1.3,
-        costEstimated: true,
-        estimateComplete: true,
-      };
       showAntigravity(
         {
           ...antigravityState,
@@ -461,7 +463,7 @@ describe('TokenLedger OMP dashboard', () => {
             usage: {
               ...antigravityState.snapshot!.usage,
               today,
-              daily: [{ ...today, date: new Date().toLocaleDateString('sv-SE') }],
+              daily,
               observedResetWindows: { session: false, weekly: false },
               weeklyCycles: [{ ...window, usage: today }],
             },
@@ -479,9 +481,9 @@ describe('TokenLedger OMP dashboard', () => {
       );
       const provider = within(await screen.findByRole('group', { name: 'Antigravity provider' }));
       const reason = 'Cannot read quotas: isolated agy workspace unavailable.';
-      expect(provider.getByText(reason)).toHaveAttribute('data-tooltip', diagnostic);
+      expect(provider.getByText(reason)).toBeVisible();
       expect(provider.getByRole('status', { name: 'Showing cached usage.' })).toBeVisible();
-      expect(provider.queryByText(diagnostic)).not.toBeInTheDocument();
+      expect(document.body.innerHTML).not.toContain(diagnostic);
       expect(provider.queryByRole('progressbar')).not.toBeInTheDocument();
       expect(provider.queryByText('No data')).not.toBeInTheDocument();
       expect(provider.queryByText('5h API Value')).not.toBeInTheDocument();
@@ -512,6 +514,82 @@ describe('TokenLedger OMP dashboard', () => {
       expect(provider.queryByText(reason)).not.toBeInTheDocument();
     });
 
+    it.each([
+      ['agy --version timed out', 'Cannot read quotas: agy version check timed out.'],
+      ['agy --help timed out', 'Cannot read quotas: agy help check timed out.'],
+      ['agy /usage timed out', 'Cannot read quotas: agy timed out.'],
+      [
+        'agy /usage failed in the isolated profile',
+        'Cannot read quotas. Check your agy sign-in and access.',
+      ],
+      [
+        'agy version could not be verified',
+        'Cannot verify the agy version. Install the latest stable release.',
+      ],
+      [
+        'agy --help could not verify settings flag support',
+        'Cannot verify agy settings support. Check the CLI installation.',
+      ],
+      [
+        'automatic agy /usage is only supported on Windows',
+        'Automatic agy checks require Windows. Use a statusline snapshot.',
+      ],
+      [
+        'ANTIGRAVITY_CLI_PATH must point to an existing local absolute agy.exe path without links',
+        'Cannot read quotas: invalid agy CLI path override.',
+      ],
+      [
+        'managed Antigravity policy or gateway is configured, or could not be ruled out',
+        'Skipped agy quota check: a managed policy or gateway may apply.',
+      ],
+      [
+        'agy /usage did not return a usable read-only JSON quota report',
+        'Cannot read quotas: agy returned an unusable report.',
+      ],
+      [
+        'all timed agy /usage quota windows have passed their reset time',
+        'The quota windows reported by agy have expired.',
+      ],
+      ['unknown failure', 'Neither the statusline nor agy provided usable quotas.'],
+    ])('shows only a safe explanation for %s', async (failure, reason) => {
+      showAntigravity(
+        {
+          ...antigravityState,
+          source: 'none',
+          snapshot: null,
+          errorKind: 'localData',
+          error: `${prefix}${failure}; private-token (agy /usage failed).`,
+        },
+        'english',
+      );
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(document.body.innerHTML).not.toContain('private-token');
+      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ['agy --version timed out', '无法读取额度：检查 agy 版本超时。'],
+      ['agy --help timed out', '无法读取额度：读取 agy 帮助信息超时。'],
+      ['agy /usage timed out', '无法读取额度：agy 响应超时。'],
+    ])('keeps local usage visible in Chinese after %s', async (failure, reason) => {
+      showAntigravity(
+        {
+          ...antigravityState,
+          snapshot: {
+            ...antigravityState.snapshot!,
+            quotas: [],
+            warnings: [`${prefix}${failure}; private-token.`],
+            usage: { ...antigravityState.snapshot!.usage, today, daily },
+          },
+        },
+        'simplifiedChinese',
+      );
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(document.body.innerHTML).not.toContain('private-token');
+      expect(screen.getByRole('group', { name: '今天选项' })).toHaveTextContent('$1.30');
+      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    });
+
     it('explains a missing CLI in Chinese even without a local snapshot', async () => {
       const diagnostic = `${prefix}agy.exe was not found in a supported Windows installation or app data directory.`;
       showAntigravity(
@@ -525,9 +603,9 @@ describe('TokenLedger OMP dashboard', () => {
         'simplifiedChinese',
       );
       const reason = await screen.findByText('无法读取额度：未找到 agy 命令行工具。');
-      expect(reason).toHaveAttribute('data-tooltip', diagnostic);
+      expect(reason).toBeVisible();
       expect(screen.getByRole('button', { name: '重试 Antigravity' })).toBeEnabled();
-      expect(screen.queryByText(diagnostic)).not.toBeInTheDocument();
+      expect(document.body.innerHTML).not.toContain(diagnostic);
       expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
       expect(screen.queryByText('暂无数据')).not.toBeInTheDocument();
     });

@@ -27,10 +27,16 @@ pub(super) enum CliError {
     )]
     Version,
     #[cfg(windows)]
+    #[error("agy --version timed out; refresh again when the system is less busy")]
+    VersionTimeout,
+    #[cfg(windows)]
     #[error(
         "agy --help could not verify settings flag support; check the official CLI installation"
     )]
     Help,
+    #[cfg(windows)]
+    #[error("agy --help timed out; refresh again when the system is less busy")]
+    HelpTimeout,
     #[cfg(windows)]
     #[error("could not prepare or verify the isolated agy profile and workspace")]
     Isolation,
@@ -39,7 +45,7 @@ pub(super) enum CliError {
     Usage,
     #[cfg(windows)]
     #[error("agy /usage timed out; check the CLI connection and refresh again")]
-    Timeout,
+    UsageTimeout,
     #[cfg(windows)]
     #[error("agy /usage did not return a usable read-only JSON quota report")]
     InvalidReport,
@@ -104,8 +110,9 @@ mod windows {
     };
     use crate::child_process::background_command;
 
-    const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-    const USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+    // Each probe starts a new process, including on a cold or busy system.
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+    const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
     const POLL_INTERVAL: Duration = Duration::from_millis(10);
     const TERMINATION_GRACE: Duration = Duration::from_millis(250);
     const VERSION_LIMIT: u64 = 1024;
@@ -119,7 +126,8 @@ mod windows {
         "--output-format",
         "json",
         "--print-timeout",
-        "8s",
+        // Let the host classify a timeout before agy can return a generic failure.
+        "25s",
     ];
     // Google Cloud documents these variables as enterprise gateway configuration.
     const GATEWAY_ENV: &[&str] = &[
@@ -158,7 +166,7 @@ mod windows {
             VERSION_LIMIT,
             None,
         )
-        .map_err(|_| CliError::Version)?;
+        .map_err(|error| command_error(CliError::Version, error))?;
         if !supports_usage(&version) {
             return Err(CliError::Version);
         }
@@ -169,7 +177,7 @@ mod windows {
             profile.command(&executable.path, &windows_dir, &program_data),
             profile.scratch.path(),
         )
-        .map_err(|_| CliError::Help)?;
+        .map_err(|error| command_error(CliError::Help, error))?;
         let program_data = unmanaged_program_data().ok_or(CliError::Managed)?;
         if !profile.is_isolated() {
             return Err(CliError::Isolation);
@@ -190,15 +198,17 @@ mod windows {
             USAGE_LIMIT,
             None,
         )
-        .map_err(map_usage_error)?;
+        .map_err(|error| command_error(CliError::Usage, error))?;
         mapper::parse_cli_quota_summary(&output).map_err(map_quota_error)
     }
 
-    fn map_usage_error(error: io::Error) -> CliError {
-        match error.kind() {
-            io::ErrorKind::TimedOut => CliError::Timeout,
-            io::ErrorKind::InvalidData => CliError::InvalidReport,
-            _ => CliError::Usage,
+    fn command_error(failure: CliError, error: io::Error) -> CliError {
+        match (failure, error.kind()) {
+            (CliError::Version, io::ErrorKind::TimedOut) => CliError::VersionTimeout,
+            (CliError::Help, io::ErrorKind::TimedOut) => CliError::HelpTimeout,
+            (CliError::Usage, io::ErrorKind::TimedOut) => CliError::UsageTimeout,
+            (CliError::Usage, io::ErrorKind::InvalidData) => CliError::InvalidReport,
+            (failure, _) => failure,
         }
     }
 
@@ -864,7 +874,7 @@ mod windows {
                     "--output-format",
                     "json",
                     "--print-timeout",
-                    "8s",
+                    "25s",
                 ]
                 .map(OsStr::new)
             );
@@ -976,12 +986,34 @@ mod windows {
                 CliError::ExpiredWindows
             ));
             assert!(matches!(
-                map_usage_error(output_too_large()),
+                command_error(CliError::Usage, output_too_large()),
                 CliError::InvalidReport
             ));
+        }
+
+        #[test]
+        fn timeouts_identify_the_command_without_exposing_diagnostics() {
+            for (failure, command) in [
+                (CliError::Version, "--version"),
+                (CliError::Help, "--help"),
+                (CliError::Usage, "/usage"),
+            ] {
+                let error = io::Error::new(io::ErrorKind::TimedOut, "private diagnostic");
+                let message = command_error(failure, error).to_string();
+                assert!(message.starts_with(&format!("agy {command} timed out")));
+                assert!(!message.contains("private diagnostic"));
+            }
             assert!(matches!(
-                map_usage_error(io::Error::from(io::ErrorKind::TimedOut)),
-                CliError::Timeout
+                command_error(CliError::Version, output_too_large()),
+                CliError::Version
+            ));
+            assert!(matches!(
+                command_error(CliError::Help, io::Error::other("private diagnostic")),
+                CliError::Help
+            ));
+            assert!(matches!(
+                command_error(CliError::Usage, io::Error::other("private diagnostic")),
+                CliError::Usage
             ));
         }
     }
