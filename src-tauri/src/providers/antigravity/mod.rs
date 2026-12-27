@@ -532,12 +532,7 @@ mod tests {
             .finish_refresh(
                 report(after + chrono::Duration::minutes(1), 0.75),
                 now,
-                |storage| {
-                    Ok(local_usage::Observations {
-                        native: native_usage::scan_home(storage, Some(&home))?,
-                        ..Default::default()
-                    })
-                },
+                |storage| native_usage::scan_native(storage, Some(&home)),
             )
             .unwrap();
         let rows = replay.usage.weekly_cycles;
@@ -578,11 +573,10 @@ mod tests {
         let pi = home.join("pi");
         let collect = |storage: &Storage| {
             let (pi, incomplete) = crate::providers::pi_usage::antigravity_events_in(storage, &pi)?;
-            Ok(local_usage::Observations {
-                native: native_usage::scan_home(storage, Some(&home))?,
-                pi,
-                incomplete,
-            })
+            let mut events = native_usage::scan_native(storage, Some(&home))?;
+            events.pi = pi;
+            events.incomplete |= incomplete;
+            Ok(events)
         };
         let unavailable = || {
             select_quota_source(

@@ -276,10 +276,15 @@ fn replay(
         serde_json::to_string(&window.resets).unwrap_or_else(|_| format!("[{reset}]"));
     let mut stmt = db.prepare(
         "SELECT event_ms,used_percent,source FROM quota_observations
-         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2)) AND event_ms>=?3
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2)) AND event_ms BETWEEN ?3 AND ?4
          ORDER BY event_ms",
     )?;
-    let mut rows = stmt.query(params![id, resets_json, seed.map_or(0, |s| s.0)])?;
+    let mut rows = stmt.query(params![
+        id,
+        resets_json,
+        seed.map_or(0, |s| s.0),
+        window.last
+    ])?;
     let mut points: Vec<Reading> = Vec::new();
     while let Some(row) = rows.next()? {
         let at = row.get(0)?;
@@ -355,7 +360,54 @@ fn resets_json(window: &Window) -> String {
     serde_json::to_string(&window.resets).unwrap_or_else(|_| format!("[{}]", window.reset))
 }
 
-fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window>> {
+// A returned generation is normally a contradiction. Only discount one unchanged
+// server receipt, bracketed by the new server generation and independently seen
+// at zero before the echo. Never admit the echo as a billing endpoint.
+fn stale_echo(
+    db: &Connection,
+    id: &str,
+    prev: &Window,
+    next: &Window,
+    prior: f64,
+) -> rusqlite::Result<Option<i64>> {
+    let start = next.reset - WEEK;
+    let at = prev.last;
+    if !prev.server
+        || !next.server
+        || next.initial != 0.
+        || prior <= 0.
+        || !equal_percent(prev.used, prior)
+        || at <= next.first
+        || at > start + GUARD
+        || next.last <= at
+    {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT reset_ms FROM quota_observations
+         WHERE identity_key=?1 AND source='wham' AND event_ms=?2
+           AND reset_ms IN (SELECT value FROM json_each(?3))
+           AND (SELECT count(*) FROM quota_observations
+                WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?3))
+                  AND event_ms>=?4)=1
+           AND EXISTS(SELECT 1 FROM quota_observations
+                WHERE identity_key=?1 AND event_ms>=?4 AND event_ms<?2
+                  AND abs(reset_ms-?5)<=?6 AND source IN ('codex_jsonl','omp_history') AND used_percent=0)
+           AND EXISTS(SELECT 1 FROM quota_observations
+                WHERE identity_key=?1 AND event_ms>?2 AND event_ms<=?7
+                  AND abs(reset_ms-?5)<=?6 AND source='wham')",
+        params![id, at, resets_json(prev), start, next.reset, RESET_JITTER_MS, at + POLL_GAP],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn windows(
+    db: &Connection,
+    id: &str,
+    floor: i64,
+    timeline: &mut Timeline,
+) -> rusqlite::Result<Vec<Window>> {
     // A log can establish a historical boundary or earlier exhaustion, never
     // replace the server endpoints used for attribution. Cluster small reset
     // deadline jitter (e.g. 1s-5s from whole-second server/OMP rounding) into
@@ -365,10 +417,10 @@ fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window
          min(CASE WHEN o.source<>'codex_jsonl' THEN o.first_ms END),
          max(CASE WHEN o.source<>'codex_jsonl' THEN o.last_ms END)
          FROM quota_windows w JOIN quota_windows o USING(identity_key,reset_ms)
-         WHERE w.identity_key=?1 AND w.reset_ms>=?2 AND (w.source='wham' OR (w.source='omp_history' AND NOT EXISTS(
+         WHERE w.identity_key=?1 AND (w.source='wham' OR (w.source='omp_history' AND NOT EXISTS(
          SELECT 1 FROM quota_windows s WHERE s.identity_key=w.identity_key AND s.reset_ms=w.reset_ms AND s.source='wham')))
          GROUP BY w.reset_ms ORDER BY w.first_ms,w.reset_ms")?;
-    let rows = stmt.query_map(params![id, floor + WEEK], |r| {
+    let rows = stmt.query_map([id], |r| {
         let reset: i64 = r.get(0)?;
         let first: i64 = r.get(1)?;
         let last: i64 = r.get(2)?;
@@ -428,17 +480,30 @@ fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window
         }
     }
     windows.sort_by_key(|w| (w.first, w.reset));
-    // Check only genuinely distinct non-jitter generations overlapping [first, last].
-    let mut overlap = db.prepare(
-        "SELECT EXISTS(
-           SELECT 1 FROM quota_observations p
-           WHERE p.identity_key=?1
-             AND p.event_ms BETWEEN ?2 AND ?3
-             AND p.reset_ms>?2 AND p.reset_ms<=?3+604800000
-             AND abs(p.reset_ms-?4)>?5
-             AND p.reset_ms NOT IN (SELECT value FROM json_each(?6))
-         )",
+    // While idle the deadline advances with each request. Two sources a few
+    // seconds apart can cluster without ever observing a fixed deadline.
+    // Compare each receipt to its OWN start, not to the cluster representative.
+    let mut anchored = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms BETWEEN ?2 AND ?3
+           AND (used_percent>0 OR abs(event_ms+604800000-reset_ms)>2000))",
     )?;
+    for (index, w) in windows.iter().enumerate() {
+        if w.initial == 0.
+            && w.used == 0.
+            && (index > 0 && w.reset - WEEK < windows[index - 1].reset
+                || windows
+                    .get(index + 1)
+                    .is_some_and(|n| n.reset - WEEK < w.reset))
+            && !anchored.query_row(
+                params![id, w.reset - RESET_JITTER_MS, w.reset + RESET_JITTER_MS],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            timeline.idle_resets.extend(&w.resets);
+        }
+    }
+    windows.retain(|w| !timeline.idle_resets.contains(&w.reset));
     // A late significantly lower reading can disprove an old 100% timestamp.
     // The raw observation remains, but only the final uncontested plateau can cap C.
     let mut trusted = db.prepare(
@@ -453,12 +518,8 @@ fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window
          WHERE q.identity_key=?1 AND q.reset_ms IN (SELECT value FROM json_each(?2))
            AND q.event_ms>=?3 AND q.used_percent<?4)",
     )?;
-    for w in &mut windows {
+    for w in windows.iter_mut().filter(|w| w.reset - WEEK >= floor) {
         let json = resets_json(w);
-        w.conflicted = overlap.query_row(
-            params![id, w.first, w.last, w.reset, RESET_JITTER_MS, json],
-            |r| r.get(0),
-        )?;
         if let Some(raw) = w.exhausted {
             w.exhausted = trusted.query_row(params![id, json], |r| r.get(0))?;
             if w.exhausted != Some(raw) {
@@ -510,14 +571,43 @@ fn windows(db: &Connection, id: &str, floor: i64) -> rusqlite::Result<Vec<Window
                 }
             } else if prev.last >= w.first {
                 let (at, percent) = before.expect("confirmed predecessor");
+                if let Some(reset) = stale_echo(db, id, prev, &w, percent)? {
+                    timeline.echoes.insert((reset, prev.last));
+                } else {
+                    prev.conflicted = true;
+                    w.conflicted = true;
+                }
                 prev.last = at;
                 prev.used = percent;
                 prev.exhausted = prev.exhausted.filter(|t| *t < start);
-                prev.conflicted = true;
-                w.conflicted = true;
             }
         }
         accepted.push(w);
+    }
+    // Resolve boundaries before testing overlaps: neither the withdrawn tail
+    // of the previous week nor its one verified echo belongs to the new week.
+    accepted.retain(|w| w.reset - WEEK >= floor);
+    let mut overlap = db.prepare(
+        "SELECT reset_ms,event_ms FROM quota_observations
+         WHERE identity_key=?1 AND event_ms BETWEEN ?2 AND ?3
+           AND reset_ms>?2 AND reset_ms<=?3+604800000 AND abs(reset_ms-?4)>?5
+           AND reset_ms NOT IN (SELECT value FROM json_each(?6))",
+    )?;
+    for w in &mut accepted {
+        let mut rows = overlap.query(params![
+            id,
+            w.first,
+            w.last,
+            w.reset,
+            RESET_JITTER_MS,
+            resets_json(w)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if !timeline.ignored(row.get(0)?, row.get(1)?) {
+                w.conflicted = true;
+                break;
+            }
+        }
     }
     Ok(accepted)
 }
@@ -747,7 +837,7 @@ pub(in crate::providers::codex) fn observe_from(
         };
         ingest(db, id, source, scan.now, points, complete, &mut dirty)?;
         ranges.extend(evidence.activity.iter().map(|&(a, b)| {
-            if coverage::is_stale_open(a, b, scan.now) {
+            if coverage::is_stale_open(evidence, a, b, scan.now) {
                 (a, a)
             } else {
                 (a, b)
@@ -758,7 +848,7 @@ pub(in crate::providers::codex) fn observe_from(
     // watermark bounds that prefix; gaps can still revoke any part of it.
     let through = db.query_row("SELECT CASE WHEN count(through_ms)=4 THEN min(through_ms) END FROM quota_coverage WHERE identity_key=?1",[id],|r|r.get::<_,Option<i64>>(0))?;
     let floor = from.map_or(0, |t| t.timestamp_millis());
-    let all = windows(db, id, floor)?;
+    let all = windows(db, id, floor, &mut timeline)?;
     // The metering ledger can cover years. Only wham generations can have
     // derived intervals, so pre-baseline activity never enters this index.
     let since = all

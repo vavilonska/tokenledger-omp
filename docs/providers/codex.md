@@ -71,6 +71,8 @@ shared, so the quota is shown once instead of being added twice.
 共享的原始已用百分比，三个客户端不能相加。进度、节奏、历史百分比图只用 `P`，不改用估算分母。
 本机日志中的同周限额观测可补充时间线，不能拿旧缓存冒充当前读数。重置时间的小幅漂移不另开一周；
 确认提前重置后另起周期，不跨重置计算跳升，也不继承上一周的扣除或耗尽时刻。
+空闲时随查询时间移动的 0% 截止时间不另开周期。新周的 0% 已经服务端和本机日志共同确认，
+旧周仅短暂回报一次不变的读数、随后服务端又确认新周时，旧读数不延长统计截止。重复回退或读数变化仍按冲突处理。
 
 **本机用量与 API 牌价分开。** `C` 是同账号 Codex 和 Oh My Pi 请求去重后的本机订阅用量估算，
 单位为 credits（`cr`）。独立客户端 pi 的 Codex 用量只计入日汇总，不计入 Codex 5 小时／周 API 牌价
@@ -116,6 +118,10 @@ percentages. Progress, pacing and percentage charts use `P`, not the estimation 
 Local observations can fill in the timeline, but a cached reading is not a current baseline.
 Small reset-time shifts do not start a week. A confirmed early reset does: no jump, deduction
 or exhaustion cutoff carries across that boundary.
+Idle 0% deadlines that move with the observation time do not start cycles. Once the server and
+local logs agree on a new zero, a single brief repeat of the previous percentage and deadline
+does not extend the old week if the next poll confirms the new one. Changed or repeated returns
+still count as conflicts.
 
 **Separate usage from API prices.** `C` estimates local subscription usage in credits (`cr`)
 from deduplicated same-account Codex and Oh My Pi requests. Codex usage from the separate pi client
@@ -266,12 +272,14 @@ Some retained requests can recover speed from sufficient producer evidence even 
 source file. Missing, contradictory, or ambiguous evidence stays unknown.
 
 GPT-6.3 Astra auxiliary `model_usage` requests, including job captions and widgets, may omit
-the tier. Standard requires an original `openai-codex` / `openai-codex-responses` completion
-(`stop`, `toolUse` or `length`), an explicit `premiumRequests: 0`, complete token buckets matching
-a positive total and consistent cost buckets. Recorded cost may be zero or positive; it is not
-the displayed estimate. Invalid or conflicting tiers, nonstandard branch settings and inherited or
-unverified fork copies block recovery. Refresh rereads available affected logs. Without the
-source, retained tokens survive but missing evidence cannot be invented; pricing stays partial.
+the tier. Recovery requires an original `openai-codex` / `openai-codex-responses` completion
+(`stop`, `toolUse` or `length`) with complete token buckets matching a positive total.
+For OMP 19.8.2 and 19.8.4, positive itemized costs that uniquely match Standard or Fast and agree
+with `premiumRequests` (0 or 1) can establish the auxiliary call's own speed, independent of a
+Standard or Fast branch. The producer cost is not the displayed estimate. Zero-cost evidence
+can establish only Standard with an explicit zero counter and no nonstandard branch setting.
+Invalid or contradictory tiers and inherited or unverified fork copies block recovery.
+Refresh rereads available logs. Missing evidence is never invented from retained tokens.
 
 Codex's own legacy log format defaults to Standard when no speed is recorded. OMP and pi do not
 inherit that default. For pi Codex requests, only explicit, valid request speed and matching token

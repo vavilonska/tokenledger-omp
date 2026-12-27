@@ -1685,3 +1685,78 @@ fn codex_63_schema_fourteen_reprices_only_jobs_with_source_evidence() {
         assert_refresh(&Storage::open(&database).unwrap());
     }
 }
+
+#[test]
+fn astra_priority_branch_reprices_independent_jobs_after_receipt_upgrade() {
+    use crate::providers::log_usage::{guarded_file_stamp, JournalSummary};
+    use crate::providers::omp_usage::session::stamp_sources;
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let db = home.join("local.db");
+    let storage = Storage::open(&db).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 20, 4, 0, 0).unwrap();
+    let branch =
+        json!({"type":"service_tier_change","id":"tier","serviceTier":{"openai":"priority"}});
+    let recap = json!({"type":"model_usage","id":"recap","purpose":"recap","parentId":"tier",
+        "timestamp":"2026-12-20T03:35:00Z","provider":"openai-codex","model":"gpt-6.3-astra",
+        "runtime":{"version":"19.8.2"},"api":"openai-codex-responses","stopReason":"stop",
+        "usage":{"input":300000,"output":1000,"cacheRead":10000,"cacheWrite":0,
+            "totalTokens":311000,"premiumRequests":1,
+            "cost":{"input":4.8,"output":0.08,"cacheRead":0.008,"cacheWrite":0,"total":4.888}}});
+    let caption = json!({"type":"model_usage","id":"caption","purpose":"job-caption",
+        "parentId":"recap","timestamp":"2026-12-20T03:36:00Z",
+        "provider":"openai-codex","model":"gpt-6.3-astra",
+        "runtime":{"version":"19.8.4"},"api":"openai-codex-responses","stopReason":"stop",
+        "usage":{"input":400,"output":20,"cacheRead":0,"cacheWrite":0,
+            "totalTokens":420,"premiumRequests":0,
+            "cost":{"input":0.0032,"output":0.0008,"cacheRead":0,"cacheWrite":0,"total":0.004}}});
+    write_session(home, "jobs.jsonl", &[branch, recap, caption]);
+    let source = fs::canonicalize(home.join("agent/sessions/jobs.jsonl")).unwrap();
+    let mut events = parse_jsonl(&fs::read_to_string(&source).unwrap());
+    stamp_sources(&source, &mut events);
+    let mut old = serde_json::to_value(events).unwrap();
+    for job in old.as_array_mut().unwrap() {
+        job["speed"] = Value::Null;
+        job["speed_evidence"] = Value::Null;
+        job["inference_blocked"] = json!(true);
+    }
+    storage
+        .record_usage_events("omp", "a", 1, old.as_array().unwrap(), entry_key)
+        .unwrap();
+    let file = fs::File::open(&source).unwrap();
+    let fp = LogFileFingerprint::from_metadata(&file.metadata().unwrap()).unwrap();
+    let owner = crate::hashing::sha256_hex(b"a");
+    storage
+        .publish_omp_log(
+            &source,
+            &owner,
+            28,
+            (fp.size, fp.modified_nanos),
+            &guarded_file_stamp(&file, fp).unwrap(),
+            &json!({"schema_version":28,"identity_hash":owner,"events":old}).to_string(),
+            &serde_json::to_string(&JournalSummary::default()).unwrap(),
+        )
+        .unwrap();
+    drop(file);
+    let check = |storage: &Storage| {
+        for (credits, fast) in [(false, 9.736), (true, 4.888)] {
+            let mut pricing = crate::pricing::test_bundled_pricing();
+            pricing.codex_credit_mode = credits;
+            let (outcome, histories) = source_scan_at(storage, home, "a", &pricing, now);
+            assert_eq!(outcome.events.len(), 2);
+            assert!((outcome.events[0].cost.unwrap() - fast).abs() < 1e-12);
+            assert!((outcome.events[1].cost.unwrap() - 0.004).abs() < 1e-12);
+            for history in histories {
+                let period = history.last_30_days.unwrap();
+                assert!(period.estimate_complete);
+                assert_eq!(period.tokens, 311_420);
+                assert!((period.estimated_cost_usd.unwrap() - fast - 0.004).abs() < 1e-12);
+            }
+        }
+    };
+    check(&storage);
+    drop(storage);
+    fs::remove_file(source).unwrap();
+    check(&Storage::open(&db).unwrap());
+}

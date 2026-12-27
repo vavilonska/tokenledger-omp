@@ -21,6 +21,10 @@ The native reader checks standard session `transcript.jsonl` files and matching 
 
 Native logs and pi do not share a universal request ID. When nearby observations cannot be distinguished by model and counters, pi is not added a second time and the affected estimates are marked partial. Both sets of metering evidence remain local.
 
+同一步骤的计量记录互相矛盾时，排除争议用量，只在受影响的日期和周期标为部分估算。若旧冲突缺少时间戳，其他步骤不能证明其日期。可核实用量低于原周存档时，标记该周及完整涵盖它的最近 30 天，不据此标记某一天。
+
+Conflicting counters for the same step are excluded. Only affected dates and windows are marked partial. Other steps cannot date an older conflict. If the verified usage falls short of an archived week, that week and a 30-day period containing it are marked partial without guessing a specific day.
+
 **今天／昨天／最近 30 天**按本地自然日汇总。**5 小时／每周 API 正价**使用观测到重置时间的 Gemini 窗口。第三方模型不并入 Gemini，Argon 仅在有共享池证据的时段计入。本机 API 正价除以同窗口的已用比例，得到整窗 API 价值估算。例如 `$25 ÷ 25% ≈ $100` 表示整窗价值，不是剩余金额。计量不完整时，单独标注额度参考，只计已知金额，不表示缺失请求免费。多设备、账号切换或记录缺失都会造成偏差。已用 0%、缺少本周期观测或没有正数金额时不外推；不用本周比例填补旧周。周用量明细和下方两池观测历史是两种不同记录。
 
 **Today / Yesterday / Last 30 Days** use local calendar dates. **5h / Weekly API Value** uses only Gemini windows with an observed reset. Third-party models stay separate; Argon counts only where shared-pool membership is evidenced. Divide the positive local API value by the positive share used in that same window. For example, `$25 ÷ 25% ≈ $100` estimates the whole window, not its remaining balance. Incomplete metering can yield a separately labelled reference from the priced subtotal; unpriced requests are not treated as free. Other devices, account switches or missing records can skew it. Zero or missing observations and zero cost do not support extrapolation. Current percentages never fill gaps in earlier weeks. Weekly usage details are separate from the two pools' quota histories below.

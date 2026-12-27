@@ -27,7 +27,7 @@
   function fillDays(entries: DailyUsage[]) {
     const byDate = new Map(entries.map((entry) => [entry.date, entry]));
     const result: DailyUsage[] = [];
-    const today = new SvelteDate();
+    const today = new SvelteDate(Date.now());
     today.setHours(12, 0, 0, 0);
     for (let offset = 30; offset >= 0; offset -= 1) {
       const date = new SvelteDate(today);
@@ -61,18 +61,65 @@
   }
 
   function revealDetail() {
-    if (hoverTimer) clearTimeout(hoverTimer);
-    hoverTimer = setTimeout(() => (detailVisible = true), 400);
+    clearTimeout(hoverTimer);
+    if (!detailVisible) hoverTimer = setTimeout(() => (detailVisible = true), 400);
   }
 
   function concealDetail() {
-    if (hoverTimer) clearTimeout(hoverTimer);
-    hoverTimer = setTimeout(() => (detailVisible = false), 180);
+    clearTimeout(hoverTimer);
+    if (detailVisible) hoverTimer = setTimeout(dismissDetail, 180);
   }
 
-  onDestroy(() => {
-    if (hoverTimer) clearTimeout(hoverTimer);
-  });
+  function dismissDetail() {
+    clearTimeout(hoverTimer);
+    detailVisible = false;
+    hoveredDate = null;
+  }
+
+  function floatDetail(panel: HTMLElement) {
+    // The demand slide, screen transition and scrollport all clip their descendants.
+    const chart = panel.parentElement!;
+    document.body.append(panel);
+
+    function place() {
+      const { top, bottom, right } = chart.getBoundingClientRect();
+      const { offsetWidth: width, offsetHeight: height } = panel;
+      const margin = 8;
+      const gap = 12;
+      const above = top - gap - margin;
+      const below = window.innerHeight - bottom - gap - margin;
+      const y = above >= height || above > below ? top - gap - height : bottom + gap;
+      const x = right + margin - width;
+      panel.style.top = `${Math.max(margin, Math.min(y, window.innerHeight - height - margin))}px`;
+      panel.style.left = `${Math.max(margin, Math.min(x, window.innerWidth - width - margin))}px`;
+    }
+
+    function onScroll(event: Event) {
+      if (event.target instanceof Node && event.target.contains(chart)) dismissDetail();
+    }
+
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(panel);
+    resize.observe(chart);
+    const page = chart.closest('.screen-page');
+    if (page) resize.observe(page);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('blur', dismissDetail);
+    return {
+      destroy() {
+        resize.disconnect();
+        window.removeEventListener('resize', place);
+        window.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('blur', dismissDetail);
+        panel.remove();
+        dismissDetail();
+      },
+    };
+  }
+
+  onDestroy(() => clearTimeout(hoverTimer));
 </script>
 
 <section class="trend-row" aria-label="Usage Trend">
@@ -99,14 +146,16 @@
         {/each}
       </div>
       {#if detailVisible}
-        <aside class="trend-detail" onmouseenter={revealDetail} onmouseleave={concealDetail}>
+        <aside
+          use:floatDetail
+          class="trend-detail"
+          aria-label="Usage trend chart details"
+          onmouseenter={revealDetail}
+          onmouseleave={concealDetail}
+        >
           <header>
-            {#if hoveredDate}
-              <strong>{dayLabel(highlightedPoint.date)}</strong>
-              <span>{dayReading(highlightedPoint)}</span>
-            {:else}
-              <strong>Usage Trend</strong><span>peak {compact(peak.tokens)} tokens</span>
-            {/if}
+            <strong>{hoveredDate ? '' : 'Peak · '}{dayLabel(highlightedPoint.date)}</strong>
+            <span>{dayReading(highlightedPoint)}</span>
           </header>
           <div
             class="trend-detail__bars"
@@ -117,7 +166,7 @@
               <i
                 role="presentation"
                 class:muted={hoveredDate !== null && hoveredDate !== point.date}
-                style={`height: ${Math.max(point.tokens > 0 ? 8 : 2, (point.tokens / max) * 100)}%`}
+                style={`--bar-height: ${Math.max(point.tokens > 0 ? 8 : 2, (point.tokens / max) * 100)}%`}
                 onmouseenter={() => (hoveredDate = point.date)}
               ></i>
             {/each}
@@ -165,7 +214,6 @@
     }
 
     .trend-chart-wrap {
-      position: relative;
       width: clamp(90px, 48%, 150px);
       flex: 1;
     }
@@ -207,12 +255,15 @@
     }
 
     .trend-detail {
-      position: absolute;
-      right: -8px;
-      bottom: calc(100% + 12px);
+      position: fixed;
       z-index: 20;
       display: grid;
       width: 240px;
+      max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 16px);
+      overflow: auto;
+      overflow-wrap: anywhere;
+      user-select: none;
       gap: 8px;
       padding: 12px;
       border: 1px solid var(--separator);
@@ -253,11 +304,20 @@
     }
 
     .trend-detail__bars i {
-      min-height: 2px;
+      display: flex;
+      height: 100%;
       flex: 1;
+      align-items: flex-end;
+      transition: opacity 120ms ease;
+    }
+
+    .trend-detail__bars i::before {
+      width: 100%;
+      height: var(--bar-height);
+      min-height: 2px;
       border-radius: 1px;
       background: var(--meter-fill);
-      transition: opacity 120ms ease;
+      content: '';
     }
 
     .trend-detail__bars i.muted {

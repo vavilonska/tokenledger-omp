@@ -263,6 +263,7 @@ const zhHans: Record<string, string> = {
   'Estimated value': '估算值',
   'No data': '暂无数据',
   'Usage Trend': '用量趋势',
+  Peak: '峰值',
   'Usage trend chart details': '用量趋势图详情',
   Session: '会话',
   Weekly: '每周',
@@ -538,7 +539,6 @@ function translateValue(value: string): string {
       /^Inferred from (.+)% used; model mix affects this estimate$/,
       (amount) => `根据已用 ${amount}% 推算；模型组合会影响估算结果`,
     ],
-    [/^peak (.+) tokens$/, (amount) => `峰值 ${amount} token`],
     [
       /^30-day token chart\. Peak (.+) tokens on (.+)\.$/,
       (amount, date) => `30 天 token 图。峰值 ${amount}，日期 ${date}。`,

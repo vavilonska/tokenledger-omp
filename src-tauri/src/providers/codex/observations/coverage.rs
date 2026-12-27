@@ -8,8 +8,11 @@ use super::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{borrow::Cow, collections::HashSet};
 
-pub(super) fn is_stale_open(start: i64, end: i64, now: i64) -> bool {
-    end == i64::MAX && start > 0 && now.saturating_sub(start) > STALE_OPEN_MS
+pub(super) fn is_stale_open(log: &Evidence, start: i64, end: i64, now: i64) -> bool {
+    end == i64::MAX
+        && start > 0
+        && now.saturating_sub(start) > STALE_OPEN_MS
+        && !log.active_open.contains(&start)
 }
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -47,7 +50,9 @@ impl Gaps {
 pub(super) fn complete(evidence: &Evidence, now: i64) -> bool {
     evidence.complete
         && evidence.activity.iter().all(|&(a, b)| {
-            a > 0 && a <= now && (is_stale_open(a, b, now) || (a <= b && b <= now && b != i64::MAX))
+            a > 0
+                && a <= now
+                && (is_stale_open(evidence, a, b, now) || (a <= b && b <= now && b != i64::MAX))
         })
         && evidence
             .conflicts
@@ -153,7 +158,7 @@ fn pending_requests(log: &Evidence, now: i64) -> Option<Pending> {
         if a <= 0 || a > now || b < a || (b != i64::MAX && b > now) {
             return None;
         }
-        if b == i64::MAX && !is_stale_open(a, b, now) {
+        if b == i64::MAX && !is_stale_open(log, a, b, now) {
             starts.push(a);
         }
     }
@@ -169,7 +174,7 @@ fn pending_requests(log: &Evidence, now: i64) -> Option<Pending> {
     let mut pending = Vec::with_capacity(starts.len());
     let mut keys = HashSet::with_capacity(starts.len());
     for (a, b, digest) in &log.links {
-        if *b == i64::MAX && !is_stale_open(*a, *b, now) {
+        if *b == i64::MAX && !is_stale_open(log, *a, *b, now) {
             if digest.trim().is_empty() || !keys.insert(digest) {
                 return None;
             }
@@ -191,7 +196,7 @@ fn pending_requests(log: &Evidence, now: i64) -> Option<Pending> {
     pending.sort_unstable();
     if !pending.iter().map(|p| p.0).eq(starts)
         || log.links.iter().any(|(a, b, digest)| {
-            (*b != i64::MAX || is_stale_open(*a, *b, now)) && keys.contains(digest)
+            (*b != i64::MAX || is_stale_open(log, *a, *b, now)) && keys.contains(digest)
         })
     {
         return None;
@@ -344,7 +349,7 @@ fn track_sources<const N: usize>(
                 e.activity
                     .iter()
                     .filter_map(|&(a, b)| {
-                        (a > 0 && b == i64::MAX && !is_stale_open(a, b, now)).then_some(a)
+                        (a > 0 && b == i64::MAX && !is_stale_open(e, a, b, now)).then_some(a)
                     })
                     .min()
             }),
@@ -541,6 +546,23 @@ mod tests {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+    }
+
+    #[test]
+    fn an_old_metered_turn_stays_pending_until_its_own_completion() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        poll(&db, 0, &log(&[]));
+        let now = STALE_OPEN_MS + 20;
+        let mut pending = log(&[(2, OPEN, "long")]);
+        pending.active_open.insert(START + 2);
+        assert!(!complete(&pending, START + now));
+        poll(&db, now, &pending);
+        assert_eq!(gaps(&db), [(START + 1, None)]);
+        poll(&db, now + 10, &log(&[(2, now + 5, "other")]));
+        assert_eq!(gaps(&db), [(START + 1, Some(START + now + 9))]);
+        poll(&db, now + 20, &log(&[(2, now + 15, "long")]));
+        assert!(gaps(&db).is_empty());
     }
 
     #[test]

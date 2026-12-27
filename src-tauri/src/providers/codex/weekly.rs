@@ -22,6 +22,73 @@ fn finish(
     Ok(usage)
 }
 
+// Relink only boundaries introduced by floating zero readings. The ledger
+// still owns all requests (including extra-credit activity after exhaustion);
+// replay them into the repaired span on both price bases.
+fn remove_idle_cycles(
+    db: &Connection,
+    id: &str,
+    key: &str,
+    saved: &mut Vec<StoredResetCycle>,
+    timeline: &observations::Timeline,
+) -> rusqlite::Result<()> {
+    if timeline.idle_resets.is_empty() {
+        return Ok(());
+    }
+    // Storage returns newest first. Carry a chain of removed spans backwards
+    // before deciding whether its oldest member has a surviving owner.
+    let mut index = 0;
+    while let Some(record) = saved.get(index) {
+        let cycle = &record.cycle;
+        if cycle.usage.quota_used_percent != Some(0.)
+            || record.exhausted_at.is_some()
+            || !timeline
+                .idle_resets
+                .contains(&cycle.scheduled_reset_at.timestamp_millis())
+        {
+            index += 1;
+            continue;
+        }
+        let (start, end) = (cycle.started_at, cycle.ended_at);
+        let recovered = corrected_recovery(record);
+        if let Some(previous) = saved[index + 1..]
+            .iter_mut()
+            .find(|r| r.cycle.ended_at == Some(start))
+        {
+            let original = &mut previous.recovery;
+            original.covered_until = original
+                .covered_until
+                .min(start - chrono::Duration::nanoseconds(1));
+            if recovered.baseline_tokens > 0 {
+                let mut covered_until = recovered.covered_until;
+                if let Some(stop) = end {
+                    covered_until = covered_until.min(stop - chrono::Duration::nanoseconds(1));
+                }
+                original
+                    .merged_balances
+                    .push(crate::storage::RecoveryBalance {
+                        started_at: start,
+                        covered_until,
+                        tokens: recovered.baseline_tokens,
+                    });
+            }
+            original.merged_balances.extend(recovered.merged_balances);
+            previous.cycle.ended_at = end;
+        } else if recovered.baseline_tokens > 0 || !recovered.merged_balances.is_empty() {
+            // No adjacent week has been established to own this balance yet.
+            index += 1;
+            continue;
+        }
+        db.execute(
+            "DELETE FROM reset_cycle_usage WHERE provider_id='codex' AND identity_key=?1
+             AND window_id=?2 AND cycle_key=?3",
+            rusqlite::params![id, key, start.timestamp_millis()],
+        )?;
+        saved.remove(index);
+    }
+    Ok(())
+}
+
 pub(super) fn build(
     db: &Connection,
     id: &str,
@@ -38,6 +105,20 @@ pub(super) fn build(
     };
     let mut api_saved = load(cycle_storage_key(false))?;
     let mut credit_saved = load(cycle_storage_key(true))?;
+    remove_idle_cycles(
+        db,
+        id,
+        cycle_storage_key(false),
+        &mut api_saved,
+        inputs.timeline,
+    )?;
+    remove_idle_cycles(
+        db,
+        id,
+        cycle_storage_key(true),
+        &mut credit_saved,
+        inputs.timeline,
+    )?;
     // Legacy rows attest to boundaries and a minimum token balance, not a
     // credit charge. Keep the original key and never import a dollar limit.
     for old in load("weekly")? {
@@ -166,6 +247,7 @@ pub(super) fn build(
         id,
         inputs.now,
         &legacy,
+        inputs.timeline,
         credit_cycles.iter_mut().chain(&mut past_credit),
     )?;
     for (peers, sources) in [
@@ -1134,6 +1216,164 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[test]
+    fn rechecks_old_echo_verdict_and_revokes_it_on_a_second_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cycles.db");
+        let store = Storage::open(&path).unwrap();
+        let events = [
+            history_bill(350_000, "gpt-6-astra"),
+            history_bill(1_100_000, "gpt-6-astra"),
+        ];
+        let old = |at, p| history_sample(0, at, p);
+        let new = |at, p| history_sample(900_000, at, p);
+        let receipt = |store: &Storage, live: Point| {
+            let empty = Evidence::default();
+            store
+                .codex_refresh(|db| {
+                    observations::observe(
+                        db,
+                        "one",
+                        Scan {
+                            now: live.at_ms,
+                            live: &[live],
+                            codex: &empty,
+                            omp: &empty,
+                            pi: &empty,
+                        },
+                    )
+                })
+                .unwrap();
+        };
+        for live in [
+            old(300_000, 60.),
+            old(620_000, 76.),
+            new(934_000, 0.),
+            old(1_248_000, 76.),
+        ] {
+            receipt(&store, live);
+        }
+        let previous = |store: &Storage| {
+            history_poll(store, &[new(957_000, 0.)], &events, None)
+                .credit_usage
+                .unwrap()
+                .weekly_cycles[1]
+                .usage
+                .clone()
+        };
+        assert!(previous(&store).reference_limit_usd.is_none());
+        receipt(&store, new(1_562_000, 21.));
+        assert!(previous(&store).reference_limit_usd.is_some());
+        store
+            .codex_refresh(|db| {
+                db.execute(
+                    "UPDATE quota_history_checks SET valid=0,rules_version=2",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Storage::open(&path).unwrap();
+        let restored = previous(&store);
+        // One 300k input + 10k output bill at 250 / 1,250 credits per million.
+        assert_eq!(restored.reference_limit_usd, Some(3.5 * (100. / 76.)));
+        assert_eq!(
+            restored.subscription_estimate.unwrap().cutoff_ms,
+            HISTORY_START + 620_000
+        );
+        // A late return outside the confirmation horizon must invalidate the
+        // cached result even if its deadline is rounded one second differently.
+        drop(store);
+        let store = Storage::open(&path).unwrap();
+        receipt(&store, history_sample(1_000, 2_000_000, 76.));
+        assert!(previous(&store).reference_limit_usd.is_none());
+        let fresh = Storage::open(&dir.path().join("changed.db")).unwrap();
+        for live in [
+            old(300_000, 60.),
+            old(620_000, 76.),
+            new(934_000, 0.),
+            history_sample(1_000, 1_248_000, 77.),
+            new(1_562_000, 21.),
+        ] {
+            receipt(&fresh, live);
+        }
+        for db in [&store, &fresh] {
+            let usage = history_poll(db, &[new(957_000, 0.)], &events, None);
+            let credit = usage.credit_usage.unwrap();
+            assert_eq!(credit.weekly_cycles.len(), 2);
+            for cycle in credit.weekly_cycles {
+                assert!(cycle.usage.reference_limit_usd.is_none());
+                let estimate = cycle.usage.subscription_estimate.unwrap();
+                assert!(estimate.weekly_credits.is_none());
+                assert_eq!(estimate.hidden_reason.as_deref(), Some("conflict"));
+            }
+        }
+    }
+
+    #[test]
+    fn repairs_both_persisted_idle_boundaries_without_losing_post_exhaustion_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cycles.db");
+        let store = Storage::open(&path).unwrap();
+        let events = [
+            history_bill(10_000, "gpt-6-astra"),
+            history_bill(780_000, "gpt-6-astra"),
+        ];
+        let fixed = [
+            history_sample(0, 20_000, 100.),
+            history_sample(900_000, 920_000, 0.),
+            history_sample(900_000, 950_000, 10.),
+        ];
+        history_poll(&store, &fixed, &events, None);
+        for basis in [true, false] {
+            let key = cycle_storage_key(basis);
+            let mut saved = store.load_reset_cycles("codex", "one", key).unwrap();
+            saved[1].cycle.ended_at = Some(history_at(350_000));
+            saved[1].recovery.baseline_tokens = 310_000;
+            for (start, end) in [(350_000, 660_000), (660_000, 900_000)] {
+                let mut ghost = saved[0].clone();
+                ghost.cycle.started_at = history_at(start);
+                ghost.cycle.scheduled_reset_at = history_at(start + HISTORY_WEEK);
+                ghost.cycle.ended_at = Some(history_at(end));
+                ghost.cycle.usage.quota_used_percent = Some(0.);
+                ghost.cycle.usage.tokens = if start == 660_000 { 310_000 } else { 0 };
+                ghost.recovery.baseline_tokens = ghost.cycle.usage.tokens;
+                saved.push(ghost);
+            }
+            store
+                .save_reset_cycles("codex", "one", key, &saved)
+                .unwrap();
+        }
+        drop(store);
+        let idle = [346_000, 350_000, 645_000, 660_000].map(|t| history_sample(t, t + 500, 0.));
+        let store = Storage::open(&path).unwrap();
+        // The bill from the second floating window is missing on upgrade.
+        // An equally large payment in the first span must not cover its loss.
+        let unrelated = history_bill(500_000, "gpt-6-astra");
+        let incomplete = history_poll(&store, &idle, &[events[0].clone(), unrelated], None);
+        for basis in [&incomplete, incomplete.credit_usage.as_deref().unwrap()] {
+            let old = &basis.weekly_cycles[1].usage;
+            assert_eq!(old.tokens, 930_000);
+            assert!(!old.estimate_complete);
+        }
+        drop(store);
+        let store = Storage::open(&path).unwrap();
+        let usage = history_poll(&store, &[], &events, None);
+        for basis in [true, false] {
+            let saved = store
+                .load_reset_cycles("codex", "one", cycle_storage_key(basis))
+                .unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].cycle.ended_at, Some(history_at(900_000)));
+            assert_eq!(saved[1].cycle.usage.tokens, 620_000);
+            assert!(saved[1].cycle.usage.estimate_complete);
+        }
+        let credit = &usage.credit_usage.unwrap().weekly_cycles[1].usage;
+        assert_eq!(credit.estimated_cost_usd, Some(3.5));
+        assert_eq!(credit.reference_limit_usd, Some(3.5));
     }
 
     #[test]

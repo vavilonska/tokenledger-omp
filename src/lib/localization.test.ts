@@ -32,6 +32,7 @@ describe('interface localization', () => {
     expect(translate('Cache rate', 'zh-CN')).toBe('缓存命中率');
     expect(translate('Unknown', 'zh-CN')).toBe('未知');
     expect(translate('1.3B tokens', 'zh-CN')).toBe('1.3B token');
+    expect(translate('Peak · 7月10日', 'zh-CN')).toBe('峰值 · 7月10日');
     expect(translate('$3.20 · Estimated locally, so it may be off', 'zh-CN')).toBe(
       '$3.20 · 根据本地数据估算，可能存在偏差',
     );

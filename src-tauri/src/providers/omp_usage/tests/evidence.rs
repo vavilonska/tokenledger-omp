@@ -737,6 +737,49 @@ fn only_the_original_session_and_explicit_parent_can_close_an_omp_turn() {
 }
 
 #[test]
+fn omp_dispatch_before_prompt_flush_preserves_the_exact_pending_link_on_replay() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    create_databases(home, "a");
+    let db = home.join("local.db");
+    let now = Utc.with_ymd_and_hms(2026, 7, 12, 15, 0, 0).unwrap();
+    let written = now.timestamp_millis() - 2000;
+    let end = written + 1000;
+    let user = json!({"type":"message","id":"user","timestamp":written,
+        "message":{"role":"user","provider":"openai-codex","timestamp":written-42}});
+    let mut reply = message("reply", "2026-07-12T14:59:59Z");
+    reply["parentId"] = json!("note");
+    reply["message"]["timestamp"] = json!(written - 5);
+    reply["message"]["stopReason"] = json!("toolUse");
+    let scan = |store: &Storage| {
+        retain_home(store, home, now, Some("a"), None)
+            .unwrap()
+            .evidence
+    };
+    let store = Storage::open(&db).unwrap();
+    write_session(home, "turn.jsonl", std::slice::from_ref(&user));
+    let (start, until, key) = scan(&store).links.pop().unwrap();
+    assert_eq!((start, until), (written, i64::MAX));
+    let note = json!({"type":"custom","id":"note","parentId":"user"});
+    write_session(home, "turn.jsonl", &[user, note, reply]);
+    let expected = (written, end, key);
+    let check = |store: &Storage| {
+        let evidence = scan(store);
+        assert!(evidence.complete);
+        assert!(evidence.conflicts.is_empty());
+        assert!(evidence.activity.contains(&(written - 5, end)));
+        assert!(evidence.activity.contains(&(written, end)));
+        assert!(!evidence.activity.iter().any(|&(_, b)| b == i64::MAX));
+        assert_eq!(evidence.links.as_slice(), std::slice::from_ref(&expected));
+    };
+    check(&store);
+    check(&store);
+    drop(store);
+    fs::remove_file(home.join("agent/sessions/turn.jsonl")).unwrap();
+    check(&Storage::open(&db).unwrap());
+}
+
+#[test]
 fn a_matching_request_id_needs_a_session_and_no_conflicting_provenance() {
     use super::super::activity::JournalActivity;
     let user = json!({"type":"message","id":"question","timestamp":"2026-07-12T14:00:00Z",

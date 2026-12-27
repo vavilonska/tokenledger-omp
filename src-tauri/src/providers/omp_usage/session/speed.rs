@@ -84,6 +84,7 @@ pub(crate) enum SpeedEvidence {
     Omp18222Codex62Cost,
     #[serde(alias = "omp19411_codex63_premium_requests")]
     Codex63PremiumRequests,
+    Omp198Codex63Cost,
     HistoricalCodexCost,
 }
 
@@ -140,28 +141,53 @@ pub(super) fn resolve_speed(
         })
 }
 
-/// Codex Responses counts served premium requests independently of the catalog
-/// price. On completed 6.3 Astra jobs, an explicit zero identifies Standard.
-pub(super) fn standard_astra_side_request(
+pub(super) fn astra_side_request_speed(
     event: &super::SessionUsageEvent,
     entry: &Value,
     usage: &Map<String, Value>,
-) -> bool {
-    event.is_astra_63_side_request()
-        && event.inherited_from_fork == Some(false)
-        && entry["api"] == "openai-codex-responses"
-        && matches!(
+    branch: Option<Option<RequestSpeed>>,
+) -> Option<(RequestSpeed, SpeedEvidence)> {
+    if !event.is_astra_63_side_request()
+        || event.inherited_from_fork != Some(false)
+        || entry["api"] != "openai-codex-responses"
+        || !matches!(
             entry["stopReason"].as_str(),
             Some("stop" | "toolUse" | "length")
         )
-        && usage.get("premiumRequests").and_then(Value::as_u64) == Some(0)
-        && usage.get("totalTokens").and_then(Value::as_u64) == Some(event.total)
-        && event.total > 0
-        && event.has_complete_usage()
-        && event
-            .recorded_cost
-            .as_ref()
-            .is_some_and(|cost| cost.is_consistent(event.token_buckets()))
+        || matches!(branch, Some(None | Some(RequestSpeed::Ultrafast)))
+        || usage.get("totalTokens")?.as_u64()? != event.total
+        || event.total == 0
+        || !event.has_complete_usage()
+    {
+        return None;
+    }
+    let counter = usage.get("premiumRequests")?.as_u64()?;
+    let cost = event.recorded_cost.as_ref()?;
+    let tokens = event.token_buckets();
+    if !cost.is_consistent(tokens) {
+        return None;
+    }
+    // OMP 19.8.2 and 19.8.4 explicit Codex tiers use these producer
+    // USD/million rates even above 272k. A priority branch can run both
+    // Standard jobs and Fast recaps: require the job's own two proofs.
+    if matches!(
+        entry["runtime"]["version"].as_str(),
+        Some("19.8.2" | "19.8.4")
+    ) && !cost.zeroed()
+    {
+        if event.cache_write != 0 {
+            return None;
+        }
+        let speed = match_cost(tokens, cost, [([8.0, 40.0, 0.4, 0.0], Some(2.0), None)])?;
+        return (counter == (speed == RequestSpeed::Fast) as u64)
+            .then_some((speed, SpeedEvidence::Omp198Codex63Cost));
+    }
+    // A zero counter alone can only establish Standard without a
+    // conflicting branch. An unpriced catalog cannot prove Fast.
+    (counter == 0 && matches!(branch, None | Some(Some(RequestSpeed::Standard)))).then_some((
+        RequestSpeed::Standard,
+        SpeedEvidence::Codex63PremiumRequests,
+    ))
 }
 
 fn historical_speed(

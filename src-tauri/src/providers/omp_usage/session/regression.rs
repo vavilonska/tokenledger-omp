@@ -574,6 +574,67 @@ fn codex_63_counter_cannot_override_a_nonstandard_or_invalid_branch() {
     }
 }
 
+#[test]
+fn codex_63_independent_tiers_require_original_matching_producer_evidence() {
+    let mut fast = codex_63_job();
+    fast["runtime"]["version"] = json!("19.8.2");
+    fast["parentId"] = json!("fast");
+    fast["usage"]["premiumRequests"] = json!(1);
+    fast["usage"]["cost"] =
+        json!({"input":0.016,"output":0.004,"cacheRead":0.0024,"cacheWrite":0,"total":0.0224});
+    let parse = |entry| parse_jsonl(&journal(&[entry])).remove(0);
+    for version in ["19.8.2", "19.8.4"] {
+        let mut call = fast.clone();
+        call["runtime"]["version"] = json!(version);
+        let event = parse(call);
+        assert_eq!(event.speed, Some(RequestSpeed::Fast));
+        assert!(!event.needs_astra_source());
+    }
+    for (path, value) in [
+        ("/runtime/version", json!("19.8.3")),
+        ("/usage/premiumRequests", json!(0)),
+        ("/usage/premiumRequests", json!(2)),
+        ("/usage/premiumRequests", json!("1")),
+        ("/usage/premiumRequests", Value::Null),
+        ("/usage/cost/total", json!(0.023)),
+        ("/usage/cost/cacheWrite", Value::Null),
+        ("/usage/totalTokens", json!(4051)),
+        ("/api", json!("openai-responses")),
+        ("/stopReason", json!("aborted")),
+    ] {
+        let mut invalid = fast.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert_eq!(parse(invalid).speed, None, "{path}");
+    }
+    let mut swapped = fast.clone();
+    swapped["usage"]["cost"]["input"] = json!(0.004);
+    swapped["usage"]["cost"]["output"] = json!(0.016);
+    assert_eq!(parse(swapped).speed, None);
+    let mut write = fast.clone();
+    write["usage"]["cacheWrite"] = json!(1);
+    write["usage"]["totalTokens"] = json!(4051);
+    assert_eq!(parse(write).speed, None);
+    for tier in ["flex", "ultrafast"] {
+        let branch = json!({"type":"service_tier_change","id":"bad","serviceTier":tier});
+        let mut call = fast.clone();
+        call["parentId"] = json!("bad");
+        assert_eq!(parse_jsonl(&journal(&[branch, call]))[0].speed, None);
+    }
+    let mut conflict = fast.clone();
+    conflict["serviceTier"] = json!("default");
+    conflict["service_tier"] = json!("priority");
+    assert_eq!(parse(conflict).speed, None);
+    let fork = json!({"type":"session","parentSession":"parent",
+        "timestamp":"2026-12-12T00:00:00Z"});
+    assert_eq!(parse_jsonl(&format!("{fork}\n{fast}"))[0].speed, None);
+    let mut standard = fast;
+    standard["usage"]["cost"] =
+        json!({"input":0.008,"output":0.002,"cacheRead":0.0012,"cacheWrite":0,"total":0.0112});
+    assert_eq!(parse(standard.clone()).speed, None);
+    standard["usage"]["premiumRequests"] = json!(0);
+    assert_eq!(parse(standard).speed, Some(RequestSpeed::Standard));
+}
+
 fn codex_62_probe(model: &str, input: u64, output: u64, cached: u64, costs: [f64; 4]) -> Value {
     let [input_cost, output_cost, cache_read_cost, total] = costs;
     json!({

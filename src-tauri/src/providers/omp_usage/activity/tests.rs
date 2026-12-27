@@ -162,6 +162,42 @@ fn duplicate_metadata_or_contradictory_evidence_cannot_close_a_request() {
 }
 
 #[test]
+fn an_early_reply_requires_ordered_omp_user_clocks_and_a_unique_metered_branch() {
+    for case in [
+        "pi",
+        "early",
+        "reversed",
+        "tool",
+        "legacy",
+        "unmetered",
+        "stream",
+    ] {
+        let mut journal = if case == "pi" {
+            JournalActivity::default()
+        } else {
+            JournalActivity::omp()
+        };
+        let role = if case == "tool" { "toolResult" } else { "user" };
+        let mut user = prompt("u", None, role, 10);
+        user["message"]["timestamp"] = json!(START + if case == "reversed" { 11 } else { 3 });
+        journal.observe(&user);
+        let mut reply = answer("reply", "u", 20);
+        reply["message"]["timestamp"] = json!(START + if case == "early" { 2 } else { 7 });
+        match case {
+            "legacy" => reply["parentId"] = serde_json::Value::Null,
+            "unmetered" => reply["message"]["usage"] = serde_json::Value::Null,
+            "stream" => reply["message"]["stopReason"] = json!("streaming"),
+            _ => {}
+        }
+        journal.observe(&reply);
+        assert!(journal.take_closed_link(Some("session")).is_none());
+        let (complete, spans) = finish(journal);
+        assert!(!complete, "{case}");
+        assert!(spans.contains(&(START + 10, i64::MAX)), "{case}");
+    }
+}
+
+#[test]
 fn a_shared_ancestor_does_not_disambiguate_two_response_streams() {
     for identified in [false, true] {
         let mut activity = JournalActivity::default();

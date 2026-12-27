@@ -35,6 +35,9 @@ pub(super) struct SessionUsageEvent {
     pub(super) started_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) request_link: Option<String>,
+    /// Prompt write time when it differs from the metered start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_started_ms: Option<i64>,
     /// Other explicitly linked prompts answered by this same metered call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) queued_links: Vec<(i64, String)>,
@@ -207,9 +210,11 @@ impl SessionUsageEvent {
         self.is_astra_63_side_request()
             && match (self.speed, self.speed_evidence) {
                 (Some(_), Some(SpeedEvidence::ExplicitTier)) => false,
-                (Some(RequestSpeed::Standard), Some(SpeedEvidence::Codex63PremiumRequests)) => {
-                    self.inherited_from_fork != Some(false)
-                }
+                (Some(RequestSpeed::Standard), Some(SpeedEvidence::Codex63PremiumRequests))
+                | (
+                    Some(RequestSpeed::Standard | RequestSpeed::Fast),
+                    Some(SpeedEvidence::Omp198Codex63Cost),
+                ) => self.inherited_from_fork != Some(false),
                 _ => true,
             }
     }
@@ -335,7 +340,11 @@ pub(super) fn merge_session_event(
             .request_link
             .as_deref()
             .zip(incoming.request_link.as_deref())
-            .is_some_and(|(a, b)| a != b || existing.queued_links != incoming.queued_links);
+            .is_some_and(|(a, b)| {
+                a != b
+                    || existing.request_started_ms != incoming.request_started_ms
+                    || existing.queued_links != incoming.queued_links
+            });
     // A pre-tree scan may have recorded only the assistant's inner clock.
     // Widening that unlinked span from the very same source is new evidence,
     // not a contradictory copy. Never retract an earlier witnessed start.
@@ -374,6 +383,7 @@ pub(super) fn merge_session_event(
     }
     if selected.has_dedup_conflict() || selected.inherited_from_fork != Some(false) {
         selected.request_link = None;
+        selected.request_started_ms = None;
         selected.queued_links.clear();
     } else if selected.request_link.is_none() {
         if let Some(proven) = [existing, incoming].into_iter().find(|event| {
@@ -383,6 +393,7 @@ pub(super) fn merge_session_event(
                 && event.started_ms == selected.started_ms
         }) {
             selected.request_link.clone_from(&proven.request_link);
+            selected.request_started_ms = proven.request_started_ms;
             selected.queued_links.clone_from(&proven.queued_links);
         }
     }
@@ -455,7 +466,7 @@ pub(super) fn parse_session_usage(
     path: Option<&std::path::Path>,
 ) -> Result<(Vec<SessionUsageEvent>, JournalSummary), serde_json::Error> {
     let mut evidence = JournalSummary::default();
-    let mut activity = JournalActivity::default();
+    let mut activity = JournalActivity::omp();
     let mut complete = true;
     let mut events = Vec::new();
     let mut has_header = false;
@@ -489,7 +500,8 @@ pub(super) fn parse_session_usage(
                 evidence
                     .links
                     .extend(activity.pending_links(session_id.as_deref()));
-                complete &= std::mem::take(&mut activity).finish(&mut evidence.activity);
+                complete &= std::mem::replace(&mut activity, JournalActivity::omp())
+                    .finish(&mut evidence.activity);
             }
             session_id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
             // Bind the actual header to the receipt computed from this
@@ -664,6 +676,7 @@ pub(super) fn parse_session_usage(
             let prompt = input.checked_add(cache_read)?.checked_add(cache_write)?;
             Some((cache_read, prompt))
         })();
+        let request_started_ms = activity.closed_start().filter(|&ms| Some(ms) != started_ms);
         let (request_link, queued_links) = activity.take_closed_links(session_id.as_deref());
         let mut event = SessionUsageEvent {
             cache_usage,
@@ -686,6 +699,7 @@ pub(super) fn parse_session_usage(
                 .map(str::to_owned),
             timestamp,
             started_ms,
+            request_started_ms: request_started_ms.filter(|_| request_link.is_some()),
             request_link,
             queued_links,
             dedup_conflict: false,
@@ -734,13 +748,13 @@ pub(super) fn parse_session_usage(
             && ["input", "output", "cacheRead", "cacheWrite"]
                 .into_iter()
                 .all(|key| usage.get(key).and_then(Value::as_u64).is_some());
-        if event.speed.is_none()
-            && event.cost_recovery_allowed
-            && matches!(branch_tier, None | Some(Some(RequestSpeed::Standard)))
-            && speed::standard_astra_side_request(&event, &entry, usage)
-        {
-            event.speed = Some(RequestSpeed::Standard);
-            event.speed_evidence = Some(SpeedEvidence::Codex63PremiumRequests);
+        if event.speed.is_none() && event.cost_recovery_allowed {
+            if let Some((speed, proof)) =
+                speed::astra_side_request_speed(&event, &entry, usage, branch_tier)
+            {
+                event.speed = Some(speed);
+                event.speed_evidence = Some(proof);
+            }
         }
         event.inference_blocked = event.speed.is_none()
             && !tier_blocks_recovery

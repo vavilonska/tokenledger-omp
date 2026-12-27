@@ -48,8 +48,8 @@ pub enum OmpUsageError {
 }
 
 const OMP_CACHE_KEY: &str = "omp";
-// v28 checks every readable declaration, including those after a damaged prefix.
-const SESSION_CACHE_SCHEMA_VERSION: u8 = 28;
+// v29 verifies independent Astra side-call rates and nested prompt clocks.
+const SESSION_CACHE_SCHEMA_VERSION: u8 = 29;
 pub(super) const OMP_CODEX_IMAGE_MODEL: &str = "gpt-image-2-codex";
 #[cfg(test)]
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -660,7 +660,14 @@ fn select_session_events(
             record_conflict(event, now, evidence);
         } else if event.inherited_from_fork == Some(false) && start < end {
             if let Some(link) = event.request_link.take() {
-                evidence.links.push((start, end, link));
+                // A reply can start before the prompt is flushed. Its metered
+                // span still covers the earlier start; repair only the exact
+                // open interval that was observed for this prompt.
+                let request_start = event.request_started_ms.unwrap_or(start);
+                if request_start != start {
+                    evidence.activity.push((request_start, end));
+                }
+                evidence.links.push((request_start, end, link));
                 for (queued, digest) in event.queued_links.drain(..) {
                     evidence.activity.push((queued, end));
                     evidence.links.push((queued, end, digest));

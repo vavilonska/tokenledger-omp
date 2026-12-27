@@ -1,6 +1,6 @@
 //! Closed-cycle ratios do not attribute activity. Check the receipts independently
 //! of strict coverage, including for sealed weeks outside the replay suffix.
-use super::{equal_percent, PERCENT_WOBBLE_PP, WEEK};
+use super::{equal_percent, PERCENT_WOBBLE_PP, RESET_JITTER_MS, WEEK};
 use crate::models::UsagePeriod;
 use crate::storage::{StorageError, StoredResetCycle};
 use chrono::{DateTime, Utc};
@@ -30,22 +30,41 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         // and prune legacy archived-session vetoes and zero-change wham gaps.
         db.execute_batch(
             "DROP TABLE IF EXISTS quota_history_checks;
+             DROP TRIGGER IF EXISTS quota_history_changed;
              DELETE FROM quota_vetoes WHERE source='omp_history' AND (first_ms=1 OR last_ms-first_ms>86400000);
              DELETE FROM quota_gaps WHERE source='wham' AND first_used IS NOT NULL AND last_used IS NOT NULL AND abs(first_used-last_used)<=1e-9;
              DELETE FROM quota_steps;",
         )?;
     }
+    // Older validators treated every post-cutover receipt as a permanent veto.
+    // Rebuild the derived cache and its invalidation trigger, never the journal.
+    if exists && has_version {
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('quota_history_checks')
+             WHERE name='rules_version' AND dflt_value='4')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !current {
+            db.execute_batch(
+                "DROP TABLE quota_history_checks;
+                 DROP TRIGGER IF EXISTS quota_history_changed;",
+            )?;
+        }
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS quota_history_checks (
             identity_key TEXT NOT NULL, reset_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
             cutoff_ms INTEGER NOT NULL, used_percent REAL NOT NULL, legacy INTEGER NOT NULL,
-            valid INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 2,
+            valid INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 4,
             PRIMARY KEY(identity_key,reset_ms)
          ) WITHOUT ROWID;
          CREATE TRIGGER IF NOT EXISTS quota_history_changed AFTER INSERT ON quota_observations BEGIN
+            -- Include reset rounding and the ten-minute echo plus one poll
+            -- needed to confirm or revoke the previous week's verdict.
             DELETE FROM quota_history_checks WHERE identity_key=NEW.identity_key
-                AND reset_ms>NEW.event_ms AND reset_ms<=NEW.event_ms+604800000
-                AND (NEW.event_ms<end_ms OR NEW.reset_ms=reset_ms);
+                AND reset_ms<=NEW.event_ms+604815000
+                AND (NEW.event_ms<=end_ms+930000 OR abs(NEW.reset_ms-reset_ms)<=15000);
          END;",
     )
 }
@@ -160,7 +179,7 @@ impl Check<'_> {
     fn read(&mut self, reset: i64, at: i64, generation: i64, percent: f64, source: &str) {
         let w = self.window;
         let in_cluster = generation.abs_diff(reset) <= HISTORY_JITTER_MS;
-        if (at >= w.end && generation == reset)
+        if at >= w.end
             || !in_cluster
             || self.previous.is_some_and(|(t, p)| {
                 (at == t && (p - percent).abs() > PERCENT_WOBBLE_PP)
@@ -186,6 +205,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
     id: &str,
     now: DateTime<Utc>,
     legacy: &BTreeMap<i64, i64>,
+    timeline: &super::Timeline,
     credits: impl Iterator<Item = &'a mut StoredResetCycle>,
 ) -> Result<(), StorageError> {
     let mut pending = BTreeMap::new();
@@ -214,7 +234,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
     }
     let mut cached = db.prepare(
         "SELECT reset_ms,end_ms,cutoff_ms,used_percent,legacy,valid
-         FROM quota_history_checks WHERE identity_key=?1",
+         FROM quota_history_checks WHERE identity_key=?1 AND rules_version=4",
     )?;
     let mut rows = cached.query([id])?;
     while let Some(r) = rows.next()? {
@@ -235,7 +255,8 @@ pub(in crate::providers::codex) fn project_history<'a>(
     }
     // Batch the initial backfill and any invalidated ranges. Window ends are
     // exclusive, but a return to the same generation after an early reset is
-    // itself contradictory. Never walk the token ledger to recover a ratio.
+    // itself contradictory, including rounded copies. If a confirmed successor
+    // is within the jitter band, assign its own receipts to the nearer anchor.
     let ranges: Vec<_> = pending
         .iter()
         .map(|(&reset, c)| (reset, c.window.end))
@@ -244,15 +265,21 @@ pub(in crate::providers::codex) fn project_history<'a>(
         "WITH ranges AS (SELECT value->>0 AS reset, value->>1 AS stop FROM json_each(?2))
          SELECT ranges.reset,q.event_ms,q.reset_ms,q.used_percent,q.source
          FROM ranges CROSS JOIN quota_observations q INDEXED BY quota_generation_time
-         WHERE q.identity_key=?1 AND q.event_ms>=ranges.reset-604800000 AND q.event_ms<ranges.reset
-           AND (q.event_ms<ranges.stop OR q.reset_ms=ranges.reset)
+         WHERE q.identity_key=?1 AND q.event_ms>=ranges.reset-604800000 AND q.event_ms<ranges.reset+?3
+           AND (q.event_ms<ranges.stop OR
+                (abs(q.reset_ms-ranges.reset)<=?3
+                 AND abs(q.reset_ms-ranges.reset)<=abs(q.reset_ms-(ranges.stop+604800000))))
          ORDER BY ranges.reset,q.event_ms",
     )?;
-    let mut rows = stmt.query(params![id, serde_json::to_string(&ranges)?])?;
+    let mut rows = stmt.query(params![
+        id,
+        serde_json::to_string(&ranges)?,
+        RESET_JITTER_MS
+    ])?;
     while let Some(r) = rows.next()? {
         let reset = r.get(0)?;
         let c = pending.get_mut(&reset).expect("requested generation");
-        if !c.conflict {
+        if !c.conflict && !timeline.ignored(r.get(2)?, r.get(1)?) {
             c.read(
                 reset,
                 r.get(1)?,
@@ -265,7 +292,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
     let mut save = db.prepare(
         "INSERT OR REPLACE INTO quota_history_checks
          (identity_key,reset_ms,end_ms,cutoff_ms,used_percent,legacy,valid,rules_version)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,2)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,4)",
     )?;
     for (reset, c) in pending {
         let w = c.window;

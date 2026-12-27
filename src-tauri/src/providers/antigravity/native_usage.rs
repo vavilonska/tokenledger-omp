@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    local_usage::{safe_model_name, LocalEvent},
+    local_usage::{safe_model_name, LocalEvent, Observations},
     statusline::{LocalDirectory, SnapshotError},
 };
 
@@ -32,7 +32,8 @@ const PROVIDER_ID: &str = "antigravity";
 const IDENTITY_KEY: &str = "";
 const LEDGER_SCHEMA: u8 = 1;
 // The parse cache is only a receipt for a committed ledger batch, never source text or paths.
-const RECEIPT: &str = r#"{"schema_version":1}"#;
+// Replay v1 receipts once: surviving copies can date old tombstones without reviving them.
+const RECEIPT: &str = r#"{"schema_version":2}"#;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -138,6 +139,9 @@ struct NativeEvent {
     step: String,
     // A conflict retains its key (but not ambiguous usage), even if one copy later disappears.
     observation: Option<Observation>,
+    // Competing timestamps can straddle midnight or a quota reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    conflict_times: Vec<DateTime<Utc>>,
 }
 
 impl NativeEvent {
@@ -167,6 +171,7 @@ impl NativeEvent {
             session,
             step,
             observation: legacy.observation,
+            conflict_times: Vec::new(),
         })
     }
 
@@ -176,10 +181,22 @@ impl NativeEvent {
             .as_ref()
             .zip(incoming.observation.as_ref())
             .and_then(|(existing, incoming)| existing.merge(incoming));
+        let mut conflict_times = Vec::new();
+        if observation.is_none() {
+            for event in [existing, incoming] {
+                conflict_times.extend_from_slice(&event.conflict_times);
+                if let Some(observation) = &event.observation {
+                    conflict_times.push(observation.timestamp);
+                }
+            }
+            conflict_times.sort_unstable();
+            conflict_times.dedup();
+        }
         Self {
             session: existing.session,
             step: existing.step.clone(),
             observation,
+            conflict_times,
         }
     }
 }
@@ -267,10 +284,8 @@ fn available_at(home: &Path) -> bool {
         && available
 }
 
-pub(super) fn scan_with_status(
-    storage: &Storage,
-) -> Result<(Vec<LocalEvent>, bool), LogCacheError> {
-    scan_at(storage, standard_home().as_deref())
+pub(super) fn scan_with_status(storage: &Storage) -> Result<Observations, LogCacheError> {
+    scan_native(storage, standard_home().as_deref())
 }
 
 #[cfg(test)]
@@ -278,13 +293,21 @@ pub(super) fn scan_home(
     storage: &Storage,
     home: Option<&Path>,
 ) -> Result<Vec<LocalEvent>, LogCacheError> {
-    scan_at(storage, home).map(|(events, _)| events)
+    scan_native(storage, home).map(|scan| scan.native)
 }
 
+#[cfg(test)]
 fn scan_at(
     storage: &Storage,
     home: Option<&Path>,
 ) -> Result<(Vec<LocalEvent>, bool), LogCacheError> {
+    scan_native(storage, home).map(|scan| (scan.native, scan.incomplete))
+}
+
+pub(super) fn scan_native(
+    storage: &Storage,
+    home: Option<&Path>,
+) -> Result<Observations, LogCacheError> {
     let mut partial = home.is_none();
     let root =
         home.and_then(|home| optional(LocalDirectory::open(&home.join(".gemini")), &mut partial));
@@ -349,9 +372,11 @@ fn scan_at(
         |event| &event.step,
         NativeEvent::merge,
     )?;
-    // Only lost observations have no date to scope the uncertainty to. Model
-    // conflicts still carry their counters and timestamp as unattributed usage.
-    partial |= retained.iter().any(|event| event.observation.is_none());
+    // Only a copy of the same step can date a tombstone. Another step in
+    // the same session can be weeks later and is not evidence of recovery.
+    let unlocated_conflict = retained
+        .iter()
+        .any(|event| event.observation.is_none() && event.conflict_times.is_empty());
     let mut unverified = HashSet::new();
     let mut updates = Vec::new();
     if let Some(root) = &root {
@@ -367,25 +392,43 @@ fn scan_at(
                     session: event.session,
                     step: std::mem::take(&mut event.step),
                     observation: Some(observation),
+                    conflict_times: Vec::new(),
                 });
             }
         }
         record_events(storage, &updates)?;
     }
-    let events = retained
-        .into_iter()
-        .chain(updates)
-        .enumerate()
-        .filter_map(|(index, event)| {
-            let observation = event.observation?;
-            let deferred = observation.model_from_generation && unverified.contains(&index);
-            let mut local = observation.into_local()?;
+    let mut events = Vec::with_capacity(retained.len());
+    let mut conflicts = HashSet::new();
+    for (index, event) in retained.into_iter().chain(updates).enumerate() {
+        let Some(observation) = event.observation else {
+            conflicts.extend(event.conflict_times);
+            continue;
+        };
+        let deferred = observation.model_from_generation && unverified.contains(&index);
+        if let Some(mut local) = observation.into_local() {
             // A busy source or a deferred review only affects this projection.
             local.pricing_complete &= !deferred;
-            Some(local)
-        })
-        .collect();
-    Ok((events, partial))
+            events.push(local);
+        }
+    }
+    // As with a pi conflict, an unverified zero marks only its containing
+    // day and windows. It contributes no tokens, price, cache or model row.
+    events.extend(conflicts.into_iter().map(|timestamp| LocalEvent {
+        timestamp,
+        source: "",
+        model: String::new(),
+        tokens: TokenBreakdown::default(),
+        total: 0,
+        cache_usage: None,
+        pricing_complete: false,
+    }));
+    Ok(Observations {
+        native: events,
+        incomplete: partial,
+        unlocated_conflict,
+        ..Default::default()
+    })
 }
 
 fn record_events(storage: &Storage, events: &[NativeEvent]) -> Result<(), LogCacheError> {
@@ -608,6 +651,7 @@ fn parse_jsonl(
                 model_from_generation: false,
                 usage,
             }),
+            conflict_times: Vec::new(),
         });
     }
     Ok(partial)
@@ -835,8 +879,11 @@ mod tests {
         fs::remove_dir_all(home.join(".gemini")).unwrap();
         let assert_merged = |storage: &Storage| {
             let (events, partial) = scan_at(storage, Some(&home)).unwrap();
-            assert!(partial);
-            assert_eq!(events.len(), 2);
+            assert!(!partial);
+            assert_eq!(events.iter().filter(|event| event.total > 0).count(), 2);
+            assert!(events.iter().any(|event| event.total == 0
+                && !event.pricing_complete
+                && event.timestamp == TIME.parse::<DateTime<Utc>>().unwrap()));
             let merged = events.iter().find(|event| event.total == 16).unwrap();
             assert_eq!(merged.source, "Antigravity App");
             assert_eq!(merged.model, "gemini-4-neon");
@@ -890,11 +937,19 @@ mod tests {
         write_transcript(home, "antigravity", SESSION, &line(1, 3, None));
         assert_eq!(scan_home(&storage, Some(home)).unwrap().len(), 1);
         write_transcript(home, "antigravity-cli", SESSION, &line(1, 4, None));
-        assert!(scan_home(&storage, Some(home)).unwrap().is_empty());
+        let check = |storage: &Storage| {
+            let (events, partial) = scan_at(storage, Some(home)).unwrap();
+            assert!(!partial);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].total, 0);
+            assert!(!events[0].pricing_complete);
+            assert!(events[0].model.is_empty() && events[0].cache_usage.is_none());
+        };
+        check(&storage);
         drop(storage);
         fs::remove_file(transcript_path(home, "antigravity-cli", SESSION)).unwrap();
         let storage = Storage::open(&db).unwrap();
-        assert!(scan_home(&storage, Some(home)).unwrap().is_empty());
+        check(&storage);
     }
 
     #[cfg(unix)]
@@ -1047,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_or_truncated_history_is_partial_even_with_other_valid_observations() {
+    fn truncated_history_is_global_but_conflicts_retain_only_their_own_dates() {
         let temp = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(temp.path()).unwrap();
         let home = canonical.as_path();
@@ -1058,13 +1113,213 @@ mod tests {
         assert!(partial);
         assert_eq!(events[0].total, 16);
         write_transcript(home, "antigravity", SESSION, &valid);
-        write_transcript(home, "antigravity-ide", SESSION, &line(1, 4, None));
+        let other_time = "2026-07-03T02:50:00Z";
+        write_transcript(
+            home,
+            "antigravity-ide",
+            SESSION,
+            &line(1, 4, None).replace(TIME, other_time),
+        );
         write_transcript(home, "antigravity-cli", OTHER_SESSION, &line(1, 1, None));
-        let (events, partial) = scan_at(&storage, Some(home)).unwrap();
-        assert!(partial);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].total, 14);
+        let check = || {
+            let (events, partial) = scan_at(&storage, Some(home)).unwrap();
+            assert!(!partial);
+            assert_eq!(events.iter().map(|event| event.total).sum::<u64>(), 14);
+            let mut gaps: Vec<_> = events
+                .iter()
+                .filter(|event| event.total == 0 && !event.pricing_complete)
+                .map(|event| event.timestamp)
+                .collect();
+            gaps.sort_unstable();
+            assert_eq!(
+                gaps,
+                [TIME, other_time].map(|t| t.parse::<DateTime<Utc>>().unwrap())
+            );
+        };
+        check();
         fs::remove_dir_all(home.join(".gemini")).unwrap();
-        assert!(scan_at(&storage, Some(home)).unwrap().1);
+        check();
+    }
+
+    #[test]
+    fn replay_dates_a_legacy_tombstone_without_reinstating_the_surviving_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let db = home.join("ledger.sqlite");
+        let storage = Storage::open(&db).unwrap();
+        let mut lost = cost_event(1, 3);
+        lost.observation = None;
+        let mut later = cost_event(2, 5);
+        let later_at = "2026-07-10T12:00:00Z".parse().unwrap();
+        later.observation.as_mut().unwrap().timestamp = later_at;
+        seed_cost(&storage, &[lost, later]);
+        let (events, partial) = scan_at(&storage, Some(&home)).unwrap();
+        assert!(!partial);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timestamp, later_at);
+        assert!(events[0].pricing_complete && events[0].total == 18);
+
+        write_transcript(&home, "antigravity", SESSION, &line(1, 3, None));
+        let file = File::open(transcript_path(&home, "antigravity", SESSION)).unwrap();
+        let receipt = file_receipt(&file, &(Source::App, SESSION)).unwrap();
+        let stamp = fingerprint(&file).unwrap();
+        storage
+            .save_log_events(
+                PROVIDER_ID,
+                &receipt,
+                stamp.size,
+                stamp.modified_nanos,
+                r#"{"schema_version":1}"#,
+            )
+            .unwrap();
+        drop(file);
+        let check = |storage: &Storage| {
+            let (events, partial) = scan_at(storage, Some(&home)).unwrap();
+            assert!(!partial);
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().any(|e| e.total == 18 && e.pricing_complete));
+            assert!(events.iter().any(|e| e.total == 0
+                && !e.pricing_complete
+                && e.timestamp == TIME.parse::<DateTime<Utc>>().unwrap()));
+        };
+        check(&storage);
+        drop(storage);
+        fs::remove_dir_all(home.join(".gemini")).unwrap();
+        check(&Storage::open(&db).unwrap());
+    }
+
+    #[test]
+    fn orphan_tombstone_cannot_restore_a_revoked_week_or_taint_new_usage_after_reopen() {
+        use super::super::{local_usage::update_usage, mapper::parse_statusline};
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let db = home.join("ledger.sqlite");
+        let storage = Storage::open(&db).unwrap();
+        let pricing = crate::pricing::test_bundled_pricing();
+        let report = |session: &str, week: &str| {
+            let payload = serde_json::json!({
+                "plan_tier":"Pro",
+                "quota":{
+                    "gemini-5h":{"remaining_fraction":0.86,"reset_time":session},
+                    "gemini-weekly":{"remaining_fraction":0.59,"reset_time":week},
+                    "3p-5h":{"remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}
+                }
+            });
+            parse_statusline(&serde_json::to_vec(&payload).unwrap())
+                .unwrap()
+                .1
+        };
+        let prior = "2026-12-07T10:00:00Z".parse().unwrap();
+        let now = "2026-12-09T10:00:00Z";
+        let old = report("2026-12-07T11:00:00Z", "2026-12-07T12:00:00Z");
+        let mut revoked = cost_event(1, 3);
+        let mut observation = revoked.observation.take().unwrap();
+        observation.timestamp = prior;
+        let original = update_usage(
+            &storage,
+            Observations {
+                native: vec![observation.into_local().unwrap()],
+                ..Default::default()
+            },
+            prior,
+            &pricing,
+            &old.windows,
+            old.shared_argon,
+        )
+        .unwrap();
+        assert_eq!(original.weekly_cycle.unwrap().tokens, 16);
+        seed_cost(&storage, &[revoked]);
+        let offline = |storage: &Storage| {
+            let scan = scan_native(storage, Some(&home)).unwrap();
+            assert!(scan.unlocated_conflict && !scan.incomplete);
+            let usage = update_usage(
+                storage,
+                scan,
+                now.parse().unwrap(),
+                &pricing,
+                &[],
+                Default::default(),
+            )
+            .unwrap();
+            assert!(usage.weekly_cycles.is_empty());
+            assert!(usage.last_30_days.is_none());
+        };
+        offline(&storage);
+        drop(storage);
+        offline(&Storage::open(&db).unwrap());
+
+        write_transcript(
+            &home,
+            "antigravity",
+            SESSION,
+            &line(2, 5, Some("gemini-4-neon")).replace(TIME, now),
+        );
+        for _ in 0..2 {
+            let storage = Storage::open(&db).unwrap();
+            let live = report("2026-12-09T11:00:00Z", "2026-12-14T12:00:00Z");
+            let usage = update_usage(
+                &storage,
+                scan_native(&storage, Some(&home)).unwrap(),
+                now.parse().unwrap(),
+                &pricing,
+                &live.windows,
+                live.shared_argon,
+            )
+            .unwrap();
+            assert_eq!(usage.weekly_cycles.len(), 1);
+            let month = usage.last_30_days.unwrap();
+            assert_eq!(month.tokens, 18);
+            assert!(!month.estimate_complete);
+            for period in [usage.today, usage.session_cycle, usage.weekly_cycle] {
+                let period = period.unwrap();
+                assert_eq!(period.tokens, 18);
+                assert!(period.estimate_complete);
+            }
+        }
+
+        // A later import proves some usage in the old week, but not the
+        // whole archived subtotal. A second replay must not upgrade it.
+        write_transcript(
+            &home,
+            "antigravity-ide",
+            OTHER_SESSION,
+            &line(3, 1, Some("gemini-4-neon")).replace(TIME, "2026-12-07T09:00:00Z"),
+        );
+        for _ in 0..2 {
+            let storage = Storage::open(&db).unwrap();
+            let usage = update_usage(
+                &storage,
+                scan_native(&storage, Some(&home)).unwrap(),
+                now.parse().unwrap(),
+                &pricing,
+                &[],
+                Default::default(),
+            )
+            .unwrap();
+            let recovered = &usage.weekly_cycles[0].usage;
+            assert_eq!(recovered.tokens, 14);
+            assert!(!recovered.estimate_complete);
+            assert!(recovered.estimated_cost_usd.is_some());
+            assert!(recovered.estimated_limit_usd.is_none());
+            let month = usage.last_30_days.unwrap();
+            assert_eq!(month.tokens, 32);
+            assert!(month.estimated_cost_usd.is_some());
+            assert!(!month.estimate_complete);
+            assert!(usage.today.unwrap().estimate_complete);
+            assert!(usage.daily.iter().all(|day| day.estimate_complete));
+        }
+        let storage = Storage::open(&db).unwrap();
+        let later = update_usage(
+            &storage,
+            scan_native(&storage, Some(&home)).unwrap(),
+            "2027-01-06T10:00:00Z".parse().unwrap(),
+            &pricing,
+            &[],
+            Default::default(),
+        )
+        .unwrap();
+        let month = later.last_30_days.unwrap();
+        assert_eq!(month.tokens, 18);
+        assert!(month.estimate_complete);
     }
 }

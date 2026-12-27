@@ -94,6 +94,7 @@ struct CycleBucket {
     subscription: Option<SubscriptionSubtotal>,
     observed_tokens: u64,
     recovered_tokens: u64,
+    recovered_balances: Vec<u64>,
     recovery: Option<CycleRecovery>,
     accumulator: DailyUsageAccumulator,
     model_usage: HashMap<String, CycleModelUsage>,
@@ -421,6 +422,7 @@ fn build_cycle_buckets(
             subscription: None,
             observed_tokens: 0,
             recovered_tokens: 0,
+            recovered_balances: Vec::new(),
             recovery: None,
             accumulator: DailyUsageAccumulator::default(),
             model_usage: HashMap::new(),
@@ -490,6 +492,7 @@ fn restore_cycle_buckets(
                 subscription: None,
                 observed_tokens: 0,
                 recovered_tokens: 0,
+                recovered_balances: vec![0; record.recovery.merged_balances.len()],
                 recovery: Some(corrected_recovery(record)),
                 accumulator: DailyUsageAccumulator::default(),
                 model_usage: HashMap::new(),
@@ -638,12 +641,19 @@ fn add_cycle_event(
         entry.cost_complete = false;
     }
     bucket.observed_tokens = bucket.observed_tokens.saturating_add(tokens);
-    if bucket
-        .recovery
-        .as_ref()
-        .is_some_and(|recovery| timestamp <= recovery.covered_until)
-    {
-        bucket.recovered_tokens = bucket.recovered_tokens.saturating_add(tokens);
+    if let Some(recovery) = &bucket.recovery {
+        if timestamp <= recovery.covered_until {
+            bucket.recovered_tokens = bucket.recovered_tokens.saturating_add(tokens);
+        }
+        for (span, recovered) in recovery
+            .merged_balances
+            .iter()
+            .zip(&mut bucket.recovered_balances)
+        {
+            if span.started_at <= timestamp && timestamp <= span.covered_until {
+                *recovered = recovered.saturating_add(tokens);
+            }
+        }
     }
     let date = timestamp.with_timezone(&Local).date_naive();
     if let Some(cost) = cost {
@@ -696,11 +706,19 @@ fn build_history(
                 boundary_conflict: false,
                 uncertain_until: None,
                 baseline_excludes_omp_image_usage: true,
+                merged_balances: Vec::new(),
             });
             let missing_tokens = if had_snapshot {
-                recovery
+                let missing = recovery
                     .baseline_tokens
-                    .saturating_sub(bucket.recovered_tokens)
+                    .saturating_sub(bucket.recovered_tokens);
+                recovery
+                    .merged_balances
+                    .iter()
+                    .zip(bucket.recovered_balances)
+                    .fold(missing, |sum, (span, recovered)| {
+                        sum.saturating_add(span.tokens.saturating_sub(recovered))
+                    })
             } else {
                 0
             };
@@ -970,32 +988,39 @@ fn home_directory() -> PathBuf {
 
 #[cfg(test)]
 fn discover_session_files(homes: &[PathBuf]) -> Vec<PathBuf> {
-    discover_rollouts(homes).0
+    discover_rollouts(homes)
+        .0
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
-fn discover_rollouts(homes: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+fn discover_rollouts(homes: &[PathBuf]) -> (Vec<(PathBuf, bool)>, bool) {
     let mut complete = !homes.is_empty();
     let mut output = Vec::new();
     let mut seen_directories = HashSet::new();
     for home in homes {
-        let sources = [home.join("sessions"), home.join("archived_sessions")]
-            .into_iter()
-            .filter(|path| match fs::metadata(path) {
-                Ok(metadata) if metadata.is_dir() => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                _ => {
-                    complete = false;
-                    false
-                }
-            })
-            .collect::<Vec<_>>();
+        let sources = [
+            (home.join("sessions"), false),
+            (home.join("archived_sessions"), true),
+        ]
+        .into_iter()
+        .filter(|(path, _)| match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => {
+                complete = false;
+                false
+            }
+        })
+        .collect::<Vec<_>>();
         let sources = if sources.is_empty() {
-            vec![home.clone()]
+            vec![(home.clone(), false)]
         } else {
             sources
         };
         let mut seen_relative = HashSet::new();
-        for source in sources {
+        for (source, archived) in sources {
             let Ok(source) = fs::canonicalize(source) else {
                 complete = false;
                 continue;
@@ -1027,7 +1052,7 @@ fn discover_rollouts(homes: &[PathBuf]) -> (Vec<PathBuf>, bool) {
             for path in source_files {
                 let relative = path.strip_prefix(&source).unwrap_or(&path).to_path_buf();
                 if seen_relative.insert(relative) {
-                    output.push(path);
+                    output.push((path, archived));
                 } else {
                     // Keep the active copy, but cannot attest that both agree.
                     complete = false;
@@ -3655,6 +3680,7 @@ mod speed_and_cycle_regressions {
                             boundary_conflict: false,
                             uncertain_until: None,
                             baseline_excludes_omp_image_usage: false,
+                            merged_balances: Vec::new(),
                         },
                     }],
                 )
@@ -3734,6 +3760,7 @@ mod speed_and_cycle_regressions {
                 boundary_conflict: false,
                 uncertain_until: None,
                 baseline_excludes_omp_image_usage: false,
+                merged_balances: Vec::new(),
             },
         };
         for recovered in [false, true] {
@@ -3887,6 +3914,7 @@ mod persistent_cycle_recovery_regressions {
                 boundary_conflict: false,
                 uncertain_until: None,
                 baseline_excludes_omp_image_usage: false,
+                merged_balances: Vec::new(),
             },
         }
     }

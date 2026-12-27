@@ -122,6 +122,7 @@ struct OpenTurn {
     serial: usize,
     previous: Option<usize>,
     start: i64,
+    authored_ms: Option<i64>,
     last: i64,
     verified: bool,
     codex: bool,
@@ -259,6 +260,7 @@ struct Match {
 
 #[derive(Default)]
 pub(crate) struct JournalActivity {
+    omp: bool,
     // A duplicate id is not a unique parent, even if both rows have the
     // same provider. Legacy rows without parent fields use the linear hint.
     branches: HashMap<String, Option<Branch>>,
@@ -272,6 +274,17 @@ pub(crate) struct JournalActivity {
 }
 
 impl JournalActivity {
+    pub(super) fn omp() -> Self {
+        Self {
+            omp: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn closed_start(&self) -> Option<i64> {
+        self.closed.first().map(|turn| turn.start)
+    }
+
     pub(crate) fn invalid(&mut self) {
         self.incomplete = true;
     }
@@ -363,6 +376,7 @@ impl JournalActivity {
             serial: self.next_turn,
             previous,
             start,
+            authored_ms: if self.omp && user { times.start } else { None },
             last: start,
             verified: times.verified && keys.is_ok(),
             codex: provider == Some(true),
@@ -383,6 +397,7 @@ impl JournalActivity {
         auxiliary: bool,
         times: &Times,
         streaming: bool,
+        metered_completion: bool,
         parent: Option<Branch>,
     ) -> Option<Match> {
         let mut found = None;
@@ -473,9 +488,24 @@ impl JournalActivity {
             }
         }
         let earliest = if plan.linked { plan.start } else { turn.start };
-        if times.start.is_some_and(|ms| ms < earliest) {
-            self.invalid();
-            return None;
+        if let Some(early) = times.start.filter(|&ms| ms < earliest) {
+            // OMP can dispatch a request before its user row is flushed.
+            // Both inner clocks and both write clocks must be ordered on
+            // one proven branch. Never use a clock tolerance or adjacency.
+            if !metered_completion
+                || !plan.linked
+                || !turn.on_branch(ancestor)
+                || turn.stream.is_some()
+                || !plan.ancestors.is_empty()
+                || turn.authored_ms.is_none_or(|at| at > early)
+                || self.pending.iter().any(|other| {
+                    other.previous == Some(turn.serial) || turn.previous == Some(other.serial)
+                })
+            {
+                self.invalid();
+                return None;
+            }
+            plan.start = early;
         }
         Some(plan)
     }
@@ -592,7 +622,7 @@ impl JournalActivity {
                     if ambiguous {
                         self.invalid();
                     } else if let Some(plan) =
-                        self.matching(&keys, auxiliary, &times, false, parent)
+                        self.matching(&keys, auxiliary, &times, false, false, parent)
                     {
                         if self.pending[plan.index].codex
                             || plan.ancestors.iter().any(|&i| self.pending[i].codex)
@@ -631,7 +661,16 @@ impl JournalActivity {
         self.incomplete |= !certain;
         let keys = keys.unwrap_or_default();
         let matched = if certain {
-            self.matching(&keys, auxiliary, &times, streaming, parent)
+            let metered_completion =
+                !missing && matches!(reason, Some("stop" | "length" | "toolUse"));
+            self.matching(
+                &keys,
+                auxiliary,
+                &times,
+                streaming,
+                metered_completion,
+                parent,
+            )
         } else {
             None
         };
@@ -648,6 +687,7 @@ impl JournalActivity {
                     serial: self.next_turn,
                     previous: parent.and_then(|branch| branch.turn),
                     start: start.unwrap_or(end),
+                    authored_ms: None,
                     last: end,
                     verified: certain,
                     auxiliary,

@@ -60,14 +60,21 @@ impl Owner {
     }
 }
 
+struct OpenTurn {
+    since: i64,
+    digest: Option<String>,
+    last_claim: Option<i64>,
+}
+
 pub(super) struct Capture<'a> {
     expected: Option<&'a str>,
     session: Owner,
     turn: Owner,
     session_id: Option<String>,
-    open: HashMap<String, (i64, Option<String>)>,
+    open: HashMap<String, OpenTurn>,
     anonymous_times: HashSet<DateTime<Utc>>,
     attributable: bool,
+    saw_owner: bool,
     claims: Claims,
     evidence: Evidence,
 }
@@ -82,6 +89,7 @@ impl<'a> Capture<'a> {
             open: HashMap::new(),
             anonymous_times: HashSet::new(),
             attributable: false,
+            saw_owner: false,
             claims: Claims::default(),
             evidence: Evidence {
                 complete: expected.is_some(),
@@ -106,7 +114,7 @@ impl<'a> Capture<'a> {
             self.incomplete();
             self.evidence
                 .activity
-                .extend(self.open.drain().map(|(_, (since, _))| (since, i64::MAX)));
+                .extend(self.open.drain().map(|(_, turn)| (turn.since, i64::MAX)));
         }
         self.session_id = session.map(str::to_owned);
         self.session = Owner::Unknown
@@ -152,20 +160,26 @@ impl<'a> Capture<'a> {
             .or_else(|| object["turn_id"].as_str())
             .filter(|id| !id.trim().is_empty());
         let active = match explicit {
-            Some(id) => self.open.get(id),
-            None if self.open.len() == 1 => self.open.values().next(),
+            Some(id) => self.open.get_mut(id),
+            None if self.open.len() == 1 => self.open.values_mut().next(),
             None => None,
         };
-        let turn = active.and_then(|(_, digest)| digest.clone()).or_else(|| {
-            let session = self.session_id.as_deref()?;
-            Some(
-                usage_event_key(&("codex-turn", session, explicit?))
-                    .expect("string identifiers are serializable"),
-            )
-        });
+        let turn = active
+            .as_deref()
+            .and_then(|open| open.digest.clone())
+            .or_else(|| {
+                let session = self.session_id.as_deref()?;
+                Some(
+                    usage_event_key(&("codex-turn", session, explicit?))
+                        .expect("string identifiers are serializable"),
+                )
+            });
         let started = active
-            .filter(|(since, digest)| *since <= at && digest.is_some())
-            .map(|(since, _)| *since);
+            .filter(|open| open.since <= at && open.digest.is_some())
+            .map(|open| {
+                open.last_claim = Some(open.last_claim.map_or(at, |last| last.max(at)));
+                open.since
+            });
         self.claims.records.push(Claim {
             key: key.clone(),
             proof: Proof {
@@ -262,7 +276,7 @@ impl<'a> Capture<'a> {
                 .check(&limits["primary"], self.expected)
                 .check(&limits["secondary"], self.expected);
         }
-        if owner != Owner::Matching {
+        if owner == Owner::Foreign || (owner == Owner::Unknown && self.session_id.is_none()) {
             self.incomplete();
         }
         if owner == Owner::Foreign {
@@ -282,6 +296,14 @@ impl<'a> Capture<'a> {
         };
         self.attributable = owner == Owner::Matching;
         let at = timestamp.timestamp_millis();
+        self.saw_owner |= self.attributable;
+        if !self.attributable {
+            // Include rate-only rows too: the last paid request need not
+            // be the last time at which the account was unknown.
+            let span = self.claims.unattributed.get_or_insert((at, at));
+            span.0 = span.0.min(at);
+            span.1 = span.1.max(at);
+        }
         if start || end {
             let id = payload["turn_id"].as_str().unwrap_or_default();
             if start {
@@ -298,9 +320,12 @@ impl<'a> Capture<'a> {
                     },
                     None => at,
                 };
+                if let Some((first, _)) = &mut self.claims.unattributed {
+                    *first = (*first).min(since);
+                }
                 if let Some(previous) = self.open.get_mut(id) {
-                    previous.0 = previous.0.min(since);
-                    previous.1 = None;
+                    previous.since = previous.since.min(since);
+                    previous.digest = None;
                     self.incomplete();
                 } else {
                     let digest = self
@@ -311,10 +336,17 @@ impl<'a> Capture<'a> {
                             usage_event_key(&("codex-turn", session, id))
                                 .expect("string identifiers are serializable")
                         });
-                    self.open.insert(id.to_owned(), (since, digest));
+                    self.open.insert(
+                        id.to_owned(),
+                        OpenTurn {
+                            since,
+                            digest,
+                            last_claim: None,
+                        },
+                    );
                 }
-            } else if self.open.get(id).is_some_and(|(since, _)| *since <= at) {
-                let (since, digest) = self.open.remove(id).expect("turn was open");
+            } else if self.open.get(id).is_some_and(|turn| turn.since <= at) {
+                let OpenTurn { since, digest, .. } = self.open.remove(id).expect("turn was open");
                 self.evidence.activity.push((since, at));
                 if let Some(digest) = digest.filter(|_| owner == Owner::Matching) {
                     self.evidence.links.push((since, at, digest));
@@ -353,10 +385,30 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn finish(mut self) -> (Evidence, Claims) {
-        for (since, digest) in self.open.into_values() {
+        if let Some((first, mut last)) = self.claims.unattributed.take() {
+            // Only a fully parsed, consistently unbound session is localizable.
+            // Keep the parser verdict negative: an archive can bound this loss,
+            // never supply account ownership or a completion credential.
+            if self.evidence.complete && !self.saw_owner && first > 0 {
+                if !self.open.is_empty() {
+                    last = last.saturating_add(STALE_OPEN_MS);
+                }
+                self.claims.unattributed = Some((first, last));
+            }
+            self.incomplete();
+        }
+        for OpenTurn {
+            since,
+            digest,
+            last_claim,
+        } in self.open.into_values()
+        {
             self.evidence.activity.push((since, i64::MAX));
             if let Some(digest) = digest {
                 self.evidence.links.push((since, i64::MAX, digest));
+                if let Some(last) = last_claim {
+                    self.claims.open_activity.push((since, last));
+                }
             }
         }
         (self.evidence, self.claims)
@@ -392,9 +444,9 @@ fn weekly_point(window: &Value, at_ms: i64) -> Option<Point> {
     })
 }
 
-// Replay v12 receipts with context retransmissions and unseeded fork
-// prefixes distinguished from paid requests. Missing files keep closed proofs.
-const BLOCK_VERSION: u8 = 10;
+// v11 bounds unowned archives and tracks activity within still-open turns.
+// Closed complete v10 receipts contain all the evidence they need.
+const BLOCK_VERSION: u8 = 11;
 const DAY_MS: i64 = 86_400_000;
 const GUARD_MS: i64 = 600_000;
 const OPEN_DAY: i64 = i64::MAX / DAY_MS;
@@ -433,6 +485,8 @@ struct Checkpoint {
     blocks_version: u8,
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    unattributed_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     file_proof: Option<String>,
     #[serde(default)]
     pending: bool,
@@ -440,6 +494,12 @@ struct Checkpoint {
     // outage from an incomplete receipt, so it cannot attest to settlement.
     #[serde(default)]
     settled: bool,
+}
+
+impl Checkpoint {
+    fn covers(&self, before: i64) -> bool {
+        self.complete || self.unattributed_until_ms.is_some_and(|end| end < before)
+    }
 }
 
 #[derive(Deserialize)]
@@ -452,6 +512,8 @@ struct UnsplitCheckpoint {
 
 #[derive(Default)]
 pub(super) struct Claims {
+    open_activity: Vec<(i64, i64)>,
+    unattributed: Option<(i64, i64)>,
     records: Vec<Claim>,
     replays: Vec<(i64, String)>,
     corrections: Vec<(usize, Option<DateTime<Utc>>)>,
@@ -509,6 +571,8 @@ impl Proof {
 
 #[derive(Default, Serialize, Deserialize, PartialEq)]
 struct Day {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    open_activity: Vec<(i64, i64)>,
     points: Vec<Point>,
     activity: Vec<(i64, i64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -547,6 +611,7 @@ impl Day {
         let prefix = |json: &str| {
             let mut day: Day = serde_json::from_str(json)?;
             day.activity.retain(|&(start, _)| start <= through);
+            day.open_activity.retain(|&(start, _)| start <= through);
             day.links.retain(|(start, _, _)| *start <= through);
             day.conflicts.retain(|&(start, _)| start <= through);
             day.claims.retain(|claim| claim.proof.span().0 <= through);
@@ -580,6 +645,7 @@ struct Scan<'a> {
     identity: &'a str,
     expected: Option<&'a str>,
     stamp: String,
+    historical_before: i64,
     evidence: Evidence,
     lost_rollout: bool,
 }
@@ -651,6 +717,8 @@ impl Scan<'_> {
         if let Some(pending) = days.get_mut(&OPEN_DAY) {
             // Open turns are collected from a map, not in log order.
             pending.activity.sort_unstable();
+            pending.open_activity = claims.open_activity;
+            pending.open_activity.sort_unstable();
             pending.links.sort_unstable();
         }
         let (fingerprint, file_proof) = match source {
@@ -662,6 +730,7 @@ impl Scan<'_> {
             identity_hash: self.stamp.clone(),
             blocks_version: BLOCK_VERSION,
             complete: evidence.complete,
+            unattributed_until_ms: claims.unattributed.map(|(_, end)| end),
             file_proof,
             pending: days.contains_key(&OPEN_DAY),
             settled: false,
@@ -687,11 +756,11 @@ impl Scan<'_> {
             }
             Ok(())
         })?;
-        self.evidence.complete &= receipt.complete;
+        self.evidence.complete &= receipt.covers(self.historical_before);
         Ok(())
     }
 
-    fn ingest(&mut self, path: &Path) -> Result<bool, LogCacheError> {
+    fn ingest(&mut self, path: &Path, archived: bool) -> Result<bool, LogCacheError> {
         let Ok(file) = File::open(path) else {
             return Ok(false);
         };
@@ -712,7 +781,9 @@ impl Scan<'_> {
             .filter(|hit| {
                 hit.schema_version == LOG_CACHE_SCHEMA_VERSION
                     && hit.identity_hash == self.stamp
-                    && hit.blocks_version == BLOCK_VERSION
+                    && (hit.blocks_version == BLOCK_VERSION
+                        || (hit.blocks_version == 10 && hit.complete && !hit.pending))
+                    && (archived || hit.unattributed_until_ms.is_none())
                     && proof.is_some()
                     && hit.file_proof == proof
                     && !hit.settled
@@ -721,7 +792,7 @@ impl Scan<'_> {
             if !revision.current(&file, path) {
                 return Ok(false);
             }
-            self.evidence.complete &= hit.complete;
+            self.evidence.complete &= hit.covers(self.historical_before);
             return Ok(true);
         }
         let packed = path.extension().is_some_and(|ext| ext == "zst");
@@ -747,7 +818,14 @@ impl Scan<'_> {
             claims = Claims::default();
             evidence.conflicts.clear();
         }
-        evidence.complete &= events.iter().all(|event| event.source_id.is_some());
+        let keyed = events.iter().all(|event| event.source_id.is_some());
+        evidence.complete &= keyed;
+        if !archived || !keyed {
+            claims.unattributed = None;
+        }
+        if let Some(span) = claims.unattributed {
+            evidence.conflicts.push(span);
+        }
         // A crash may leave journaled facts without a checkpoint, never the
         // reverse. Retrying uses the same durable keys and original log times.
         self.storage
@@ -763,8 +841,12 @@ impl Scan<'_> {
         Ok(revision.current(&file, path))
     }
 
-    fn recover(&mut self, paths: &[PathBuf], discovered: bool) -> Result<(), LogCacheError> {
-        let current = paths.iter().map(PathBuf::as_path).collect();
+    fn recover(
+        &mut self,
+        paths: &[(PathBuf, bool)],
+        discovered: bool,
+    ) -> Result<(), LogCacheError> {
+        let current = paths.iter().map(|(path, _)| path.as_path()).collect();
         let (legacy_owner, rows) =
             self.storage
                 .guarded_log_recovery(PROVIDER, self.identity, PROVIDER, &current)?;
@@ -862,11 +944,18 @@ pub(super) fn scan(
     let expected = expected_account_id
         .map(str::trim)
         .filter(|id| !id.is_empty() && !identity.is_empty());
+    // Neither the rolling replay nor any possible current weekly window
+    // (including the pre-guard) may overlap an unowned archive.
+    let week_start = now.timestamp_millis() - WEEK_MINUTES * 60_000;
+    let historical_before = replay_from
+        .map_or(week_start, |cut| cut.timestamp_millis().min(week_start))
+        .saturating_sub(GUARD_MS);
     let mut scan = Scan {
         lost_rollout: false,
         storage,
         identity,
         expected,
+        historical_before,
         stamp: usage_event_key(&(identity, expected))?,
         evidence: Evidence {
             complete: discovered && expected.is_some(),
@@ -874,8 +963,8 @@ pub(super) fn scan(
         },
     };
     scan.recover(&paths, discovered)?;
-    for path in &paths {
-        if scan.ingest(path)? {
+    for (path, archived) in &paths {
+        if scan.ingest(path, *archived)? {
             crate::logging::local_usage_file_recovered(PROVIDER, path);
         } else {
             scan.evidence.complete = false;
@@ -903,6 +992,7 @@ pub(super) fn scan(
     });
     let (mut events, actual): (Vec<TokenEvent>, _) = storage.codex_replay(identity, requested)?;
     let since = actual.map_or(i64::MIN, |t| t.timestamp_millis().saturating_sub(GUARD_MS));
+    let stale_before = now.timestamp_millis().saturating_sub(STALE_OPEN_MS);
     if actual.is_some() {
         events.retain(|event| event.timestamp.timestamp_millis() >= since);
         scan.evidence.complete &= prior.is_some_and(|verified| verified >= since);
@@ -918,6 +1008,11 @@ pub(super) fn scan(
         scan.evidence
             .activity
             .extend(block.activity.into_iter().filter(|&(_, end)| end >= since));
+        for (start, last) in block.open_activity {
+            if start < stale_before && last >= stale_before {
+                scan.evidence.active_open.insert(start);
+            }
+        }
         scan.evidence
             .links
             .extend(block.links.into_iter().filter(|(_, end, _)| *end >= since));
@@ -968,7 +1063,6 @@ pub(super) fn scan(
     // Unknown live sources already failed the scan. A durable keyed fact
     // with no proof is never a match: veto its actual time even after it
     // ages out of the window in which it might be an in-flight write.
-    let stale_before = now.timestamp_millis().saturating_sub(STALE_OPEN_MS);
     let mut verified = i64::MAX;
     for event in &mut events {
         let at = event.timestamp.timestamp_millis();

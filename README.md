@@ -24,7 +24,7 @@
 
 **当前源码**：启用 [Antigravity](docs/providers/antigravity.md) 后，默认从本机标准 `.gemini` 目录和明确标记为 `google-antigravity` 的 pi 记录提取计量数据。Gemini 5 小时／周额度用本机 API 正价和服务器报告的已用比例估算，不是云端账号余额。额度仍优先使用 statusline，必要时整份切换到官方 CLI `/usage`，不直接读取登录凭据，不调用 OAuth 或私有 RPC。
 
-OMP 的 GPT-6.3 Astra 辅助请求只在原始记录能证明标准档时恢复计价。Codex 的 **Credit Limit** 单列工作区个人已用量与上限，不计入周估算、额外余额或重置次数。另支持 [Z.ai 中国区](docs/providers/zai.md) 和 [OpenCode 双格式本地历史](docs/providers/opencode.md)。
+OMP 的 GPT-6.3 Astra 辅助请求只在原始记录能证明档位时恢复计价；已核实的 OMP 19.8.2／19.8.4 费用明细与高级请求计数可共同证明 Standard 或 Fast。Codex 的 **Credit Limit** 单列工作区个人已用量与上限，不计入周估算、额外余额或重置次数。另支持 [Z.ai 中国区](docs/providers/zai.md) 和 [OpenCode 双格式本地历史](docs/providers/opencode.md)。
 
 **0.5.17 OMP 生图统计修复**：通过 `openai-codex` 发起的 OMP 生图请求不再计入文本 Tokens、请求数、费用或周额度估算。更新后刷新 Codex 即可重算；旧周期只扣除有明确 OMP 生图归属的部分，缺失的文本用量不会被抵销。详见[发布记录](docs/releasing.md)。
 
@@ -125,7 +125,7 @@ An independent desktop usage dashboard based on [OpenQuota](https://github.com/d
 
 **Current source:** When [Antigravity](docs/providers/antigravity.md) is enabled, local metering is on by default. It uses standard `.gemini` locations and pi records explicitly marked `google-antigravity`. Gemini five-hour and weekly estimates use local API list prices and the server-reported share used, not a cloud account balance. Quotas still come from statusline first, with whole-report fallback to official CLI `/usage`. No direct credential reads, OAuth calls or private RPCs are used for Antigravity.
 
-OMP GPT-6.3 Astra auxiliary calls recover Standard pricing only from affirmative original evidence. Codex **Credit Limit** shows personal workspace usage and cap separately from weekly estimates, extra balance and reset credits. See also [Z.ai China](docs/providers/zai.md) and [OpenCode local history](docs/providers/opencode.md).
+OMP GPT-6.3 Astra auxiliary calls require affirmative original speed evidence. For OMP 19.8.2 and 19.8.4, matching cost buckets and premium request counts can establish Standard or Fast. Codex **Credit Limit** shows personal workspace usage and cap separately from weekly estimates, extra balance and reset credits. See also [Z.ai China](docs/providers/zai.md) and [OpenCode local history](docs/providers/opencode.md).
 
 **0.5.17 OMP image usage fix:** OMP image-generation requests made through `openai-codex` no longer count toward text tokens, requests, costs, or weekly allowance estimates. Refresh Codex after updating. Older cycles remove only attributable OMP image usage, without masking missing text usage. See [release notes](docs/releasing.md).
 

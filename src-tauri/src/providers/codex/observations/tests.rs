@@ -599,6 +599,88 @@ fn a_later_auxiliary_exhaustion_never_projects_the_previous_server_fraction() {
 }
 
 #[test]
+fn a_single_unchanged_echo_needs_an_independent_zero_and_a_timely_return() {
+    let next = |t, p| Point {
+        reset_ms: RESET + 900_000,
+        ..sample(t, p)
+    };
+    for (echo, corroborated, returned, accepted) in [
+        (sample(1248, 76.), true, 1562, true),
+        (sample(1248, 77.), true, 1562, false),
+        (sample(1248, 76.), false, 1562, false),
+        (sample(1248, 76.), true, 1580, false),
+        (sample(1501, 76.), true, 1562, false),
+    ] {
+        let db = db();
+        let mut logs = empty();
+        run(&db, sample(0, 0.), &logs);
+        run(&db, sample(620, 76.), &logs);
+        if corroborated {
+            logs.points.push(next(911, 0.));
+        }
+        run(&db, next(934, 0.), &logs);
+        // Establish the new generation even for the no-independent-log control.
+        run(&db, next(949, 0.), &logs);
+        assert_eq!(run(&db, echo, &logs).current_reset, None);
+        let t = run(&db, next(returned, 21.), &logs);
+        assert_eq!(t.current_reset, Some(RESET + 900_000));
+        assert_eq!(t.estimates[&RESET].cutoff, sample(620, 76.).at_ms);
+        for estimate in t.estimates.values() {
+            assert_eq!(estimate.reason == Some("conflict"), !accepted);
+        }
+        if accepted {
+            assert!(t.estimates[&(RESET + 900_000)].reference);
+            run(&db, sample(1570, 76.), &logs);
+            let repeated = run(&db, next(1600, 21.), &logs);
+            assert!(repeated
+                .estimates
+                .values()
+                .all(|s| s.reason == Some("conflict")));
+        }
+    }
+}
+
+#[test]
+fn idle_deadlines_do_not_dispute_exhaustion_or_replace_a_fixed_zero() {
+    let db = db();
+    let mut omp = empty();
+    let poll = |live: Point, omp: &Evidence| {
+        observe(
+            &db,
+            "one",
+            Scan {
+                now: live.at_ms,
+                live: &[live],
+                codex: &empty(),
+                omp,
+                pi: &empty(),
+            },
+        )
+        .unwrap()
+    };
+    poll(sample(0, 0.), &omp);
+    poll(sample(60, 100.), &omp);
+    let zero = |start: i64, at| Point {
+        reset_ms: RESET + start * 1000,
+        ..sample(at, 0.)
+    };
+    for (at, offset) in [(360, 0), (672, 4), (987, 15)] {
+        if offset > 0 {
+            omp.points.push(zero(at - offset, at - offset));
+        }
+        let t = poll(zero(at, at), &omp);
+        assert_eq!(t.anchors.len(), 1);
+        assert_ne!(t.estimates[&RESET].reason, Some("conflict"));
+        assert_eq!(t.estimates[&RESET].cutoff, sample(60, 100.).at_ms);
+    }
+    omp.points.push(zero(1200, 1200));
+    let fixed = poll(zero(1201, 1290), &omp);
+    assert_eq!(fixed.anchors.len(), 2);
+    assert_eq!(fixed.current_reset, Some(RESET + 1_201_000));
+    assert_eq!(fixed.anchors[1].used_percent, 0.);
+}
+
+#[test]
 fn returned_generation_after_banked_reset_is_not_a_new_endpoint_even_after_reopen() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("journal.db");

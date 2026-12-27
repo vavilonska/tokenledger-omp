@@ -66,6 +66,9 @@ pub(super) struct Observations {
     pub(super) native: Vec<LocalEvent>,
     pub(super) pi: Vec<PiObservation>,
     pub(super) incomplete: bool,
+    // No timestamp survives for the disputed step. This challenges an
+    // unsupported archive, not independent observations in the same session.
+    pub(super) unlocated_conflict: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -408,13 +411,11 @@ pub(super) fn apply_quota(period: &mut UsagePeriod, percent: Option<f64>) {
 }
 
 pub(super) fn collect(storage: &Storage) -> Result<Observations, log_usage::LogCacheError> {
-    let (native, incomplete) = native_usage::scan_with_status(storage)?;
-    let (pi, pi_incomplete) = pi_usage::antigravity_events(storage)?;
-    Ok(Observations {
-        native,
-        pi,
-        incomplete: incomplete || pi_incomplete,
-    })
+    let mut events = native_usage::scan_with_status(storage)?;
+    let (pi, incomplete) = pi_usage::antigravity_events(storage)?;
+    events.pi = pi;
+    events.incomplete |= incomplete;
+    Ok(events)
 }
 
 fn same_subtotal(saved: Option<f64>, current: Option<f64>) -> bool {
@@ -514,6 +515,7 @@ pub(super) fn update_usage(
     };
     restore_weekly_argon(storage, &mut weeks, &stored, current_argon, now)?;
     let incomplete = events.incomplete;
+    let unlocated_conflict = events.unlocated_conflict;
     let mut usage = aggregate(
         events,
         now,
@@ -537,9 +539,37 @@ pub(super) fn update_usage(
                 return None;
             }
             let live = current_percent.filter(|_| cycle.ended_at.is_none());
+            // A legacy tombstone without a surviving copy cannot be dated.
+            // Only a shortfall against the same archived window is evidence of
+            // missing usage. Keep that baseline across replays, not its charges.
+            let prior_tokens = saved
+                .filter(|record| {
+                    unlocated_conflict
+                        && week.end()
+                            == record
+                                .cycle
+                                .ended_at
+                                .unwrap_or(record.cycle.scheduled_reset_at)
+                })
+                .map_or(0, |record| {
+                    record
+                        .recovery
+                        .baseline_tokens
+                        .max(record.cycle.usage.tokens)
+                });
+            if cycle.usage.tokens < prior_tokens {
+                cycle.usage.estimate_complete = false;
+                // The entire observed span is inside this calendar range.
+                // Do not invent a specific affected day or five-hour window.
+                if cycle.started_at.with_timezone(&Local).date_naive() >= first_usage_date(now) {
+                    if let Some(month) = &mut usage.last_30_days {
+                        month.estimate_complete = false;
+                    }
+                }
+            }
             if let Some(record) = saved.filter(|record| {
                 cycle.usage.tokens == 0
-                    && incomplete
+                    && (incomplete || !cycle.usage.estimate_complete)
                     && (week.end()
                         == record
                             .cycle
@@ -585,6 +615,7 @@ pub(super) fn update_usage(
                     cycle.model_usage.clone_from(&record.cycle.model_usage);
                 }
             }
+            let baseline_tokens = cycle.usage.tokens.max(prior_tokens);
             let percent = live.or_else(|| saved_quota_percent(saved?, cycle, week));
             apply_quota(&mut cycle.usage, percent);
             // Only a fresh quota report moves this cutoff, even if the rounded
@@ -600,6 +631,7 @@ pub(super) fn update_usage(
             saved
                 .is_none_or(|record| {
                     record.cycle != *cycle
+                        || record.recovery.baseline_tokens != baseline_tokens
                         || record.recovery.covered_until != covered_until
                         || record.recovery.cutoff_is_quota_observation
                             != cutoff_is_quota_observation
@@ -608,7 +640,8 @@ pub(super) fn update_usage(
                 .then(|| StoredResetCycle {
                     cycle: cycle.clone(),
                     recovery: CycleRecovery {
-                        baseline_tokens: cycle.usage.tokens,
+                        baseline_tokens,
+                        merged_balances: Vec::new(),
                         covered_until,
                         cutoff_is_quota_observation,
                         boundary_conflict: false,
@@ -853,6 +886,13 @@ impl Observations {
     }
 }
 
+fn first_usage_date(now: DateTime<Utc>) -> NaiveDate {
+    now.with_timezone(&Local)
+        .date_naive()
+        .checked_sub_days(chrono::Days::new(29))
+        .unwrap_or(NaiveDate::MIN)
+}
+
 fn aggregate(
     mut events: Observations,
     now: DateTime<Utc>,
@@ -865,11 +905,7 @@ fn aggregate(
     let mut week_usage: Vec<_> = (0..weeks.len()).map(|_| WeekUsage::default()).collect();
     let mut daily = DailyUsageAccumulator::default();
     let mut session_usage = DailyUsageAccumulator::default();
-    let oldest_date = now
-        .with_timezone(&Local)
-        .date_naive()
-        .checked_sub_days(chrono::Days::new(29))
-        .unwrap_or(NaiveDate::MIN);
+    let oldest_date = first_usage_date(now);
     let (native_hits, pi_hits) = events.overlaps(now, pricing);
     let native = events
         .native
@@ -918,6 +954,12 @@ fn aggregate(
         if date < oldest_date && !session_hit && week.is_none() {
             continue;
         }
+        // A gap or a possible copy past the last receipt also prevents
+        // extrapolating a closed week's subtotal from that stale percentage.
+        if let Some(index) = week {
+            let latest = &mut weeks[index].latest_usage_at;
+            *latest = (*latest).max(Some(usage.timestamp));
+        }
         // Record both sides of unresolved overlaps, including a copy on the other
         // side of midnight or a reset, and zero totals with conflicting evidence.
         if uncertain || events.incomplete || usage.total == 0 || unattributed {
@@ -965,8 +1007,6 @@ fn aggregate(
             {
                 week_usage[index].totals.mark_incomplete(date);
             }
-            let latest = &mut weeks[index].latest_usage_at;
-            *latest = (*latest).max(Some(usage.timestamp));
             week_usage[index].add(&event, date, uncertain || events.incomplete);
         }
     }
@@ -1621,6 +1661,53 @@ mod tests {
         assert_eq!(week.tokens, 80);
         assert!(!week.estimate_complete);
         assert!(week.estimated_limit_usd.is_none());
+    }
+
+    #[test]
+    fn native_conflict_marks_only_its_day_and_week_and_blocks_a_stale_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&directory.path().join("usage.db")).unwrap();
+        let reset = time("2026-12-07T12:00:00Z");
+        let prior = reset - Duration::hours(2);
+        let request = || event(prior, "gemini-4-neon", 100);
+        let report = statusline_quota("1970-01-01T00:00:00Z", &reset.to_rfc3339());
+        let observe = |at, quotas: &[QuotaWindow], events| {
+            update_usage(
+                &storage,
+                native(events),
+                at,
+                &PRICING,
+                quotas,
+                ArgonPools::default(),
+            )
+            .unwrap()
+        };
+        observe(prior, &report, vec![request()]);
+        let now = prior + Duration::days(2);
+        let report = statusline_quota("2026-12-09T11:00:00Z", "2026-12-14T12:00:00Z");
+        let gap = LocalEvent {
+            pricing_complete: false,
+            cache_usage: None,
+            ..event(prior + Duration::minutes(1), "", 0)
+        };
+        let usage = observe(
+            now,
+            &report,
+            vec![request(), gap, event(now, "gemini-4-neon", 80)],
+        );
+        assert!(usage.today.unwrap().estimate_complete);
+        assert_limit(&usage.session_cycle.unwrap(), 14.0);
+        assert_limit(&usage.weekly_cycle.unwrap(), 41.0);
+        let old = &usage.weekly_cycles[1];
+        assert_eq!(old.usage.tokens, 100);
+        assert!(!old.usage.estimate_complete);
+        assert!(old.usage.quota_used_percent.is_none());
+        assert!(old.usage.reference_limit_usd.is_none());
+        assert_eq!(old.model_usage.as_ref().unwrap()[0].request_count, Some(1));
+        let month = usage.last_30_days.unwrap();
+        assert_eq!(month.tokens, 180);
+        assert!(!month.estimate_complete);
+        assert!(month.unknown_models.is_empty());
     }
 
     #[test]
@@ -2455,6 +2542,7 @@ mod tests {
                     cycle,
                     recovery: CycleRecovery {
                         baseline_tokens: 90,
+                        merged_balances: Vec::new(),
                         covered_until: observed_at,
                         cutoff_is_quota_observation: false,
                         uncertain_until: None,
@@ -2774,7 +2862,7 @@ mod tests {
                         source: "pi",
                         ..event(now, alias, 50)
                     }]),
-                    incomplete: false,
+                    ..Default::default()
                 },
                 now,
                 &PRICING,
@@ -2823,7 +2911,7 @@ mod tests {
                 Observations {
                     native: vec![event(before, "gemini-4-neon", 80)],
                     pi: pi_rows(pi),
-                    incomplete: false,
+                    ..Default::default()
                 },
                 now,
                 &PRICING,
@@ -2879,6 +2967,7 @@ mod tests {
                     native: vec![event(now, "gemini-4-neon", 80)],
                     pi: pi_rows(pi),
                     incomplete,
+                    ..Default::default()
                 },
                 now,
                 &PRICING,

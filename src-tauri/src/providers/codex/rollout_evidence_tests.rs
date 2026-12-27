@@ -671,6 +671,51 @@ fn task(at: DateTime<Utc>, kind: &str, turn: &str) -> Value {
 }
 
 #[test]
+fn only_same_turn_metering_renews_an_old_open_across_restarts() {
+    use chrono::Duration;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_owned()];
+    let file = dir.path().join("sessions/long.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = dir.path().join("usage.db");
+    let start = at(1);
+    let last = start + Duration::hours(12);
+    let expires = last + Duration::milliseconds(STALE_OPEN_MS);
+    let begin = task(start, "task_started", "long");
+    let mut count = timed_sample(last, 10, 10);
+    count["payload"]["turn_id"] = json!("other");
+    fs::write(&file, lines(&[meta("a"), begin.clone(), count.clone()])).unwrap();
+    let read = |store: &Storage, now| {
+        scan(store, &home, Some("scope"), Some("a"), None, now)
+            .unwrap()
+            .1
+    };
+    let store = Storage::open(&db).unwrap();
+    let unrelated = read(&store, last);
+    assert!(unrelated.active_open.is_empty());
+    count["payload"]["turn_id"] = json!("long");
+    fs::write(&file, lines(&[meta("a"), begin.clone(), count.clone()])).unwrap();
+    let active = read(&store, last);
+    assert!(active.active_open.contains(&start.timestamp_millis()));
+    assert_eq!(active.links, unrelated.links);
+    drop(store);
+    let store = Storage::open(&db).unwrap();
+    assert_eq!(read(&store, expires).active_open, active.active_open);
+    assert!(read(&store, expires + Duration::milliseconds(1))
+        .active_open
+        .is_empty());
+    let end = task(expires, "task_complete", "long");
+    fs::write(&file, lines(&[meta("a"), begin, count, end])).unwrap();
+    let completed = read(&store, expires);
+    assert!(completed.active_open.is_empty());
+    assert_eq!(completed.links[0].0, start.timestamp_millis());
+    assert_eq!(completed.links[0].1, expires.timestamp_millis());
+    assert_eq!(completed.links[0].2, active.links[0].2);
+}
+
+#[test]
 fn only_the_same_session_turn_and_source_can_prove_completion_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
@@ -2221,6 +2266,93 @@ fn upgrade_repairs_unchanged_live_and_both_disappeared_archive_names_once() {
                 .0
                 .is_empty());
         }
+    }
+}
+
+#[test]
+fn archived_unbound_turns_veto_their_history_without_freezing_later_scans() {
+    use chrono::Duration;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_owned()];
+    let db = dir.path().join("usage.db");
+    let file = dir.path().join("archived_sessions/old.jsonl.zst");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let unknown = json!({"type":"session_meta","payload":{"id":"legacy"}});
+    let mut start = task(at(3), "task_started", "old");
+    start["payload"]["started_at"] = json!(at(1).timestamp());
+    let mut rate = sample(9, 30);
+    rate["payload"]["info"] = Value::Null;
+    fs::write(
+        &file,
+        packed(&lines(&[unknown, start, sample(4, 20), rate])),
+    )
+    .unwrap();
+    let read =
+        |store: &Storage, cut, now| scan(store, &home, Some("scope"), Some("a"), cut, now).unwrap();
+    let store = Storage::open(&db).unwrap();
+    let (paid, recent, _) = read(&store, None, at(10));
+    assert!(!recent.complete && recent.points.is_empty() && recent.links.is_empty());
+    assert_eq!(paid.len(), 1);
+    let last = at(9) + Duration::milliseconds(STALE_OPEN_MS);
+    let guard_end = last + Duration::milliseconds(GUARD_MS);
+    let boundary = guard_end + Duration::weeks(1);
+    assert!(!read(&store, None, boundary).1.complete);
+    drop(store);
+
+    let store = Storage::open(&db).unwrap();
+    let now = boundary + Duration::weeks(8);
+    let (retained, old, _) = read(&store, None, now);
+    assert_eq!(retained, paid);
+    assert!(old.complete && old.points.is_empty() && old.links.is_empty());
+    assert!(old
+        .conflicts
+        .contains(&(at(1).timestamp_millis(), last.timestamp_millis())));
+    assert!(old.activity.contains(&(at(1).timestamp_millis(), i64::MAX)));
+    seal_before(&store, guard_end);
+    assert!(!read(&store, Some(guard_end), now).1.complete);
+    let later = guard_end + Duration::days(1);
+    seal_before(&store, later);
+    let (_, refreshed, _) = read(&store, Some(later), now);
+    assert!(refreshed.complete && refreshed.points.is_empty());
+    let (suffix, rolling, actual) = read(&store, Some(later), now);
+    assert_eq!(actual, Some(later));
+    assert!(suffix.is_empty() && rolling.complete && rolling.conflicts.is_empty());
+}
+
+#[test]
+fn archive_age_cannot_hide_an_unbounded_read_or_new_unowned_rows() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = [dir.path().to_owned()];
+    let store = Storage::open(&dir.path().join("usage.db")).unwrap();
+    let file = dir.path().join("archived_sessions/old.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let now = at(0) + chrono::Duration::days(90);
+    let read = || scan(&store, &home, Some("scope"), Some("a"), None, now).unwrap();
+    let old = lines(&[
+        json!({"type":"session_meta","payload":{"id":"legacy"}}),
+        sample(1, 10),
+    ]);
+    fs::write(&file, &old).unwrap();
+    let (events, history, _) = read();
+    assert!(history.complete && history.points.is_empty());
+    let mut recent = timed_sample(now, 40, 8);
+    recent["payload"]["info"] = Value::Null;
+    let mut ambiguous = recent.clone();
+    ambiguous["timestamp"] = json!("2026-07-10T08:00:10");
+    for row in [
+        "{".to_owned(),
+        ambiguous.to_string(),
+        recent.to_string(),
+        lines(&[meta("b"), sample(2, 10)]),
+    ] {
+        fs::write(&file, format!("{old}\n{row}")).unwrap();
+        let (kept, proof, _) = read();
+        assert!(!proof.complete && proof.points.is_empty());
+        assert_eq!(kept, events);
     }
 }
 

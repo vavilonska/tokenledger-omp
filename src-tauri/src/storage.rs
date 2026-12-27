@@ -45,6 +45,13 @@ pub(crate) struct ClaudeRateLimit {
 
 // Recovery evidence is storage-only; it is never part of the frontend DTO.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryBalance {
+    pub started_at: DateTime<Utc>,
+    pub covered_until: DateTime<Utc>,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CycleRecovery {
     pub baseline_tokens: u64,
     pub covered_until: chrono::DateTime<chrono::Utc>,
@@ -57,6 +64,10 @@ pub struct CycleRecovery {
     pub uncertain_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub baseline_excludes_omp_image_usage: bool,
+    // A removed floating window can have its own unrecovered lower bound.
+    // An unrelated charge elsewhere in the repaired week cannot discharge it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_balances: Vec<RecoveryBalance>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1088,6 +1099,7 @@ impl Storage {
                         boundary_conflict: false,
                         uncertain_until: None,
                         baseline_excludes_omp_image_usage: false,
+                        merged_balances: Vec::new(),
                         cutoff_is_quota_observation: false,
                     },
                 };
@@ -1451,6 +1463,7 @@ mod tests {
                 boundary_conflict: false,
                 uncertain_until: None,
                 baseline_excludes_omp_image_usage: false,
+                merged_balances: Vec::new(),
             },
             exhausted_at: None,
         };
@@ -1810,6 +1823,7 @@ mod tests {
                 boundary_conflict: false,
                 uncertain_until: None,
                 baseline_excludes_omp_image_usage: true,
+                merged_balances: Vec::new(),
             },
             cycle,
         };

@@ -2,7 +2,7 @@
 //! Source times and reset generations are UTC milliseconds, not poll buckets.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     models::{SubscriptionEstimate, SubscriptionInterval},
@@ -65,6 +65,9 @@ impl Point {
 pub(crate) struct Evidence {
     pub points: Vec<Point>,
     pub activity: Vec<(i64, i64)>,
+    /// Old open starts with recent metering on the same source and turn.
+    /// This can delay abandonment, never establish a completion.
+    pub active_open: std::collections::HashSet<i64>,
     /// Explicitly linked request intervals only: start, end (MAX if open),
     /// and a non-sensitive session/request digest. Times alone prove no link.
     pub links: Vec<(i64, i64, String)>,
@@ -87,6 +90,15 @@ pub(super) struct Timeline {
     pub anchors: Vec<QuotaCycleAnchor>,
     pub current_reset: Option<i64>,
     pub estimates: BTreeMap<i64, Assessment>,
+    // Derived from receipts, not persisted as facts: late evidence may revoke either.
+    pub idle_resets: BTreeSet<i64>,
+    pub echoes: BTreeSet<(i64, i64)>,
+}
+
+impl Timeline {
+    fn ignored(&self, reset: i64, at: i64) -> bool {
+        self.idle_resets.contains(&reset) || self.echoes.contains(&(reset, at))
+    }
 }
 
 pub(super) struct Assessment {
