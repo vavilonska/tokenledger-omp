@@ -402,10 +402,58 @@ fn stale_echo(
     .optional()
 }
 
+// The deadline can move before either feed starts reporting the new week.
+// Only an unchanged tail strictly before the first successor receipt is lag.
+// A local receipt may disprove that order even before the first server poll.
+fn delayed_tail(
+    db: &Connection,
+    id: &str,
+    prev_resets: &str,
+    next: &Window,
+    prior: (i64, f64),
+    timeline: &mut Timeline,
+) -> rusqlite::Result<bool> {
+    // The primary feeds have already established a delayed switch. Check
+    // the proposed exemption against all receipts, including rounded copies.
+    let first: i64 = db.query_row(
+        "SELECT min(first_ms) FROM quota_windows
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2))",
+        params![id, resets_json(next)],
+        |r| r.get(0),
+    )?;
+    let mut stmt = db.prepare(
+        "SELECT reset_ms,event_ms,used_percent FROM quota_observations
+         WHERE identity_key=?1 AND reset_ms IN (SELECT value FROM json_each(?2))
+           AND event_ms>=?3 ORDER BY event_ms",
+    )?;
+    // Include the gap from the last server endpoint to the boundary: a
+    // local rise and subsequent fall must not disappear with the old steps.
+    let mut rows = stmt.query(params![id, prev_resets, prior.0])?;
+    let mut previous = prior;
+    let mut tail = Vec::new();
+    while let Some(row) = rows.next()? {
+        let at = row.get(1)?;
+        let percent = row.get(2)?;
+        if at >= first || progress_conflict(previous, at, percent) {
+            return Ok(false);
+        }
+        previous = (at, percent);
+        if at >= next.reset - WEEK {
+            if !equal_percent(percent, prior.1) {
+                return Ok(false);
+            }
+            tail.push((row.get::<_, i64>(0)?, at));
+        }
+    }
+    timeline.echoes.extend(tail);
+    Ok(true)
+}
+
 fn windows(
     db: &Connection,
     id: &str,
     floor: i64,
+    saved: &BTreeSet<i64>,
     timeline: &mut Timeline,
 ) -> rusqlite::Result<Vec<Window>> {
     // A log can establish a historical boundary or earlier exhaustion, never
@@ -479,6 +527,36 @@ fn windows(
             windows.push(w);
         }
     }
+    // A first wham may round an already materialized OMP deadline differently.
+    // Keep the saved split for both billing and attribution, before checking
+    // either side of it. Never substitute the OMP percentage for wham.
+    for w in &mut windows {
+        if w.resets.len() > 1 && !saved.contains(&w.reset) {
+            if let Some(&reset) = w.resets.iter().find(|r| saved.contains(r)) {
+                w.reset = reset;
+            }
+        }
+    }
+    // A native-only key cannot start or confirm a generation. It can still
+    // corroborate or contradict one, including either side of a delayed switch.
+    let mut native = db.prepare(
+        "SELECT n.reset_ms FROM quota_windows n
+         WHERE n.identity_key=?1 AND n.source='codex_jsonl'
+           AND NOT EXISTS (SELECT 1 FROM quota_windows s
+               WHERE s.identity_key=n.identity_key AND s.reset_ms=n.reset_ms
+                 AND s.source IN ('wham','omp_history'))",
+    )?;
+    let mut native_rows = native.query([id])?;
+    while let Some(row) = native_rows.next()? {
+        let reset = row.get(0)?;
+        if let Some(w) = windows
+            .iter_mut()
+            .filter(|w| w.reset.abs_diff(reset) <= RESET_JITTER_MS as u64)
+            .min_by_key(|w| w.reset.abs_diff(reset))
+        {
+            w.resets.push(reset);
+        }
+    }
     windows.sort_by_key(|w| (w.first, w.reset));
     // While idle the deadline advances with each request. Two sources a few
     // seconds apart can cluster without ever observing a fixed deadline.
@@ -549,15 +627,14 @@ fn windows(
                         id,
                         prev_resets,
                         if prev.server { "wham" } else { "omp_history" },
-                        w.first
+                        start.min(w.first)
                     ],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
                 )
                 .optional()?;
             let confirmed = w.confirmed
-                && before.is_some_and(|(at, p)| {
-                    at < start
-                        && (w.initial == 0.0 || (w.initial < p && !equal_percent(w.initial, p)))
+                && before.is_some_and(|(_, p)| {
+                    w.initial == 0.0 || (w.initial < p && !equal_percent(w.initial, p))
                 });
             if !confirmed {
                 // An auxiliary boundary may be too weak to create a new
@@ -569,13 +646,29 @@ fn windows(
                 } else {
                     continue;
                 }
-            } else if prev.last >= w.first {
+            } else if prev.any_last >= start.min(w.any_first) {
+                // A resumed CLI may log a cached limit before its first new
+                // response. Only wham/OMP can initiate a cutover dispute;
+                // native overlaps and historical receipts are checked below.
                 let (at, percent) = before.expect("confirmed predecessor");
-                if let Some(reset) = stale_echo(db, id, prev, &w, percent)? {
-                    timeline.echoes.insert((reset, prev.last));
-                } else {
+                if prev.last >= w.first {
+                    if let Some(reset) = stale_echo(db, id, prev, &w, percent)? {
+                        timeline.echoes.insert((reset, prev.last));
+                    } else {
+                        prev.conflicted = true;
+                        w.conflicted = true;
+                    }
+                } else if !delayed_tail(db, id, &prev_resets, &w, (at, percent), timeline)? {
                     prev.conflicted = true;
                     w.conflicted = true;
+                }
+                // The old week may already have been replayed through these
+                // polls. Neither its subtotal nor its steps may use that tail.
+                if at < prev.last && prev.reset - WEEK >= floor {
+                    db.execute(
+                        "DELETE FROM quota_steps WHERE identity_key=?1 AND reset_ms=?2 AND b>?3",
+                        params![id, prev.reset, at],
+                    )?;
                 }
                 prev.last = at;
                 prev.used = percent;
@@ -686,12 +779,8 @@ fn local_records_reference(
         if first_percent.is_none() {
             first_percent = Some(percent);
         }
-        if let Some((prior_at, prior)) = previous {
-            if (prior_at == at && (prior - percent).abs() > PERCENT_WOBBLE_PP)
-                || (prior - percent > PERCENT_WOBBLE_PP)
-            {
-                return Ok(None);
-            }
+        if previous.is_some_and(|p| progress_conflict(p, at, percent)) {
+            return Ok(None);
         }
         previous = Some((at, percent));
     }
@@ -800,7 +889,7 @@ pub(in crate::providers::codex) fn observe(
     id: &str,
     scan: Scan<'_>,
 ) -> Result<Timeline, StorageError> {
-    observe_from(db, id, scan, None)
+    observe_with_resets(db, id, scan, None, &BTreeSet::new())
 }
 
 pub(in crate::providers::codex) fn observe_from(
@@ -808,6 +897,27 @@ pub(in crate::providers::codex) fn observe_from(
     id: &str,
     scan: Scan<'_>,
     from: Option<DateTime<Utc>>,
+) -> Result<Timeline, StorageError> {
+    use super::super::local_usage::cycle_storage_key;
+    let mut stmt = db.prepare(
+        "SELECT cycle_key FROM reset_cycle_usage
+         WHERE provider_id='codex' AND identity_key=?1 AND window_id IN (?2,?3)",
+    )?;
+    let saved = stmt
+        .query_map(
+            params![id, cycle_storage_key(false), cycle_storage_key(true)],
+            |r| Ok(r.get::<_, i64>(0)? + WEEK),
+        )?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    observe_with_resets(db, id, scan, from, &saved)
+}
+
+fn observe_with_resets(
+    db: &Connection,
+    id: &str,
+    scan: Scan<'_>,
+    from: Option<DateTime<Utc>>,
+    saved: &BTreeSet<i64>,
 ) -> Result<Timeline, StorageError> {
     let mut timeline = Timeline::default();
     if id.is_empty() {
@@ -848,7 +958,7 @@ pub(in crate::providers::codex) fn observe_from(
     // watermark bounds that prefix; gaps can still revoke any part of it.
     let through = db.query_row("SELECT CASE WHEN count(through_ms)=4 THEN min(through_ms) END FROM quota_coverage WHERE identity_key=?1",[id],|r|r.get::<_,Option<i64>>(0))?;
     let floor = from.map_or(0, |t| t.timestamp_millis());
-    let all = windows(db, id, floor, &mut timeline)?;
+    let all = windows(db, id, floor, saved, &mut timeline)?;
     // The metering ledger can cover years. Only wham generations can have
     // derived intervals, so pre-baseline activity never enters this index.
     let since = all
@@ -866,6 +976,13 @@ pub(in crate::providers::codex) fn observe_from(
         gaps,
     };
     for w in &all {
+        for &alias in &w.resets {
+            if alias != w.reset {
+                if let Some(&at) = dirty.get(&alias) {
+                    mark(&mut dirty, w.reset, at);
+                }
+            }
+        }
         if let Some(anchor) = anchor(w.reset, w.used, w.exhausted) {
             timeline.anchors.push(anchor);
         }

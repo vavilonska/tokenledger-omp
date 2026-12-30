@@ -854,7 +854,7 @@ fn weekly_fallback_period(
     Some(period)
 }
 
-fn cycle_storage_key(credit_mode: bool) -> &'static str {
+pub(super) fn cycle_storage_key(credit_mode: bool) -> &'static str {
     if credit_mode {
         "weekly-credits-v1"
     } else {

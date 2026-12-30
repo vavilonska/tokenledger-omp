@@ -641,6 +641,88 @@ fn a_single_unchanged_echo_needs_an_independent_zero_and_a_timely_return() {
 }
 
 #[test]
+fn delayed_switch_requires_a_confirmed_week_and_an_ordered_unchanged_tail() {
+    let new = |t, p| Point {
+        reset_ms: RESET + 900_000,
+        ..sample(t, p)
+    };
+    for (at, percent, conflict) in [
+        (1_499, 85., false),
+        (1_499, 86., true),
+        (1_500, 85., true),
+        (1_510, 85., true),
+    ] {
+        let db = db();
+        let mut omp = empty();
+        let poll = |live: Point, omp: &Evidence| {
+            observe(
+                &db,
+                "one",
+                Scan {
+                    now: live.at_ms,
+                    live: &[live],
+                    codex: &empty(),
+                    omp,
+                    pi: &empty(),
+                },
+            )
+            .unwrap()
+        };
+        poll(sample(600, 85.), &omp);
+        poll(sample(900, 85.), &omp);
+        poll(sample(1_200, 85.), &omp);
+        // One lower server reading is still just an unconfirmed drift.
+        let tentative = poll(new(1_600, 1.), &omp);
+        assert_eq!(tentative.current_reset, None);
+        assert_eq!(tentative.anchors.len(), 1);
+        assert_eq!(tentative.estimates[&RESET].reason, Some("conflict"));
+
+        // A return between the OMP zero and first wham is not ordered lag.
+        omp.points.extend([sample(at, percent), new(1_500, 0.)]);
+        let t = poll(new(1_900, 5.), &omp);
+        assert_eq!(t.current_reset, Some(new(1_900, 5.).reset_ms));
+        assert_eq!(t.estimates[&RESET].cutoff, sample(600, 85.).at_ms);
+        assert_eq!(t.estimates.len(), 2);
+        for state in t.estimates.values() {
+            assert_eq!(state.reason == Some("conflict"), conflict);
+        }
+        // A genuine drop in the new generation still vetoes its projection.
+        let dropped = poll(new(2_200, 1.), &omp);
+        assert_eq!(
+            dropped.estimates[&(RESET + 900_000)].reason,
+            Some("conflict")
+        );
+    }
+}
+
+#[test]
+fn delayed_polls_cannot_hide_a_native_return_or_a_drop_across_the_cut() {
+    let new = |t, p| Point {
+        reset_ms: RESET + 900_000,
+        ..sample(t, p)
+    };
+    for points in [
+        vec![Point {
+            reset_ms: RESET + 901_000,
+            ..sample(1_000, 0.)
+        }],
+        vec![sample(800, 90.), sample(1_000, 85.)],
+    ] {
+        let db = db();
+        let logs = Evidence { points, ..empty() };
+        run(&db, sample(600, 85.), &empty());
+        run(&db, sample(1_200, 85.), &logs);
+        run(&db, new(1_600, 1.), &logs);
+        let result = run(&db, new(1_900, 5.), &logs);
+        assert_eq!(result.estimates.len(), 2);
+        assert!(result
+            .estimates
+            .values()
+            .all(|estimate| estimate.reason == Some("conflict")));
+    }
+}
+
+#[test]
 fn idle_deadlines_do_not_dispute_exhaustion_or_replace_a_fixed_zero() {
     let db = db();
     let mut omp = empty();

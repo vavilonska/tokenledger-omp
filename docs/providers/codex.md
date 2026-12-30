@@ -71,6 +71,10 @@ shared, so the quota is shown once instead of being added twice.
 共享的原始已用百分比，三个客户端不能相加。进度、节奏、历史百分比图只用 `P`，不改用估算分母。
 本机日志中的同周限额观测可补充时间线，不能拿旧缓存冒充当前读数。重置时间的小幅漂移不另开一周；
 确认提前重置后另起周期，不跨重置计算跳升，也不继承上一周的扣除或耗尽时刻。
+如果旧周进度在新周起点后仍原样重复，但这些读数都早于新周首次观测，确认重置后按新周起点分账。
+旧周计费截止不晚于分界前最后一条可信读数；滞后读数不延长旧周，也不算作新周用量。
+若本机历史已确认分界，随后服务端只报出同一周期的秒级取整差异，当前周和历史沿用已保存的分界。
+Codex CLI 恢复会话时可能先写入旧限额缓存。这条记录仍参与历史核对，但单凭服务端首次新周读数之前的本机缓存，不否决新周估算。
 空闲时随查询时间移动的 0% 截止时间不另开周期。新周的 0% 已经服务端和本机日志共同确认，
 旧周仅短暂回报一次不变的读数、随后服务端又确认新周时，旧读数不延长统计截止。重复回退或读数变化仍按冲突处理。
 
@@ -118,6 +122,13 @@ percentages. Progress, pacing and percentage charts use `P`, not the estimation 
 Local observations can fill in the timeline, but a cached reading is not a current baseline.
 Small reset-time shifts do not start a week. A confirmed early reset does: no jump, deduction
 or exhaustion cutoff carries across that boundary.
+If the old percentage repeats after the new week's start but strictly before its first observation,
+confirmation still splits requests at the new start. The old billing cutoff stays at or before the
+last trusted reading preceding that boundary. Delayed repeats do not count toward either week.
+If local history already established the boundary and the server rounds the same deadline slightly
+differently, both the current total and history keep the saved split.
+When the CLI resumes, it may log a cached limit. The historical check still uses that receipt,
+but a cached reading alone before the first new server poll does not invalidate the new estimate.
 Idle 0% deadlines that move with the observation time do not start cycles. Once the server and
 local logs agree on a new zero, a single brief repeat of the previous percentage and deadline
 does not extend the old week if the next poll confirms the new one. Changed or repeated returns

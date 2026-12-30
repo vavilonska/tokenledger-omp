@@ -1,6 +1,6 @@
 //! Closed-cycle ratios do not attribute activity. Check the receipts independently
 //! of strict coverage, including for sealed weeks outside the replay suffix.
-use super::{equal_percent, PERCENT_WOBBLE_PP, RESET_JITTER_MS, WEEK};
+use super::{equal_percent, progress_conflict, RESET_JITTER_MS, WEEK};
 use crate::models::UsagePeriod;
 use crate::storage::{StorageError, StoredResetCycle};
 use chrono::{DateTime, Utc};
@@ -36,12 +36,12 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
              DELETE FROM quota_steps;",
         )?;
     }
-    // Older validators treated every post-cutover receipt as a permanent veto.
+    // Recheck ordered pre-switch repeats as well as isolated server echoes.
     // Rebuild the derived cache and its invalidation trigger, never the journal.
     if exists && has_version {
         let current: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('quota_history_checks')
-             WHERE name='rules_version' AND dflt_value='4')",
+             WHERE name='rules_version' AND dflt_value='5')",
             [],
             |r| r.get(0),
         )?;
@@ -56,15 +56,20 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS quota_history_checks (
             identity_key TEXT NOT NULL, reset_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
             cutoff_ms INTEGER NOT NULL, used_percent REAL NOT NULL, legacy INTEGER NOT NULL,
-            valid INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 4,
+            valid INTEGER NOT NULL, rules_version INTEGER NOT NULL DEFAULT 5,
             PRIMARY KEY(identity_key,reset_ms)
          ) WITHOUT ROWID;
          CREATE TRIGGER IF NOT EXISTS quota_history_changed AFTER INSERT ON quota_observations BEGIN
             -- Include reset rounding and the ten-minute echo plus one poll
-            -- needed to confirm or revoke the previous week's verdict.
+            -- needed to confirm or revoke the previous week's verdict. A
+            -- new first receipt can reorder the switch or change its baseline.
             DELETE FROM quota_history_checks WHERE identity_key=NEW.identity_key
                 AND reset_ms<=NEW.event_ms+604815000
-                AND (NEW.event_ms<=end_ms+930000 OR abs(NEW.reset_ms-reset_ms)<=15000);
+                AND (NEW.event_ms<=end_ms+930000 OR abs(NEW.reset_ms-reset_ms)<=15000
+                     OR (abs(NEW.reset_ms-end_ms-604800000)<=15000 AND NOT EXISTS(
+                         SELECT 1 FROM quota_windows w WHERE w.identity_key=NEW.identity_key
+                           AND w.reset_ms=NEW.reset_ms AND w.source=NEW.source
+                           AND w.first_ms<=NEW.event_ms)));
          END;",
     )
 }
@@ -181,10 +186,9 @@ impl Check<'_> {
         let in_cluster = generation.abs_diff(reset) <= HISTORY_JITTER_MS;
         if at >= w.end
             || !in_cluster
-            || self.previous.is_some_and(|(t, p)| {
-                (at == t && (p - percent).abs() > PERCENT_WOBBLE_PP)
-                    || (p - percent > PERCENT_WOBBLE_PP)
-            })
+            || self
+                .previous
+                .is_some_and(|p| progress_conflict(p, at, percent))
             || (percent == 100. && at < w.cutoff)
             || (w.percent == 100. && at >= w.cutoff && percent != 100.)
         {
@@ -234,7 +238,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
     }
     let mut cached = db.prepare(
         "SELECT reset_ms,end_ms,cutoff_ms,used_percent,legacy,valid
-         FROM quota_history_checks WHERE identity_key=?1 AND rules_version=4",
+         FROM quota_history_checks WHERE identity_key=?1 AND rules_version=5",
     )?;
     let mut rows = cached.query([id])?;
     while let Some(r) = rows.next()? {
@@ -292,7 +296,7 @@ pub(in crate::providers::codex) fn project_history<'a>(
     let mut save = db.prepare(
         "INSERT OR REPLACE INTO quota_history_checks
          (identity_key,reset_ms,end_ms,cutoff_ms,used_percent,legacy,valid,rules_version)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,4)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,5)",
     )?;
     for (reset, c) in pending {
         let w = c.window;

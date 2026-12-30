@@ -1177,7 +1177,29 @@ mod tests {
         events: &[TokenEvent],
         cut: Option<i64>,
     ) -> UsageHistory {
-        let now = history_at(8 * HISTORY_WEEK);
+        history_refresh(store, points, events, cut, None)
+    }
+
+    fn history_refresh(
+        store: &Storage,
+        points: &[Point],
+        events: &[TokenEvent],
+        cut: Option<i64>,
+        live: Option<Point>,
+    ) -> UsageHistory {
+        history_with_native(store, points, events, cut, live, &[])
+    }
+
+    fn history_with_native(
+        store: &Storage,
+        points: &[Point],
+        events: &[TokenEvent],
+        cut: Option<i64>,
+        live: Option<Point>,
+        native: &[Point],
+    ) -> UsageHistory {
+        let now = history_at(live.map_or(8 * HISTORY_WEEK, |p| p.at_ms - HISTORY_START));
+        let quota = live.map(weekly_quota);
         let api = crate::pricing::test_bundled_pricing();
         let mut credits = crate::pricing::test_bundled_pricing();
         credits.codex_credit_mode = true;
@@ -1186,6 +1208,10 @@ mod tests {
         omp.replay_from = cut.map(history_at);
         omp.evidence.points.extend_from_slice(points);
         let empty = Evidence::default();
+        let codex = Evidence {
+            points: native.to_vec(),
+            ..Default::default()
+        };
         store
             .codex_refresh(|db| {
                 let timeline = observations::observe_from(
@@ -1193,8 +1219,8 @@ mod tests {
                     "one",
                     Scan {
                         now: now.timestamp_millis(),
-                        live: &[],
-                        codex: &empty,
+                        live: live.as_slice(),
+                        codex: &codex,
                         omp: &omp.evidence,
                         pi: &empty,
                     },
@@ -1205,7 +1231,7 @@ mod tests {
                     "one",
                     &Inputs {
                         now,
-                        quotas: &[],
+                        quotas: quota.as_slice(),
                         events,
                         omp: &omp,
                         pi: &Default::default(),
@@ -1311,6 +1337,377 @@ mod tests {
                 assert_eq!(estimate.hidden_reason.as_deref(), Some("conflict"));
             }
         }
+    }
+
+    #[test]
+    fn delayed_early_reset_closes_the_saved_week_and_reprices_both_sides_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cycles.db");
+        let start = 93_965_000;
+        let old = |dt| history_sample(0, start + dt, 85.);
+        let new = |dt, p| history_sample(start, start + dt, p);
+        // The second bill belongs to the old week, but is past its last reliable
+        // wham cutoff. The bill exactly at the boundary belongs to the new week.
+        let bills =
+            [-120_000, -1, 0, 700_000, 1_300_000].map(|dt| history_bill(start + dt, "gpt-6-astra"));
+        let store = Storage::open(&path).unwrap();
+        history_refresh(&store, &[], &bills[..1], None, Some(old(-92_000)));
+        for (omp, wham) in [(60_000, 222_000), (400_000, 542_000)] {
+            history_refresh(&store, &[old(omp)], &bills[..3], None, Some(old(wham)));
+        }
+        for credit in [false, true] {
+            let saved = store
+                .load_reset_cycles("codex", "one", cycle_storage_key(credit))
+                .unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].cycle.ended_at, None);
+            assert_eq!(saved[0].cycle.usage.tokens, 930_000);
+            assert!(saved[0].recovery.covered_until < history_at(start));
+        }
+        drop(store);
+
+        let store = Storage::open(&path).unwrap();
+        history_refresh(
+            &store,
+            &[new(672_000, 0.)],
+            &bills[..4],
+            None,
+            Some(new(867_000, 1.)),
+        );
+        history_refresh(&store, &[], &bills[..4], None, Some(new(1_180_000, 3.)));
+        let live = new(1_490_000, 5.);
+        let check = |usage: UsageHistory| {
+            let credit = usage.credit_usage.as_deref().unwrap();
+            for (basis, cost) in [(&usage, 6.75), (credit, 3.5)] {
+                assert_eq!(basis.weekly_cycles.len(), 2);
+                let current = &basis.weekly_cycles[0];
+                let previous = &basis.weekly_cycles[1];
+                assert_eq!(previous.scheduled_reset_at, history_at(HISTORY_WEEK));
+                assert_eq!(previous.ended_at, Some(history_at(start)));
+                assert_eq!(previous.usage.tokens, 620_000);
+                assert_eq!(previous.usage.estimated_cost_usd, Some(cost));
+                assert_eq!(previous.usage.quota_used_percent, Some(85.));
+                let past = previous.usage.subscription_estimate.as_ref().unwrap();
+                assert_eq!(past.cutoff_ms, old(-92_000).at_ms);
+                assert_eq!(past.local_credits, Some(87.5));
+                assert_ne!(past.hidden_reason.as_deref(), Some("conflict"));
+                assert_eq!(current.started_at, history_at(start));
+                assert_eq!(current.scheduled_reset_at, history_at(start + HISTORY_WEEK));
+                assert_eq!(current.ended_at, None);
+                assert_eq!(basis.weekly_cycle.as_ref(), Some(&current.usage));
+                assert_eq!(current.usage.tokens, 930_000);
+                assert_eq!(current.usage.estimated_cost_usd, Some(3. * cost));
+                assert_eq!(current.usage.quota_used_percent, Some(5.));
+                let estimate = current.usage.subscription_estimate.as_ref().unwrap();
+                assert_eq!(estimate.cutoff_ms, live.at_ms);
+                assert_eq!(estimate.shared_used_percent, Some(5.));
+                assert_eq!(estimate.local_credits, Some(262.5));
+                assert_eq!(estimate.weekly_credits, Some(5_250.));
+                assert_eq!(estimate.hidden_reason, None);
+            }
+            assert_eq!(usage.weekly_cycles[1].usage.reference_limit_usd, None);
+            assert_eq!(
+                credit.weekly_cycles[1].usage.reference_limit_usd,
+                Some(3.5 * (100. / 85.))
+            );
+        };
+        check(history_refresh(&store, &[], &bills, None, Some(live)));
+        store
+            .codex_refresh(|db| {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE quota_history_checks SET valid=0,rules_version=4",
+                        [],
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        // Only the new week's bills are replayed. Revalidate the sealed week's
+        // old negative verdict from the journal, without a fresh receipt.
+        let store = Storage::open(&path).unwrap();
+        check(history_refresh(
+            &store,
+            &[],
+            &bills[2..],
+            Some(start),
+            Some(live),
+        ));
+    }
+
+    #[test]
+    fn native_only_old_reset_jitter_on_either_side_of_the_first_omp_zero() {
+        let bills = [500_000, 1_300_000].map(|at| history_bill(at, "gpt-6-astra"));
+        let old = |at| history_sample(0, at, 85.);
+        let new = |at, p| history_sample(900_000, at, p);
+        for (last_wham, at, conflict, valid_history) in [
+            // Native cache alone can veto the old reference, not the new week.
+            (700_000, 1_499_000, false, false),
+            (700_000, 1_510_000, false, false),
+            // Once wham itself trails the boundary, validate the whole tail.
+            (1_200_000, 1_499_000, false, true),
+            (1_200_000, 1_510_000, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Storage::open(&dir.path().join("weeks.db")).unwrap();
+            history_refresh(&store, &[], &bills[..1], None, Some(old(600_000)));
+            history_refresh(&store, &[], &bills[..1], None, Some(old(last_wham)));
+            history_with_native(
+                &store,
+                &[new(1_500_000, 0.)],
+                &bills,
+                None,
+                Some(new(1_600_000, 1.)),
+                &[history_sample(1_000, at, 85.)],
+            );
+            let h = history_refresh(&store, &[], &bills, None, Some(new(1_900_000, 5.)));
+            let credits = h.credit_usage.as_ref().unwrap();
+            assert_eq!(
+                credits.weekly_cycles[1].usage.reference_limit_usd.is_some(),
+                valid_history
+            );
+            for basis in [&h, credits] {
+                assert_eq!(basis.weekly_cycles.len(), 2);
+                for cycle in &basis.weekly_cycles {
+                    let estimate = cycle.usage.subscription_estimate.as_ref().unwrap();
+                    assert_eq!(
+                        estimate.hidden_reason.as_deref() == Some("conflict"),
+                        conflict
+                    );
+                }
+                let current = basis.weekly_cycle.as_ref().unwrap();
+                assert_eq!(
+                    current
+                        .subscription_estimate
+                        .as_ref()
+                        .unwrap()
+                        .weekly_credits
+                        .is_none(),
+                    conflict
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_cli_cache_before_wham_does_not_taint_a_later_exhausted_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weeks.db");
+        let store = Storage::open(&path).unwrap();
+        let new = |at, p| history_sample(9_000_000, at, p);
+        let logs = [history_sample(0, 4_200_000, 63.), new(11_480_000, 0.)];
+        let native = [history_sample(0, 14_275_000, 63.), new(14_289_000, 0.)];
+        let bills = [2_000_000, 15_000_000, 65_000_000].map(|at| history_bill(at, "gpt-6-astra"));
+        history_with_native(
+            &store,
+            &logs,
+            &bills,
+            None,
+            Some(new(63_000_000, 29.)),
+            &native,
+        );
+        drop(store);
+        let store = Storage::open(&path).unwrap();
+        let usage = history_refresh(&store, &[], &bills, None, Some(new(70_000_000, 100.)));
+        let credit = usage.credit_usage.as_deref().unwrap();
+        assert_eq!(credit.weekly_cycles[1].usage.reference_limit_usd, None);
+        for basis in [&usage, credit] {
+            let old = &basis.weekly_cycles[1].usage;
+            assert_eq!(
+                old.subscription_estimate
+                    .as_ref()
+                    .unwrap()
+                    .hidden_reason
+                    .as_deref(),
+                Some("incompleteCoverage")
+            );
+            let current = basis.weekly_cycle.as_ref().unwrap();
+            assert_eq!(current, &basis.weekly_cycles[0].usage);
+            let estimate = current.subscription_estimate.as_ref().unwrap();
+            assert!(estimate.reference);
+            assert_eq!(estimate.weekly_credits, Some(175.));
+            assert_eq!(estimate.hidden_reason, None);
+        }
+        // The same old generation *inside* wham's interval is a real overlap.
+        let disputed = history_with_native(
+            &store,
+            &[],
+            &bills,
+            None,
+            Some(new(71_000_000, 100.)),
+            &[history_sample(0, 64_000_000, 63.)],
+        );
+        let estimate = disputed
+            .weekly_cycle
+            .unwrap()
+            .subscription_estimate
+            .unwrap();
+        assert_eq!(estimate.hidden_reason.as_deref(), Some("conflict"));
+        assert_eq!(estimate.weekly_credits, None);
+    }
+
+    #[test]
+    fn first_wham_after_omp_confirmation_uses_the_persisted_split_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weeks.db");
+        let store = Storage::open(&path).unwrap();
+        let bills =
+            [500_000, 900_500, 901_000, 1_700_000].map(|at| history_bill(at, "gpt-6-astra"));
+        for at in [600_000, 1_200_000] {
+            history_refresh(&store, &[], &bills, None, Some(history_sample(0, at, 85.)));
+        }
+        let logs = [
+            history_sample(901_000, 1_500_000, 0.),
+            history_sample(901_000, 1_600_000, 1.),
+        ];
+        let initial = history_poll(&store, &logs, &bills, None);
+        assert_eq!(initial.weekly_cycles[1].ended_at, Some(history_at(901_000)));
+        drop(store);
+        for at in [1_900_000, 2_200_000] {
+            let store = Storage::open(&path).unwrap();
+            let h = history_refresh(
+                &store,
+                &[],
+                &bills,
+                None,
+                Some(history_sample(900_000, at, 5.)),
+            );
+            for basis in [&h, h.credit_usage.as_deref().unwrap()] {
+                assert_eq!(basis.weekly_cycles.len(), 2);
+                let current = &basis.weekly_cycles[0];
+                let previous = &basis.weekly_cycles[1];
+                // Rounding must not reopen a closed boundary. The 900.5s
+                // request stays on the old side, and the 901s one on the new.
+                assert_eq!(previous.ended_at, Some(current.started_at));
+                assert_eq!(current.started_at, history_at(901_000));
+                assert_eq!(previous.usage.tokens, 620_000);
+                assert_eq!(current.usage.tokens, 620_000);
+                assert_eq!(basis.weekly_cycle.as_ref(), Some(&current.usage));
+                let estimate = current.usage.subscription_estimate.as_ref().unwrap();
+                assert_eq!(estimate.local_credits, Some(175.));
+                assert_eq!(estimate.weekly_credits, Some(3_500.));
+                assert_eq!(estimate.cutoff_ms, HISTORY_START + at);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_later_wham_does_not_extend_the_previous_billing_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weeks.db");
+        let store = Storage::open(&path).unwrap();
+        let bills = [500_000, 850_000, 900_000, 900_500, 1_700_000]
+            .map(|at| history_bill(at, "gpt-6-astra"));
+        for at in [600_000, 900_500, 1_200_000] {
+            history_refresh(&store, &[], &bills, None, Some(history_sample(0, at, 85.)));
+        }
+        let logs = [
+            history_sample(900_000, 1_500_000, 0.),
+            history_sample(900_000, 1_600_000, 1.),
+        ];
+        history_poll(&store, &logs, &bills, None);
+        drop(store);
+        for at in [1_900_000, 2_200_000] {
+            let store = Storage::open(&path).unwrap();
+            let history = history_refresh(
+                &store,
+                &[],
+                &bills,
+                None,
+                Some(history_sample(901_000, at, 5.)),
+            );
+            let credits = history.credit_usage.as_deref().unwrap();
+            assert_eq!(
+                credits.weekly_cycles[1].usage.reference_limit_usd,
+                Some(3.5 * (100. / 85.))
+            );
+            for (basis, cost) in [(&history, 6.75), (credits, 3.5)] {
+                let previous = &basis.weekly_cycles[1];
+                let current = &basis.weekly_cycles[0];
+                assert_eq!(previous.ended_at, Some(history_at(900_000)));
+                assert_eq!(previous.usage.tokens, 620_000);
+                assert_eq!(previous.usage.estimated_cost_usd, Some(cost));
+                let estimate = previous.usage.subscription_estimate.as_ref().unwrap();
+                assert_eq!(estimate.cutoff_ms, HISTORY_START + 600_000);
+                assert_ne!(estimate.hidden_reason.as_deref(), Some("conflict"));
+                assert_eq!(current.started_at, history_at(900_000));
+                assert_eq!(current.usage.tokens, 930_000);
+                assert_eq!(current.usage.estimated_cost_usd, Some(3. * cost));
+                assert_eq!(basis.weekly_cycle.as_ref(), Some(&current.usage));
+                assert_eq!(
+                    current
+                        .usage
+                        .subscription_estimate
+                        .as_ref()
+                        .unwrap()
+                        .weekly_credits,
+                    Some(5_250.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn late_successor_before_an_ordered_tail_revokes_the_cached_history_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::open(&dir.path().join("weeks.db")).unwrap();
+        let new = |at, p| history_sample(900_000, at, p);
+        let previous = |points: &[Point]| {
+            history_poll(
+                &store,
+                points,
+                &[history_bill(500_000, "gpt-6-astra")],
+                None,
+            )
+            .credit_usage
+            .unwrap()
+            .weekly_cycles[1]
+                .usage
+                .reference_limit_usd
+        };
+        assert_eq!(
+            previous(&[
+                history_sample(0, 600_000, 85.),
+                history_sample(0, 2_000_000, 85.),
+                new(2_100_000, 0.),
+                new(2_400_000, 5.),
+            ]),
+            Some(3.5 * (100. / 85.))
+        );
+        // Outside the bounded server echo horizon, but before the last old poll.
+        assert_eq!(previous(&[new(1_950_000, 0.)]), None);
+    }
+
+    #[test]
+    fn first_server_baseline_can_revoke_an_omp_only_cutover_after_the_echo_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::open(&dir.path().join("weeks.db")).unwrap();
+        let bills = [history_bill(500_000, "gpt-6-astra")];
+        let old = |at| history_sample(0, at, 85.);
+        let new = |at, p| history_sample(900_000, at, p);
+        history_refresh(&store, &[], &bills, None, Some(old(600_000)));
+        let logs = [old(1_200_000), new(1_500_000, 0.), new(1_900_000, 5.)];
+        let first = history_poll(&store, &logs, &bills, None);
+        assert!(first.credit_usage.unwrap().weekly_cycles[1]
+            .usage
+            .reference_limit_usd
+            .is_some());
+        let revised = history_refresh(&store, &[], &bills, None, Some(new(2_200_000, 85.)));
+        let credit = revised.credit_usage.unwrap();
+        let previous = &credit.weekly_cycles[1].usage;
+        assert_eq!(previous.reference_limit_usd, None);
+        assert_eq!(
+            previous
+                .subscription_estimate
+                .as_ref()
+                .unwrap()
+                .hidden_reason
+                .as_deref(),
+            Some("conflict")
+        );
     }
 
     #[test]

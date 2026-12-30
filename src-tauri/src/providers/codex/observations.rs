@@ -39,6 +39,12 @@ const PP_EPSILON: f64 = 1e-9;
 fn equal_percent(a: f64, b: f64) -> bool {
     a == b || (a > 0. && b > 0. && a < 100. && b < 100. && (a - b).abs() <= PP_EPSILON)
 }
+
+fn progress_conflict((last, prior): (i64, f64), at: i64, percent: f64) -> bool {
+    (last == at && (prior - percent).abs() > PERCENT_WOBBLE_PP)
+        || prior - percent > PERCENT_WOBBLE_PP
+}
+
 // No device-labelled multi-rate validation yet. Retain the candidate in the
 // journal for replay, never present a shadow deduction as a measured debit.
 const SHADOW: bool = true;
